@@ -7,8 +7,9 @@
 //! - `Device`: our open connection to the adapter. We use it to create GPU resources.
 //! - `Queue`: where we send finished work for the GPU to run.
 //! - `RenderPipeline`: the shaders plus all the fixed settings for drawing.
-//! - `Buffer`: a block of GPU memory. We use one for vertices, one for indices
-//!   and one for the matrix (the uniform buffer).
+//! - `Buffer`: a block of GPU memory. We use one for the vertices of all meshes, one
+//!   for the indices of all meshes, and one for each instance's matrices and colour
+//!   (a storage buffer).
 //! - `BindGroup`: tells the shader which buffers (and later, textures) to use.
 //! - `Texture`: an image on the GPU. We use one as the depth buffer.
 //!
@@ -19,7 +20,6 @@
 //! - `capture.rs` owns the offscreen texture, reading the image back and bench mode.
 //! - `timing.rs` measures how long the GPU takes for each pass (timestamp queries).
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -29,15 +29,11 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::math::{Mat4, Vec3};
-use crate::obj;
+use crate::scene::Scene;
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::vertex::Vertex;
 
 const TITLE: &str = "Rust GPU Renderer";
-
-// `env!` reads a value when the program compiles. CARGO_MANIFEST_DIR is the folder
-// that holds Cargo.toml, so this path works whichever folder we run from.
-const MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/teapot.obj");
 
 // 32-bit float depth: one number per pixel, from 0 (near) to 1 (far).
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -47,12 +43,35 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const PASS_NAMES: &[&str] = &["main"];
 const MAIN_PASS: usize = 0;
 
-/// What we copy into the uniform buffer each frame. Must match `Uniforms` in shader.wgsl.
+/// What one draw (one instance) needs, as the shader reads it from the storage buffer.
+/// Must match `DrawData` in shader.wgsl: 64 + 64 + 16 = 144 bytes, with no gaps.
+/// `#[repr(C)]` keeps the fields in this order, like `Vertex`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Uniforms {
+struct DrawData {
     mvp: Mat4,
     model: Mat4,
+    base_color: [f32; 4],
+}
+
+/// Where one mesh sits inside the shared vertex and index buffers.
+struct MeshRange {
+    /// The position of the mesh's first index in the index buffer.
+    first_index: u32,
+    /// How many indices the mesh has (3 per triangle).
+    index_count: u32,
+    /// The position of the mesh's first vertex in the vertex buffer. The mesh's
+    /// indices start at 0, and the GPU adds this number to each one.
+    base_vertex: i32,
+}
+
+/// What the renderer keeps of each instance in the scene.
+struct DrawItem {
+    /// The position of the instance's mesh in `Renderer::meshes`.
+    mesh: usize,
+    transform: Mat4,
+    /// The colour of the mesh's material, looked up once at load time.
+    base_color: [f32; 4],
 }
 
 /// What `open_gpu` returns: the chosen GPU and our open connection to it.
@@ -122,7 +141,7 @@ pub async fn open_gpu(
     })
 }
 
-/// Draws the model. It owns only what drawing needs, and draws into any texture
+/// Draws the scene. It owns only what drawing needs, and draws into any texture
 /// view it is given, so it works the same for a window and for an offscreen image.
 pub struct Renderer {
     // `pub` because the owner (window or capture) also needs the device and queue,
@@ -130,14 +149,18 @@ pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    // The vertices and indices of every mesh, one mesh after the other.
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
-    // How many indices to draw (3 per triangle).
-    index_count: u32,
-    // Moves and scales the model so it sits at the origin and fits the view.
+    // Where each mesh sits in those two buffers, in the scene's mesh order.
+    meshes: Vec<MeshRange>,
+    // One per scene instance, in the scene's order. Item `i` is drawn as instance `i`.
+    items: Vec<DrawItem>,
+    // Moves and scales the whole scene so it sits at the origin and fits the view.
     fit_model: Mat4,
-    uniform_buffer: wgpu::Buffer,
-    uniform_bind_group: wgpu::BindGroup,
+    // One `DrawData` per item, rewritten every frame.
+    draw_buffer: wgpu::Buffer,
+    draw_bind_group: wgpu::BindGroup,
     // We only keep the view. The view keeps its texture alive.
     depth_view: wgpu::TextureView,
     // The size of the image we draw. The aspect ratio comes from it.
@@ -148,9 +171,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Sets up everything needed to draw, and loads the model.
+    /// Sets up everything needed to draw, and uploads the scene to the GPU.
     ///
     /// It takes the device and queue by value: the `Renderer` becomes their owner.
+    /// The scene is only borrowed (`&Scene`): its data is copied into GPU buffers,
+    /// so the renderer does not need to keep it.
     /// `format` is the color format of the textures we will draw into. The pipeline
     /// is built for it, so `draw` must always get a view with this format.
     pub fn new(
@@ -159,73 +184,105 @@ impl Renderer {
         format: wgpu::TextureFormat,
         width: u32,
         height: u32,
+        scene: &Scene,
     ) -> Result<Renderer, String> {
-        // `?` returns the error to our caller if loading fails.
-        let mesh = obj::load(Path::new(MODEL_PATH))?;
-        println!(
-            "Loaded {MODEL_PATH}: {} vertices, {} triangles",
-            mesh.vertices.len(),
-            mesh.indices.len() / 3
-        );
+        if scene.instances.is_empty() {
+            return Err("the scene has nothing to draw (no instances)".to_string());
+        }
 
-        // Models come in any size and position. Move the centre of the model's box to
+        // Scenes come in any size and position. Move the centre of the scene's box to
         // the origin, then scale it so its longest side is 3 units.
-        let (min, max) = mesh.bounds();
+        let (min, max) = scene.bounds();
         let center = (min + max) * 0.5;
         let size = max - min;
         let longest = size.x.max(size.y).max(size.z);
         let fit_model = Mat4::scale(3.0 / longest) * Mat4::translation(center * -1.0);
 
-        // Copy the model's data into GPU memory. `bytemuck::cast_slice` views our
+        // Put all meshes into one vertex list and one index list, one after the other.
+        // One big buffer of each means the draw loop never switches buffers: each draw
+        // only says which part of them to use. Switching buffers costs CPU time, and
+        // Sponza has 103 meshes. Each mesh keeps its own 0-based indices, and the draw
+        // call's `base_vertex` says where its vertices start.
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        let mut meshes = Vec::with_capacity(scene.meshes.len());
+        for mesh in &scene.meshes {
+            meshes.push(MeshRange {
+                first_index: indices.len() as u32,
+                index_count: mesh.indices.len() as u32,
+                base_vertex: vertices.len() as i32,
+            });
+            vertices.extend_from_slice(&mesh.vertices);
+            indices.extend_from_slice(&mesh.indices);
+        }
+
+        // For each instance, keep what drawing it needs. The material lookup happens
+        // here, once, rather than every frame.
+        let items: Vec<DrawItem> = scene
+            .instances
+            .iter()
+            .map(|instance| {
+                let mesh = &scene.meshes[instance.mesh.0 as usize];
+                DrawItem {
+                    mesh: instance.mesh.0 as usize,
+                    transform: instance.transform,
+                    base_color: scene.materials[mesh.material.0 as usize].base_color,
+                }
+            })
+            .collect();
+
+        // Copy the mesh data into GPU memory. `bytemuck::cast_slice` views our
         // `&[Vertex]` as `&[u8]` (raw bytes) without copying anything on the CPU.
         // `usage` says what the buffer is for. Using it any other way is an error.
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vertex buffer"),
-            contents: bytemuck::cast_slice(&mesh.vertices),
+            contents: bytemuck::cast_slice(&vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("index buffer"),
-            contents: bytemuck::cast_slice(&mesh.indices),
+            contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
 
-        // The uniform buffer holds two matrices. COPY_DST means we're allowed to
-        // write new data into it later, which we do every frame.
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("uniform buffer"),
-            contents: bytemuck::bytes_of(&Uniforms {
-                mvp: Mat4::IDENTITY,
-                model: Mat4::IDENTITY,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        // The draw buffer holds one `DrawData` per instance. It is a storage buffer, not
+        // a uniform buffer: uniform buffers are small (64 KiB is the usual limit) and
+        // the shader must know their size, while a storage buffer can be large and the
+        // shader reads it as an array of any length. COPY_DST means we're allowed to
+        // write new data into it later, which we do every frame. Its size is fixed here,
+        // because the number of instances doesn't change after loading.
+        let draw_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("draw data buffer"),
+            size: (items.len() * size_of::<DrawData>()) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
-        // A bind group layout describes the shape: "binding 0 is a uniform buffer,
-        // used by the vertex shader". The bind group fills that shape with our buffer.
-        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("uniform layout"),
+        // A bind group layout describes the shape: "binding 0 is a read-only storage
+        // buffer, used by the vertex shader". The bind group fills that shape with our buffer.
+        let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("draw data layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
                 count: None,
             }],
         });
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform bind group"),
-            layout: &uniform_layout,
+        let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("draw data bind group"),
+            layout: &draw_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
+                resource: draw_buffer.as_entire_binding(),
             }],
         });
 
-        let pipeline = create_pipeline(&device, format, &uniform_layout);
+        let pipeline = create_pipeline(&device, format, &draw_layout);
         let depth_view = create_depth_view(&device, width, height);
 
         // `then` turns `true` into `Some(timer)` and `false` into `None`.
@@ -240,10 +297,11 @@ impl Renderer {
             pipeline,
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
+            meshes,
+            items,
             fit_model,
-            uniform_buffer,
-            uniform_bind_group,
+            draw_buffer,
+            draw_bind_group,
             depth_view,
             width,
             height,
@@ -277,16 +335,17 @@ impl Renderer {
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
-    /// Draws one frame into `view`, with the model turned to where it is at `time_seconds`.
+    /// Draws one frame into `view`, with the scene turned to where it is at `time_seconds`.
     ///
     /// `view` must have the format and size this renderer was set up for.
     /// The caller decides what happens to the image afterwards (show it or save it).
     pub fn draw(&mut self, view: &wgpu::TextureView, time_seconds: f32) {
-        // Work out this frame's matrices and copy them into the uniform buffer.
-        // `write_buffer` is queued, so it happens before the draw we submit below.
-        let uniforms = self.uniforms(time_seconds);
+        // Work out this frame's matrices for every instance and copy them all into the
+        // draw buffer with one write. `write_buffer` is queued, so it happens before
+        // the draws we submit below.
+        let draws = self.draw_data(time_seconds);
         self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&draws));
 
         // We record GPU commands into an encoder. Nothing runs until we submit.
         let mut encoder = self
@@ -333,14 +392,24 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             // Group 0 matches `@group(0)` in the shader.
-            pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            pass.set_bind_group(0, &self.draw_bind_group, &[]);
             // Slot 0 matches the first entry in the pipeline's `buffers` list.
             // `slice(..)` means "the whole buffer".
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             // Uint32 must match the `u32` type of `Mesh::indices`.
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            // Draw all the indices, starting at vertex 0, with 1 instance.
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            // One draw per instance: the mesh's part of the index buffer, its first
+            // vertex, and the instance range `i..i + 1`. The shader's `instance_index`
+            // is then `i`, which is where this instance's `DrawData` sits.
+            for (i, item) in self.items.iter().enumerate() {
+                let mesh = &self.meshes[item.mesh];
+                let i = i as u32;
+                pass.draw_indexed(
+                    mesh.first_index..mesh.first_index + mesh.index_count,
+                    mesh.base_vertex,
+                    i..i + 1,
+                );
+            }
         }
 
         if let Some(timer) = &self.timer {
@@ -352,16 +421,10 @@ impl Renderer {
         }
     }
 
-    /// Builds the matrices for time `t` (in seconds): the model matrix,
-    /// and projection * view * model.
-    fn uniforms(&self, t: f32) -> Uniforms {
-        // The angle comes from the time, not from the frame count, so the model
-        // spins at the same speed at any frame rate. It also means the same time
-        // always gives the same picture, which capture mode relies on.
-        // First fit the model to the view, then turn it.
-        let model = Mat4::rotation_y(t * 0.6) * self.fit_model;
-
-        // The camera sits a little above and in front of the model, looking at its centre.
+    /// Builds each instance's data for time `t` (in seconds): its model matrix,
+    /// projection * view * model, and its colour.
+    fn draw_data(&self, t: f32) -> Vec<DrawData> {
+        // The camera sits a little above and in front of the scene, looking at its centre.
         let view = Mat4::look_at(
             Vec3::new(0.0, 2.0, 6.0),
             Vec3::new(0.0, 0.0, 0.0),
@@ -371,10 +434,27 @@ impl Renderer {
         let aspect = self.width as f32 / self.height as f32;
         let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.1, 100.0);
 
-        Uniforms {
-            mvp: proj * view * model,
-            model,
-        }
+        // The angle comes from the time, not from the frame count, so the scene
+        // spins at the same speed at any frame rate. It also means the same time
+        // always gives the same picture, which capture mode relies on.
+        let spin = Mat4::rotation_y(t * 0.6);
+        // The same for every instance, so work it out once. `proj * view * model`
+        // is read as `(proj * view) * model`, so this gives exactly the same numbers.
+        let proj_view = proj * view;
+
+        self.items
+            .iter()
+            .map(|item| {
+                // `a * b` does `b` first: place the instance in the scene, fit the
+                // scene to the view, then turn it.
+                let model = spin * self.fit_model * item.transform;
+                DrawData {
+                    mvp: proj_view * model,
+                    model,
+                    base_color: item.base_color,
+                }
+            })
+            .collect()
     }
 }
 
@@ -401,9 +481,9 @@ pub struct WindowRenderer {
 }
 
 impl WindowRenderer {
-    /// Sets up the GPU for this window. Panics if that fails: without a GPU
-    /// there is nothing a window app can do.
-    pub async fn new(window: Arc<Window>) -> WindowRenderer {
+    /// Sets up the GPU for this window and uploads `scene`. Panics if that fails:
+    /// without a GPU there is nothing a window app can do.
+    pub async fn new(window: Arc<Window>, scene: &Scene) -> WindowRenderer {
         let instance = create_instance();
 
         // `window.clone()` copies the `Arc` pointer, not the window itself.
@@ -435,6 +515,7 @@ impl WindowRenderer {
             config.format,
             config.width,
             config.height,
+            scene,
         )
         .unwrap_or_else(|e| panic!("{e}"));
 
@@ -566,7 +647,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
 fn create_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
-    uniform_layout: &wgpu::BindGroupLayout,
+    draw_layout: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
     let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
@@ -575,7 +656,7 @@ fn create_pipeline(
     // Each entry is an `Option` because wgpu 30 allows empty groups.
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("main layout"),
-        bind_group_layouts: &[Some(uniform_layout)],
+        bind_group_layouts: &[Some(draw_layout)],
         immediate_size: 0,
     });
 

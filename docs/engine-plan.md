@@ -92,9 +92,9 @@ Why: performance has to be measured before any change to it can be judged. The G
 
 Why: the renderer knows only "one mesh with one matrix". Sponza has 103 meshes and 25 materials. The CPU-side data model is decided here, once, and stays free of wgpu types, so that the raw Vulkan and DX12 backends can reuse it later.
 
-- [ ] Depends on: P2.
-- [ ] Files: new `src/scene.rs`, `src/obj.rs`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs`.
-- [ ] Change: add these types. `obj::load` returns a `Scene`. The renderer uploads all meshes into one vertex buffer and one index buffer, keeps each mesh's range, keeps each instance's model matrix in a storage buffer, and issues one `draw_indexed` per instance.
+- [x] Depends on: P2.
+- [x] Files: new `src/scene.rs`, `src/obj.rs`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs`.
+- [x] Change: add these types. `obj::load` returns a `Scene`. The renderer uploads all meshes into one vertex buffer and one index buffer, keeps each mesh's range, keeps each instance's model matrix in a storage buffer, and issues one `draw_indexed` per instance.
 
   ```rust
   pub struct MeshId(pub u32);
@@ -110,11 +110,11 @@ Why: the renderer knows only "one mesh with one matrix". Sponza has 103 meshes a
   pub struct Instance { pub mesh: MeshId, pub transform: Mat4 }
   ```
 
-- [ ] Result you see: nothing changes on screen. This is a refactor.
-- [ ] Unit: `cargo test` passes. The existing `obj` tests are moved to the new return type.
-- [ ] Live, golden: `--capture` matches `tests/golden/teapot.png` with 0 changed pixels on `vulkan`.
-- [ ] Live, scale: a debug flag `--grid N` places N x N teapot instances. `--capture` with `--grid 3` shows 9 teapots. Look at the PNG to confirm.
-- [ ] Perf: the teapot bench passes the rule against P2.
+- [x] Result you see: nothing changes on screen. This is a refactor.
+- [x] Unit: `cargo test` passes. The existing `obj` tests are moved to the new return type.
+- [x] Live, golden: `--capture` matches `tests/golden/teapot.png` with 0 changed pixels on `vulkan`.
+- [x] Live, scale: a debug flag `--grid N` places N x N teapot instances. `--capture` with `--grid 3` shows 9 teapots. Look at the PNG to confirm.
+- [x] Perf: the teapot bench passes the rule against P2.
 
 ## P4 `camera`: fly through the scene
 

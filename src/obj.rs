@@ -13,51 +13,35 @@
 //!
 //! The file's own normals are ignored, and we work out smooth normals ourselves
 //! (see `compute_normals`). Many simple models, like our teapot, have none anyway.
+//!
+//! The result is a `Scene` with one mesh, one material (`BASE_COLOR`) and one
+//! instance that leaves the mesh where it is.
 
 use std::path::Path;
 
-use crate::math::Vec3;
+use crate::math::{Mat4, Vec3};
+use crate::scene::{Instance, Material, MaterialId, Mesh, MeshId, Scene};
 use crate::vertex::Vertex;
 
-/// A shape ready to upload to the GPU: corners, and the triangles that join them.
-/// `Debug` lets tests print it (`unwrap_err` needs that, to show what it got instead).
-#[derive(Debug)]
-pub struct Mesh {
-    pub vertices: Vec<Vertex>,
-    /// Three numbers per triangle, each one an index into `vertices`.
-    /// `u32` instead of `u16`, because models can have more than 65,535 vertices.
-    pub indices: Vec<u32>,
-}
-
-impl Mesh {
-    /// The smallest box that holds every vertex, as (min corner, max corner).
-    pub fn bounds(&self) -> (Vec3, Vec3) {
-        let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
-        let mut max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
-        for v in &self.vertices {
-            let p = Vec3::new(v.position[0], v.position[1], v.position[2]);
-            min = min.min(p);
-            max = max.max(p);
-        }
-        (min, max)
-    }
-}
+/// The colour every OBJ model gets. OBJ files keep their materials in a separate
+/// `.mtl` file, which we don't read. Linear (not sRGB) red, green, blue and alpha.
+const BASE_COLOR: [f32; 4] = [0.9, 0.55, 0.25, 1.0];
 
 /// Reads an OBJ file from disk.
 ///
-/// We return `Result<Mesh, String>`: either the mesh, or a message saying what went wrong.
+/// We return `Result<Scene, String>`: either the scene, or a message saying what went wrong.
 /// The caller decides what to do with an error. Here, `?` means "if this failed,
 /// return the error straight away", and `map_err` turns the I/O error into a `String`.
-pub fn load(path: &Path) -> Result<Mesh, String> {
+pub fn load(path: &Path) -> Result<Scene, String> {
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Turns the text of an OBJ file into a `Mesh`.
+/// Turns the text of an OBJ file into a `Scene` with one mesh.
 ///
 /// This is split out from `load` so tests can pass in a string, with no file needed.
-pub fn parse(text: &str) -> Result<Mesh, String> {
+pub fn parse(text: &str) -> Result<Scene, String> {
     let mut positions: Vec<Vec3> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
 
@@ -113,7 +97,20 @@ pub fn parse(text: &str) -> Result<Mesh, String> {
         })
         .collect();
 
-    Ok(Mesh { vertices, indices })
+    Ok(Scene {
+        meshes: vec![Mesh {
+            vertices,
+            indices,
+            material: MaterialId(0),
+        }],
+        materials: vec![Material {
+            base_color: BASE_COLOR,
+        }],
+        instances: vec![Instance {
+            mesh: MeshId(0),
+            transform: Mat4::IDENTITY,
+        }],
+    })
 }
 
 fn parse_float(part: Option<&str>, line_number: usize) -> Result<f32, String> {
@@ -185,9 +182,36 @@ fn compute_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
 mod tests {
     use super::*;
 
+    /// Checks that `parse` worked and gave exactly one mesh, and returns that mesh.
+    fn only_mesh(result: Result<Scene, String>) -> Mesh {
+        let mut scene = result.unwrap();
+        assert_eq!(scene.meshes.len(), 1);
+        scene.meshes.remove(0)
+    }
+
+    #[test]
+    fn a_file_is_one_mesh_one_material_and_one_instance() {
+        let scene = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert_eq!(scene.meshes.len(), 1);
+        assert_eq!(scene.meshes[0].material, MaterialId(0));
+        assert_eq!(
+            scene.materials,
+            vec![Material {
+                base_color: [0.9, 0.55, 0.25, 1.0],
+            }]
+        );
+        assert_eq!(
+            scene.instances,
+            vec![Instance {
+                mesh: MeshId(0),
+                transform: Mat4::IDENTITY,
+            }]
+        );
+    }
+
     #[test]
     fn reads_a_triangle() {
-        let mesh = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mesh = only_mesh(parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
         assert_eq!(mesh.vertices.len(), 3);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
     }
@@ -195,7 +219,7 @@ mod tests {
     #[test]
     fn counter_clockwise_triangle_faces_plus_z() {
         // Seen from +z, these corners go round counter-clockwise.
-        let mesh = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mesh = only_mesh(parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
         for v in &mesh.vertices {
             assert_eq!(v.normal, [0.0, 0.0, 1.0]);
         }
@@ -204,7 +228,7 @@ mod tests {
     #[test]
     fn splits_a_square_into_two_triangles() {
         let text = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n";
-        let mesh = parse(text).unwrap();
+        let mesh = only_mesh(parse(text));
         assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
     }
 
@@ -216,7 +240,7 @@ mod tests {
                     vt 0 0\n\
                     g group\n\
                     f 1/1/1 2//1 -1\n";
-        let mesh = parse(text).unwrap();
+        let mesh = only_mesh(parse(text));
         assert_eq!(mesh.indices, vec![0, 1, 2]);
     }
 
@@ -234,7 +258,7 @@ mod tests {
 
     #[test]
     fn bounds_hold_every_vertex() {
-        let mesh = parse("v -1 0 2\nv 3 -4 0\nv 0 5 1\nf 1 2 3\n").unwrap();
+        let mesh = only_mesh(parse("v -1 0 2\nv 3 -4 0\nv 0 5 1\nf 1 2 3\n"));
         let (min, max) = mesh.bounds();
         assert_eq!(min, Vec3::new(-1.0, -4.0, 0.0));
         assert_eq!(max, Vec3::new(3.0, 5.0, 2.0));

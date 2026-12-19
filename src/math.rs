@@ -204,6 +204,20 @@ impl Mat4 {
             ],
         }
     }
+
+    /// Moves the point `p` by this matrix: the matrix times (x, y, z, 1).
+    ///
+    /// `w = 1` means "a point", so translation moves it. The result's `w` is dropped,
+    /// which is right for moves, turns and scales (their last row is 0, 0, 0, 1),
+    /// but not for a projection matrix.
+    pub fn transform_point(&self, p: Vec3) -> Vec3 {
+        let c = &self.cols;
+        Vec3::new(
+            c[0][0] * p.x + c[1][0] * p.y + c[2][0] * p.z + c[3][0],
+            c[0][1] * p.x + c[1][1] * p.y + c[2][1] * p.z + c[3][1],
+            c[0][2] * p.x + c[1][2] * p.y + c[2][2] * p.z + c[3][2],
+        )
+    }
 }
 
 // `a * b` means "do `b` first, then `a`". So `proj * view * model` moves a point
@@ -263,6 +277,18 @@ mod tests {
         // `a * b` does `b` first: scale by 2, then move up by 1.
         let m = Mat4::translation(Vec3::new(0.0, 1.0, 0.0)) * Mat4::scale(2.0);
         assert_close(transform(m, [1.0, 1.0, 1.0, 1.0]), [2.0, 3.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn transform_point_scales_then_moves() {
+        let m = Mat4::translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::scale(2.0);
+        assert_eq!(
+            m.transform_point(Vec3::new(1.0, -1.0, 0.5)),
+            Vec3::new(3.0, 0.0, 4.0)
+        );
+        // The identity leaves a point exactly where it was.
+        let p = Vec3::new(0.3, -7.25, 1e-3);
+        assert_eq!(Mat4::IDENTITY.transform_point(p), p);
     }
 
     #[test]

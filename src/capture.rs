@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::renderer::{self, Renderer};
+use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
 
 // 8 bits per channel, red-green-blue-alpha in that order, which is the byte order a
@@ -35,8 +36,8 @@ struct Offscreen {
 }
 
 /// Opens a GPU and sets up a renderer that draws into an offscreen texture of
-/// `width` x `height` pixels.
-fn open_offscreen(width: u32, height: u32) -> Result<Offscreen, String> {
+/// `width` x `height` pixels, with `scene` uploaded.
+fn open_offscreen(scene: &Scene, width: u32, height: u32) -> Result<Offscreen, String> {
     // No window, so no surface: any GPU will do.
     let instance = renderer::create_instance();
     let gpu = pollster::block_on(renderer::open_gpu(&instance, None))?;
@@ -61,7 +62,7 @@ fn open_offscreen(width: u32, height: u32) -> Result<Offscreen, String> {
 
     // The renderer takes ownership of the device and queue. We reach them
     // through `renderer.device` and `renderer.queue` from now on.
-    let renderer = Renderer::new(gpu.device, gpu.queue, FORMAT, width, height)?;
+    let renderer = Renderer::new(gpu.device, gpu.queue, FORMAT, width, height, scene)?;
     Ok(Offscreen {
         renderer,
         texture,
@@ -70,14 +71,21 @@ fn open_offscreen(width: u32, height: u32) -> Result<Offscreen, String> {
     })
 }
 
-/// Draws one frame of `width` x `height` pixels at `time_seconds` and saves it to `path` as a PNG.
-pub fn capture(path: &Path, width: u32, height: u32, time_seconds: f32) -> Result<(), String> {
+/// Draws one frame of `scene`, `width` x `height` pixels, at `time_seconds` and saves it
+/// to `path` as a PNG.
+pub fn capture(
+    scene: &Scene,
+    path: &Path,
+    width: u32,
+    height: u32,
+    time_seconds: f32,
+) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         texture,
         view,
         ..
-    } = open_offscreen(width, height)?;
+    } = open_offscreen(scene, width, height)?;
 
     // When the GPU copies a texture into a buffer, each row in the buffer must start
     // at a multiple of 256 bytes (COPY_BYTES_PER_ROW_ALIGNMENT). So we pad each row
@@ -163,20 +171,20 @@ pub fn capture(path: &Path, width: u32, height: u32, time_seconds: f32) -> Resul
     .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// Draws `frames` frames of `width` x `height` pixels, after some warm-up frames, and
+/// Draws `frames` frames of `scene`, `width` x `height` pixels, after some warm-up frames, and
 /// prints the median, p95 and max time per frame: on the GPU (whole frame and each
 /// pass) and on the CPU.
 ///
 /// Each frame waits for the GPU to finish before the next one starts. That is slower
 /// than a real app, but it means every frame's timestamps can be read at once, and the
 /// CPU time covers the whole frame, from `draw` until the GPU is done.
-pub fn bench(frames: u32, width: u32, height: u32) -> Result<(), String> {
+pub fn bench(scene: &Scene, frames: u32, width: u32, height: u32) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         view,
         gpu_label,
         ..
-    } = open_offscreen(width, height)?;
+    } = open_offscreen(scene, width, height)?;
 
     let mut cpu_ms = Vec::with_capacity(frames as usize);
     let mut gpu_times: Vec<GpuFrameTimes> = Vec::with_capacity(frames as usize);

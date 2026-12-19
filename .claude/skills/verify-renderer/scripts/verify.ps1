@@ -20,6 +20,8 @@
 
   # No window: time 600 frames, 5 times, in a release build. Prints JSON, then the run folder.
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
+  # The same with 10 x 10 teapots. -ExtraArgs adds flags for the exe (capture and bench).
+  pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5 -ExtraArgs --grid,10
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
@@ -46,7 +48,11 @@ param(
     # Bench also uses -Size. Locals must not be called $frames or $runs: PowerShell
     # names ignore case, so those would be these parameters.
     [int]$Frames = 600,
-    [int]$Runs = 5
+    [int]$Runs = 5,
+    # capture and bench: more arguments for the exe, added after the others.
+    # For example `-ExtraArgs --grid,3` or `-ExtraArgs "--grid 3"`. Each item is also
+    # split at spaces and commas, because `pwsh -File` passes `--grid,3` as one string.
+    [string[]]$ExtraArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -204,6 +210,11 @@ function Get-BenchMedian([string]$Text, [string]$Label) {
     # Invariant culture: the exe always writes "0.0102", whatever the PC's language settings.
     if (-not [double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$value)) { return $null }
     return $value
+}
+
+# Turns -ExtraArgs into a flat list of exe arguments, split at spaces and commas.
+function Split-ExtraArgs([string[]]$Items) {
+    @($Items | ForEach-Object { $_ -split "[\s,]+" } | Where-Object { $_ })
 }
 
 # The middle value. With an even count, the mean of the two middle values.
@@ -387,6 +398,7 @@ switch ($Command) {
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
         $exeArgs = @('--capture', "`"$outPath`"", '--size', $Size, '--time', $Time)
+        $exeArgs += Split-ExtraArgs $ExtraArgs
         Write-Step $runDir "capture backend=$Backend args=$($exeArgs -join ' ')"
         $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
             -RedirectStandardOutput $stdout -RedirectStandardError $stderr
@@ -440,6 +452,7 @@ switch ($Command) {
         $childEnv = @{ WGPU_BACKEND = if ($Backend -eq 'default') { $null } else { $Backend } }
         if ($RustLog) { $childEnv.RUST_LOG = $RustLog }
         $exeArgs = @('--bench', $Frames, '--size', $Size)
+        $exeArgs += Split-ExtraArgs $ExtraArgs
         Write-Step $runDir "bench backend=$Backend runs=$Runs args=$($exeArgs -join ' ')"
 
         $gpuMedians = @(); $cpuMedians = @(); $failures = @(); $gpuSupported = $true

@@ -38,6 +38,8 @@ Teapot baselines, RTX 3090, driver 617.24, 2560x1440, 600 frames, 5 runs (2026-1
 | vulkan | 0.0102 ms | 0 | 0.2097 ms | 0.0158 ms |
 | dx12 | 0.0082 ms | 0 | 0.2907 ms | 0.0266 ms |
 
+Heavier baseline for later PRs, 100 teapots (`-ExtraArgs --grid,10`), same settings (2026-12-18, P3): vulkan GPU median of medians 0.0553 ms, spread 0, CPU 0.2397 ms.
+
 ## Gotchas
 
 - On the RTX 3090 the GPU clock reports 1 ns per tick, but the timestamps move in steps of 1024 ns (seen in the raw values). So every GPU time is a whole number of 1.024 µs steps, and the teapot frame is only about 10 steps long. That is why the GPU spread is 0: every run lands on the same step. A change smaller than one step (about 10% of the teapot frame) can't be seen. Heavier scenes will have many more steps.

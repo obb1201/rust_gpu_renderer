@@ -25,6 +25,7 @@ Preconditions:
 - **Same twice.** Capture again to `vk2.png` with the same flags. Run `pwsh -NoProfile -File $v compare -A <scratch>\vk1.png -B <scratch>\vk2.png`. `exactDifferentPixels` is 0 and the exit code is 0.
 - **Same on DX12.** Capture with `-Backend dx12` to `dx12.png`. Run `compare -A vk1.png -B dx12.png -MaxFraction 0.001`. The exit code is 0. On the RTX 3090 both backends gave a byte-identical image (`exactDifferentPixels: 0`).
 - **Golden.** Run `compare -A tests\golden\teapot.png -B <scratch>\vk1.png`. `exactDifferentPixels` is 0. A PR that changes the picture on purpose replaces the golden image and says so.
+- **Grid.** Capture with `-ExtraArgs --grid,3`. stdout has `Grid: 3 x 3 = 9 instances`. Open the PNG: 9 teapots in a 3x3 grid, all facing the same way. With `-ExtraArgs --grid,1` the PNG matches the golden image with `exactDifferentPixels` 0.
 - **Bad arguments.** Run the exe with `--size 800x600`, with `--capture` alone and with `--capture x.png --time abc`. Each prints one `error: ... usage: ...` line on stderr and exits with code 2.
 - **Proof.** Keep each run folder (`stdout.txt`, `stderr.txt`, `exitcode.txt`, the PNG copy) and the `compare` JSON.
 
