@@ -1,0 +1,89 @@
+---
+name: verify-renderer
+description: Drive the real rust_gpu_renderer desktop window on Windows (launch with a chosen wgpu backend, read the title, screenshot, resize, minimize, close) and capture evidence that a change works. Use after any change to src/, shaders, assets or dependencies, or when asked to prove the renderer still draws, spins, resizes or picks the right backend.
+---
+
+# Verify the renderer
+
+The app is a single Windows desktop window (winit + wgpu) that draws the Utah teapot spinning. It takes no keyboard or mouse input. A user can only: pick a backend with `WGPU_BACKEND`, watch the window (the title shows GPU, backend and FPS), resize or minimize it, and close it. `cargo test` covers `math.rs` and `obj.rs` but never opens a window. This skill is how you prove the real app works.
+
+Everything goes through one helper, `scripts/verify.ps1` (PowerShell 7). Below, `$v` is its path:
+
+```powershell
+$v = '<repo>\.claude\skills\verify-renderer\scripts\verify.ps1'
+```
+
+Run each command as `pwsh -NoProfile -File $v <command> ...`. Commands that act on a running instance take `-Run <run folder>`, which `launch` prints as its last output line.
+
+Features and their exact recipes are in [features/README.md](features/README.md). Read the index, then the feature file for what you changed.
+
+## Launch
+
+1. Build once: `pwsh -NoProfile -File $v build` (runs `cargo build`; the helper drives `target/debug/rust_gpu_renderer.exe`).
+2. Start an instance:
+
+   ```powershell
+   $run = pwsh -NoProfile -File $v launch -Backend vulkan | Select-Object -Last 1
+   ```
+
+   `-Backend` is `default` (wgpu picks), `vulkan`, `dx12` or `gl`. `-RustLog warn` sets `RUST_LOG` to show more wgpu logging. `-TimeoutSec` defaults to 30.
+
+**Ready** means both: stdout has `Loaded ... triangles`, and the window title contains `FPS`. The title only shows FPS after a full second of frames was drawn and presented, so this proves real rendering, not just a live process. Launch exits 1 and prints `NOT READY` if this doesn't happen in time. Then read `stdout.txt` and `stderr.txt` in the run folder.
+
+Each launch makes a new run folder, `target/verify/<time>-<backend>-<n>/`. Several instances can run side by side: there are no ports or shared data. Never drive an instance that a run of yours did not start.
+
+**Teardown:** `close` (the normal path, see Drive), then always `cleanup`.
+
+## Doctor
+
+```powershell
+pwsh -NoProfile -File $v doctor -Run $run
+```
+
+Read-only. Prints JSON and exits 1 unless all of these hold:
+
+- `processAlive`: the process with the saved PID and start time is still running (so it is ours, not a reused PID).
+- `windowValid`: the saved window handle still exists. `title` shows GPU, backend and FPS.
+- `binaryFresh`: the exe is newer than every file in `src/` and `assets/`. If false, you are testing an old build: close, `build`, launch again.
+- `stderrErrors` is false: no `ERROR` or `panicked` in stderr.
+
+Run doctor right after launch, and again whenever something looks wrong.
+
+## Drive
+
+| Command | User action it stands for | Output |
+|---|---|---|
+| `title -Run $run` | Read the title bar | the title text |
+| `screenshot -Run $run -Name <n>` | Look at the window | `<n>.png` plus `<n>.json`: size, `coveredFraction` (share of pixels that are not the clear colour), `bbox` of drawn pixels, background colour, title |
+| `spin -Run $run [-Name <n>]` | Watch it for half a second | two screenshots and `changedFraction`, the share of pixels that changed |
+| `resize -Run $run -Width W -Height H` | Drag the window border | client size before and after (W x H is the outer size, so the client is a bit smaller) |
+| `minimize -Run $run` / `restore -Run $run` | Minimize button / click the taskbar | `iconic` state, still alive, title after restore |
+| `close -Run $run` | Click the X button (sends `WM_CLOSE`) | `exited`, `exitCode`. Exits 1 unless the app quit by itself with code 0 |
+
+Every action is also written, with a timestamp, to `actions.log` in the run folder.
+
+Thresholds that mean "working" with the teapot at the default 800x600 window: `coveredFraction` about 0.03 to 0.10, `bbox` near the middle of the window, `changedFraction` above 0.005. A blank or black frame gives `coveredFraction` near 0. Always open the PNG with the Read tool as well. The numbers catch "nothing drawn", but only your eyes catch wrong colours, inside-out faces or stretched shapes.
+
+## Evidence
+
+Everything stays in the run folder, `target/verify/<run-id>/`: `stdout.txt`, `stderr.txt`, `actions.log`, `state.json`, and each screenshot's `.png` and `.json`. Report the run folder path with your result.
+
+Proof standards:
+
+- Use the real user path: the real exe, the real `WGPU_BACKEND` variable, real window messages. No test-only code paths or flags.
+- Capture the action and the state it produced: a screenshot before and after a resize, not only after.
+- Check side effects as well as pixels: stdout lines (GPU, model loaded and its counts), an empty stderr, and the exit code after close.
+- When a change touches backend-specific code (surface, formats, present), prove it on both `vulkan` and `dx12`.
+- Report anything you could not drive as not verified, with the reason. Never count a different path as proof.
+
+## Cleanup
+
+```powershell
+pwsh -NoProfile -File $v cleanup -Run $run
+```
+
+This stops the renderer only if it is still the process this run started (same PID and start time). It never kills by process name, and never deletes the run folder. Run it after every run, failed ones too. The evidence stays in `target/verify/`. Note that `cargo clean` deletes it.
+
+## Helpers
+
+`scripts/verify.ps1` is the only helper. Its commands are: `build`, `launch`, `doctor`, `title`, `screenshot`, `spin`, `resize`, `minimize`, `restore`, `close` and `cleanup`. Usage examples are in the comment at the top of the script. It needs PowerShell 7 (`pwsh`) on Windows, and an unlocked desktop, because screenshots copy pixels from the screen.

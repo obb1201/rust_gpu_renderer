@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. Newest entries go first.
 
+## 2026-12-18
+
+- Added `docs/engine-plan.md`: the plan to grow the renderer into a high-quality graphics engine. Phase 1, "Foundations", is planned in detail as seven PRs: frame capture, GPU timing, a scene data model, a fly camera, glTF geometry, textures, and HDR with tone mapping. Phases 2 to 6 are listed in outline.
+
+- Added a Claude Code verification skill, `.claude/skills/verify-renderer/`. Its helper script (`scripts/verify.ps1`) launches the real renderer with a chosen backend, reads the window title, takes screenshots and measures them, resizes, minimizes and closes the window, and keeps the evidence in `target/verify/<run>/`. `features/` describes how to check startup and backend choice, the teapot render, resize and minimize, and close. Tested on Vulkan and DX12.
+
 ## 2026-10-25
 
 - Added `README.md`: why this repo exists (learning Rust by comparing it with C++, using graphics rendering from my game-industry background), the plan, progress, and how to build and run. Added a teapot screenshot (`docs/teapot.png`) for it.

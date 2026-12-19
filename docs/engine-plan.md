@@ -1,0 +1,177 @@
+# Plan: a high-quality graphics engine
+
+Goal: grow `rust_gpu_renderer` into an engine that draws a real game scene with the lighting quality of a current console game.
+
+The measurable target is the Khronos **Sponza** scene, drawn at 2560x1440 and 60 FPS or better on the RTX 3090. It has physically based materials, shadows, image-based lighting, ambient occlusion, temporal anti-aliasing and bloom. Scope is the renderer only. An editor, physics, audio and animation are not part of this plan.
+
+This file plans phase 1, "Foundations", in detail, as seven pull requests (PRs). Phases 2 to 6 are listed at the end. Each of them gets its own detailed plan when the phase before it lands.
+
+## Decisions this plan makes
+
+Each decision can be reversed. Say which one you want changed before work starts.
+
+1. **Features before the raw Vulkan port.** `CLAUDE.md` puts the raw Vulkan backend next. This plan builds phase 1 on wgpu first, because every phase 1 PR except P1 and P2 is CPU-side data or shader work that a later backend reuses. The ordering question comes back after phase 1, see "Later phases".
+2. **Hand-written glTF reader, with crates for generic formats.** The glTF reader is hand-written, like the OBJ reader. JSON parsing uses `serde_json` with `serde` derive. PNG and JPEG use the `image` crate. JSON and JPEG decoding teach nothing about graphics, and a JPEG decoder is a project of its own.
+3. **No command-line crate.** Flags are read from `std::env::args` by hand.
+
+## Facts this plan rests on
+
+These facts were measured on 2026-12-18 on this machine, with wgpu 30.0.1 and NVIDIA driver 617.24.
+
+- The adapter reports `TIMESTAMP_QUERY`, `TIMESTAMP_QUERY_INSIDE_PASSES`, bindless texture arrays (`TEXTURE_BINDING_ARRAY`, non-uniform indexing, partially bound arrays) and `MULTI_DRAW_INDIRECT_COUNT` on both Vulkan and DX12.
+- `EXPERIMENTAL_RAY_QUERY`, `EXPERIMENTAL_RAY_TRACING_PIPELINES` and `EXPERIMENTAL_MESH_SHADER` are reported on Vulkan only. DX12 reports none of them.
+- Sponza at commit `6927e3f720516e33929f0361d564a2c075f4b3d2` of `KhronosGroup/glTF-Sample-Assets` has 71 files and 52.7 MB in total: `Sponza.gltf`, `Sponza.bin`, 65 JPEG and 4 PNG textures. It has 1 node with a scale, 1 mesh with 103 triangle-list primitives, 262,267 triangles, `u16` indices, 25 materials and no extensions. 3 materials use `alphaMode: MASK` with `doubleSided`. 102 of 103 primitives carry `TANGENT`.
+- The window's FPS counter cannot measure performance, because the present mode is Fifo (vsync) and caps it at about 60.
+
+## Landing order and dependencies
+
+The seven PRs form one chain. Each PR branches from the one before it, because almost all of them edit `src/renderer.rs`.
+
+```text
+P1 capture -> P2 gpu-timing -> P3 scene-model -> P4 camera -> P5 gltf-geometry -> P6 textures -> P7 hdr-tonemap
+```
+
+| PR | Depends on | Files it may touch | Waits for your review |
+|---|---|---|---|
+| P1 `capture` | trunk | `src/main.rs`, `src/renderer.rs`, `Cargo.toml`, `tests/golden/`, `.claude/skills/verify-renderer/` | no |
+| P2 `gpu-timing` | P1 | `src/main.rs`, `src/renderer.rs`, new `src/timing.rs`, `.claude/skills/verify-renderer/` | no |
+| P3 `scene-model` | P2 | new `src/scene.rs`, `src/obj.rs`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs` | no |
+| P4 `camera` | P3 | new `src/camera.rs`, `src/main.rs`, `src/renderer.rs`, `src/math.rs`, `.claude/skills/verify-renderer/` | **yes**, it changes how the app feels to use |
+| P5 `gltf-geometry` | P4 | new `src/gltf.rs`, `src/scene.rs`, `src/main.rs`, `src/math.rs`, `Cargo.toml`, `.gitignore`, new `scripts/fetch-assets.ps1`, `tests/golden/` | no |
+| P6 `textures` | P5 | `src/vertex.rs`, `src/gltf.rs`, `src/scene.rs`, `src/renderer.rs`, `src/shader.wgsl`, `Cargo.toml`, `tests/golden/` | no |
+| P7 `hdr-tonemap` | P6 | `src/renderer.rs`, new `src/tonemap.wgsl`, `src/main.rs`, `tests/golden/` | **yes**, you pick the look |
+
+Every PR also updates `docs/CHANGELOG.md` and, where the layout changes, the "Code layout" part of `CLAUDE.md`.
+
+## How every PR is verified
+
+A PR is verified only when its unit, live and perf boxes are all checked. Passing tests alone does not verify a PR.
+
+- **Unit** means `cargo test`, `cargo clippy` and `cargo fmt --check` pass.
+- **Live** means the real app runs through the `verify-renderer` skill (`.claude/skills/verify-renderer/`), with the scenario and the pass rule that the PR lists. Run it on both `vulkan` and `dx12`.
+- **Perf** means the bench mode from P2, in a release build. First measure the parent branch 5 times and record the median and the spread, which is the highest minus the lowest median. Then measure the PR 5 times. A PR fails when its median GPU time is higher than the parent median plus the larger of the spread and 5%. P1 and P2 have no perf box, because the probe does not exist before P2 lands.
+- A **golden image** is a saved PNG of a known-good frame in `tests/golden/`. P1 adds `verify.ps1 compare`, which reports the fraction of pixels that differ by more than 24 in any channel. Each PR says which golden images must still match, and which ones it replaces on purpose.
+
+## P1 `capture`: render one frame to a PNG without a window
+
+Why: every later PR needs a frame that is the same on every run. The spinning teapot in a window never gives the same frame twice.
+
+- [ ] Depends on: trunk.
+- [ ] Files: `src/main.rs`, `src/renderer.rs`, `Cargo.toml` (add `image` with only the `png` feature), `tests/golden/teapot.png`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/capture.md`.
+- [ ] Change: add `cargo run -- --capture <out.png> [--size WxH] [--time SECONDS]`. It opens no window. It renders one frame into an offscreen `Rgba8UnormSrgb` texture, with the animation clock set to `--time`, copies the texture to a buffer, writes the PNG and exits with code 0. `Renderer` splits into the device part and a render target, `enum Target { Window(..), Offscreen(..) }`, so that both modes share the same draw code. Add `verify.ps1 compare -A <png> -B <png>`.
+- [ ] Result you see: `--capture out.png --size 800x600 --time 1` writes a PNG of the teapot, and the window mode still works.
+- [ ] Unit: `cargo test` passes.
+- [ ] Live, determinism: capture twice on `vulkan` with the same flags. `compare` reports 0 changed pixels.
+- [ ] Live, backends: capture on `vulkan` and on `dx12`. `compare` reports at most 0.001 changed. Save the Vulkan capture as `tests/golden/teapot.png`.
+- [ ] Live, window: run the `teapot-render` and `close` recipes of `verify-renderer`. Both pass.
+
+## P2 `gpu-timing`: measure GPU time per frame
+
+Why: performance has to be measured before any change to it can be judged. The GPU writes a timestamp before and after each pass, and the difference is the GPU time.
+
+- [ ] Depends on: P1.
+- [ ] Files: `src/main.rs`, `src/renderer.rs`, new `src/timing.rs`, `.claude/skills/verify-renderer/scripts/verify.ps1`, `.claude/skills/verify-renderer/SKILL.md`.
+- [ ] Change: request `TIMESTAMP_QUERY` when the adapter has it, and write timestamps around each render pass. Add `--bench <frames>` to the offscreen mode. It renders the given number of frames after 60 warm-up frames, then prints the median, p95 and maximum GPU milliseconds per pass and for the whole frame, plus CPU milliseconds per frame. In window mode, show the GPU frame time in the title next to the FPS. Add `verify.ps1 bench`, which runs the release binary 5 times and prints the median of the medians and the spread.
+- [ ] Result you see: the title reads, for example, `... | 60 FPS (16.67 ms) | GPU 0.12 ms`.
+- [ ] Unit: `cargo test` passes. A test for the median and p95 math in `timing.rs` passes.
+- [ ] Live: `--bench 600 --size 2560x1440` on `vulkan` and on `dx12` prints every number, and none is 0 or NaN. A frame drawn twice must cost more than one frame, so check it: `--bench` with 1 draw and with 2 draws of the teapot gives a higher GPU time for 2 draws.
+- [ ] Live, golden: `--capture` still matches `tests/golden/teapot.png` with 0 changed pixels.
+- [ ] Record: the teapot baseline at 2560x1440 for both backends, in the PR description.
+
+## P3 `scene-model`: one data model for everything that is drawn
+
+Why: the renderer knows only "one mesh with one matrix". Sponza has 103 meshes and 25 materials. The CPU-side data model is decided here, once, and stays free of wgpu types, so that the raw Vulkan and DX12 backends can reuse it later.
+
+- [ ] Depends on: P2.
+- [ ] Files: new `src/scene.rs`, `src/obj.rs`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs`.
+- [ ] Change: add these types. `obj::load` returns a `Scene`. The renderer uploads all meshes into one vertex buffer and one index buffer, keeps each mesh's range, keeps each instance's model matrix in a storage buffer, and issues one `draw_indexed` per instance.
+
+  ```rust
+  pub struct MeshId(pub u32);
+  pub struct MaterialId(pub u32);
+
+  pub struct Scene {
+      pub meshes: Vec<Mesh>,
+      pub materials: Vec<Material>,
+      pub instances: Vec<Instance>,
+  }
+  pub struct Mesh { pub vertices: Vec<Vertex>, pub indices: Vec<u32>, pub material: MaterialId }
+  pub struct Material { pub base_color: [f32; 4] }
+  pub struct Instance { pub mesh: MeshId, pub transform: Mat4 }
+  ```
+
+- [ ] Result you see: nothing changes on screen. This is a refactor.
+- [ ] Unit: `cargo test` passes. The existing `obj` tests are moved to the new return type.
+- [ ] Live, golden: `--capture` matches `tests/golden/teapot.png` with 0 changed pixels on `vulkan`.
+- [ ] Live, scale: a debug flag `--grid N` places N x N teapot instances. `--capture` with `--grid 3` shows 9 teapots. Look at the PNG to confirm.
+- [ ] Perf: the teapot bench passes the rule against P2.
+
+## P4 `camera`: fly through the scene
+
+Why: a scene like Sponza can't be inspected from one fixed view. A fly camera keeps a position and two angles, yaw and pitch, and builds the view matrix from them every frame.
+
+- [ ] Depends on: P3.
+- [ ] Files: new `src/camera.rs`, `src/main.rs`, `src/renderer.rs`, `src/math.rs`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/camera.md`.
+- [ ] Change: hold W, A, S or D to move, Q or E to move down or up, and hold Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the move speed. Add `--camera x,y,z,yaw,pitch` to set the start pose, which `--capture` also uses. The start pose frames the scene's bounding box. Add `verify.ps1 key -Key W -Ms 1000` and `verify.ps1 drag -Dx 200 -Dy 0`, which send real input with `SendInput`.
+- [ ] Result you see: you can walk around the teapot.
+- [ ] Unit: `cargo test` passes. New `math.rs` tests check that yaw 0 and pitch 0 look along -Z, and that pitch is limited to plus or minus 89 degrees.
+- [ ] Live, move: hold W for 1 second. The teapot's `bbox` from `screenshot` is larger than before.
+- [ ] Live, look: drag 200 pixels to the right. The teapot's `bbox` center moves left.
+- [ ] Live, golden: `--capture` with the default camera matches `tests/golden/teapot.png`.
+- [ ] Perf: the teapot bench passes the rule against P3.
+- [ ] Review: you try the controls before merge. Speeds and mouse sensitivity are your call.
+
+## P5 `gltf-geometry`: load Sponza's geometry
+
+Why: glTF is the standard format for real-time 3D scenes. Its data sits in binary buffers, and "accessors" describe how to read each array of vertex data from them. That indirection is the main thing to learn here.
+
+- [ ] Depends on: P4.
+- [ ] Files: new `src/gltf.rs`, `src/scene.rs`, `src/main.rs`, `src/math.rs`, `Cargo.toml` (add `serde` and `serde_json`), `.gitignore` (add `assets/external/`), new `scripts/fetch-assets.ps1`, new `tests/golden/sponza-geometry.png`.
+- [ ] Change: `scripts/fetch-assets.ps1` downloads Sponza at commit `6927e3f720516e33929f0361d564a2c075f4b3d2` into `assets/external/sponza/` and checks the SHA-256 of `Sponza.gltf` and `Sponza.bin`. `gltf::load(path) -> Result<Scene, String>` reads `.gltf` files with external `.bin` buffers. It supports the `POSITION` and `NORMAL` attributes, `u16` and `u32` indices, triangle-list mode, node `matrix`, `translation`, `rotation` and `scale` along the node tree, and `baseColorFactor`. Anything else gives a clear error, not a panic. Add `--scene <path>`. `.obj` paths still use `obj::load`.
+- [ ] Result you see: Sponza's arches and columns, untextured, lit by the existing light.
+- [ ] Unit: tests with a hand-written two-triangle `.gltf` and `.bin` in `tests/data/` check vertex counts, index values, a node transform and the error for a missing attribute.
+- [ ] Live: `--scene assets/external/sponza/Sponza.gltf` prints `103 meshes, 262267 triangles`. Capture it with a fixed `--camera` and look at the PNG. Then save it as `tests/golden/sponza-geometry.png`.
+- [ ] Live, teapot: the teapot golden still matches.
+- [ ] Perf: record the first Sponza bench at 2560x1440. It has no parent number. Write down which pass dominates.
+
+## P6 `textures`: textured materials and alpha masking
+
+Why: textures carry most of a scene's detail. Mipmaps are smaller copies of a texture. The GPU picks the copy that matches the on-screen size, which removes flicker on distant surfaces.
+
+- [ ] Depends on: P5.
+- [ ] Files: `src/vertex.rs` (add `uv`), `src/gltf.rs`, `src/scene.rs` (add `images`, a `base_color_texture`, and `alpha: AlphaMode`), `src/renderer.rs`, `src/shader.wgsl`, `Cargo.toml` (add the `jpeg` feature of `image`), `tests/golden/`.
+- [ ] Change: decode PNG and JPEG images, build the mip chain on the CPU, and upload base color textures as `Rgba8UnormSrgb`. Read the glTF sampler, using repeat wrapping, trilinear filtering and 16x anisotropic filtering. Give each material one bind group. Add `enum AlphaMode { Opaque, Mask { cutoff: f32 } }`. Masked materials discard pixels below the cutoff and use a second pipeline without back-face culling. Print the scene load time.
+- [ ] Result you see: Sponza with its stone, fabric and plant textures. The leaves are cut out, not drawn as squares.
+- [ ] Unit: tests check the mip count and size for a 1024x512 image, and `AlphaMode` parsing.
+- [ ] Live: a Sponza capture from the P5 camera pose. Look at it. Textures are not stretched or upside down, and the plants have holes between the leaves. Save it as `tests/golden/sponza-textured.png`, which replaces `sponza-geometry.png`.
+- [ ] Live, motion: in window mode, fly to the far end of the atrium. The floor does not shimmer at a distance.
+- [ ] Perf: Sponza GPU time passes the rule against P5, with a 20% allowance, because texture sampling is new work. The load time in a release build is under 5 seconds. This 5-second figure is a guess, so replace it with the first measured value plus 20%.
+
+## P7 `hdr-tonemap`: HDR rendering and tone mapping
+
+Why: real light ranges from a dim corner to the bright sun, far beyond the 0 to 1 a screen can show. The scene is drawn into a 16-bit float target, and a tone-mapping pass compresses that range for the screen. Every later lighting feature needs this.
+
+- [ ] Depends on: P6.
+- [ ] Files: `src/renderer.rs`, new `src/tonemap.wgsl`, `src/main.rs`, `tests/golden/`.
+- [ ] Change: draw the scene into an `Rgba16Float` target, then run a full-screen pass that applies exposure and a tone curve and writes to the sRGB swapchain or the capture target. Add `--exposure <EV>`. The T key cycles the tone curve through `none`, Reinhard, ACES (fitted) and AgX, and the current curve shows in the title.
+- [ ] Result you see: the same scene, with bright areas that roll off smoothly instead of clipping to flat white.
+- [ ] Unit: `cargo test` passes.
+- [ ] Live: with tone curve `none` and exposure 0, the Sponza capture matches `sponza-textured.png` with at most 0.001 changed pixels. Capture once per curve and look at all four.
+- [ ] Perf: the tone-mapping pass, timed on its own by P2's timestamps, costs at most 0.2 ms at 2560x1440. This 0.2 ms figure is a guess, so record the measured value.
+- [ ] Review: you pick the default curve from the four captures before merge.
+
+## Later phases
+
+Each phase gets a plan like this one after the phase before it lands.
+
+2. **Physically based shading.** Normal maps, using Sponza's tangents. Metallic-roughness materials with the GGX specular model. Image-based lighting from an HDR environment map: a prefiltered specular map, an irradiance map and a BRDF lookup table. One sun light.
+3. **Shadows and many lights.** Cascaded shadow maps for the sun. Clustered forward shading for hundreds of point lights and spot lights, with shadows for the nearest ones.
+4. **Post-processing.** Motion vectors and temporal anti-aliasing (TAA). Ground-truth ambient occlusion (GTAO). Bloom. Automatic exposure. Screen-space reflections.
+5. **GPU-driven rendering.** Bindless material textures. GPU frustum culling and occlusion culling with a depth pyramid. `multi_draw_indexed_indirect_count`, so that one draw call draws the whole scene.
+6. **Ray tracing and the raw APIs.** Ray-traced shadows and reflections. On wgpu, these exist only on Vulkan and only as experimental features. The decision for this phase is when to build the raw Vulkan (`ash`) and DX12 (`windows`) backends. One option is after phase 1, while the renderer is still small. The other is at phase 6, when wgpu cannot do what the phase needs. Make this call when phase 1 lands.
+
+## What this plan does not prove yet
+
+- The perf budgets in P6 and P7 are guesses. Each one is replaced by the first measured number.
+- Whether DX12 and Vulkan produce identical pixels after P6 is untested. Texture filtering can differ by driver, so the backend comparison may need a looser limit from P6 on.
+- Bistro, a larger test scene, is not in glTF format. Phase 5 needs a heavier scene than Sponza, and choosing one is left to that phase's plan.

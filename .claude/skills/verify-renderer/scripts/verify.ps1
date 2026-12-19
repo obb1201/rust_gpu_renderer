@@ -1,0 +1,319 @@
+<#
+.SYNOPSIS
+  Drives the rust_gpu_renderer window for verification: launch, inspect, screenshot,
+  resize, minimize, close, clean up. Every run gets its own folder under target/verify/.
+
+.EXAMPLE
+  $run = pwsh -File verify.ps1 launch -Backend vulkan     # prints the run folder
+  pwsh -File verify.ps1 doctor     -Run $run
+  pwsh -File verify.ps1 screenshot -Run $run -Name first
+  pwsh -File verify.ps1 spin       -Run $run
+  pwsh -File verify.ps1 resize     -Run $run -Width 1200 -Height 500
+  pwsh -File verify.ps1 minimize   -Run $run
+  pwsh -File verify.ps1 restore    -Run $run
+  pwsh -File verify.ps1 close      -Run $run
+  pwsh -File verify.ps1 cleanup    -Run $run
+#>
+param(
+    [Parameter(Mandatory, Position = 0)]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup')]
+    [string]$Command,
+    [string]$Run,
+    [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
+    [string]$Backend = 'default',
+    [string]$Name = 'shot',
+    [int]$Width = 1200,
+    [int]$Height = 500,
+    [int]$TimeoutSec = 30,
+    [string]$RustLog
+)
+
+$ErrorActionPreference = 'Stop'
+$Repo = (Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
+$Exe = Join-Path $Repo 'target/debug/rust_gpu_renderer.exe'
+
+# Newer .NET versions split System.Drawing across more assemblies; reference the ones that exist.
+$refs = 'System.Drawing', 'System.Drawing.Common', 'System.Drawing.Primitives', 'System.Private.Windows.GdiPlus', 'System.Private.Windows.Core' |
+    Where-Object { try { [void][System.Reflection.Assembly]::Load($_); $true } catch { $false } }
+Add-Type -ReferencedAssemblies $refs -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class VR {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+
+    // Stops a child process from inheriting this script's stdin/stdout/stderr. Otherwise the
+    // renderer keeps the caller's output pipe open and the caller waits until the renderer exits.
+    public static void NoInheritStdHandles() {
+        foreach (var which in new[] { -10, -11, -12 }) SetHandleInformation(GetStdHandle(which), 1, 0);
+    }
+
+    public static string Title(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, sb.Capacity); return sb.ToString(); }
+
+    public static int[] ClientSize(IntPtr h) { RECT r; GetClientRect(h, out r); return new[] { r.Right - r.Left, r.Bottom - r.Top }; }
+
+    // Copies the window's client area from the screen. The window must be on top and visible.
+    public static Bitmap Capture(IntPtr h) {
+        var size = ClientSize(h);
+        var p = new POINT();
+        ClientToScreen(h, ref p);
+        var bmp = new Bitmap(size[0], size[1], PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(p.X, p.Y, 0, 0, new Size(size[0], size[1]));
+        return bmp;
+    }
+
+    static byte[] Bytes(Bitmap b) {
+        var data = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        var bytes = new byte[data.Stride * b.Height];
+        Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+        b.UnlockBits(data);
+        return bytes;
+    }
+
+    static bool Differs(byte[] a, int i, byte[] b, int j) {
+        return Math.Abs(a[i] - b[j]) > 24 || Math.Abs(a[i + 1] - b[j + 1]) > 24 || Math.Abs(a[i + 2] - b[j + 2]) > 24;
+    }
+
+    // Returns [coveredFraction, minX, minY, maxX, maxY, bgR, bgG, bgB]. "Covered" means the
+    // pixel differs from the clear colour (sampled near the top-left corner) by more than 24 in a
+    // channel. A 2-pixel border is skipped: the window edge can show stray pixels.
+    public static double[] Coverage(Bitmap b) {
+        var px = Bytes(b);
+        int n = 0, minX = int.MaxValue, minY = int.MaxValue, maxX = -1, maxY = -1;
+        int c = (4 * b.Width + 4) * 4;
+        var bg = new byte[] { px[c], px[c + 1], px[c + 2] };
+        for (int y = 2; y < b.Height - 2; y++)
+            for (int x = 2; x < b.Width - 2; x++) {
+                int i = (y * b.Width + x) * 4;
+                if (Differs(px, i, bg, 0)) {
+                    n++;
+                    if (x < minX) minX = x; if (y < minY) minY = y;
+                    if (x > maxX) maxX = x; if (y > maxY) maxY = y;
+                }
+            }
+        return new double[] { (double)n / ((b.Width - 4) * (b.Height - 4)), minX, minY, maxX, maxY, bg[2], bg[1], bg[0] };
+    }
+
+    // Fraction of pixels that changed between two same-size captures.
+    public static double Diff(Bitmap a, Bitmap b) {
+        if (a.Width != b.Width || a.Height != b.Height) return -1;
+        var pa = Bytes(a); var pb = Bytes(b);
+        int n = 0;
+        for (int i = 0; i < pa.Length; i += 4) if (Differs(pa, i, pb, i)) n++;
+        return (double)n / (a.Width * a.Height);
+    }
+}
+'@
+# Use real pixels, not DPI-scaled ones, so screen coordinates match the window. -4 = per-monitor v2.
+[void][VR]::SetProcessDpiAwarenessContext([IntPtr]::new(-4))
+
+function Write-Step([string]$RunDir, [string]$Text) {
+    $line = "$(Get-Date -Format 'HH:mm:ss.fff') $Text"
+    Add-Content -Path (Join-Path $RunDir 'actions.log') -Value $line
+    Write-Host $line
+}
+
+function Get-State([string]$RunDir) {
+    if (-not $RunDir) { throw 'Pass -Run <run folder> (printed by launch).' }
+    $file = Join-Path $RunDir 'state.json'
+    if (-not (Test-Path $file)) { throw "No state.json in $RunDir" }
+    Get-Content $file -Raw | ConvertFrom-Json
+}
+
+# Returns the process only if it is still the one this run started (same id and start time).
+function Get-OurProcess($State) {
+    $p = Get-Process -Id $State.pid -ErrorAction SilentlyContinue
+    if ($p -and $p.StartTime.Ticks -eq [int64]$State.startTicks) { return $p }
+    return $null
+}
+
+function Save-Shot([string]$RunDir, [IntPtr]$Hwnd, [string]$ShotName) {
+    $HWND_TOPMOST = [IntPtr]::new(-1); $HWND_NOTOPMOST = [IntPtr]::new(-2)
+    $flags = 0x0001 -bor 0x0002 -bor 0x0040   # NOSIZE | NOMOVE | SHOWWINDOW
+    [void][VR]::SetWindowPos($Hwnd, $HWND_TOPMOST, 0, 0, 0, 0, $flags)
+    Start-Sleep -Milliseconds 300   # let a few frames reach the screen
+    try {
+        $bmp = [VR]::Capture($Hwnd)
+    } finally {
+        [void][VR]::SetWindowPos($Hwnd, $HWND_NOTOPMOST, 0, 0, 0, 0, $flags)
+    }
+    $path = Join-Path $RunDir "$ShotName.png"
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $c = [VR]::Coverage($bmp)
+    $stats = [ordered]@{
+        file = $path; width = $bmp.Width; height = $bmp.Height
+        coveredFraction = [math]::Round($c[0], 4)
+        bbox = @{ minX = $c[1]; minY = $c[2]; maxX = $c[3]; maxY = $c[4] }
+        background = @{ r = $c[5]; g = $c[6]; b = $c[7] }
+        title = [VR]::Title($Hwnd)
+    }
+    $stats | ConvertTo-Json | Set-Content (Join-Path $RunDir "$ShotName.json")
+    return @{ bitmap = $bmp; stats = $stats }
+}
+
+switch ($Command) {
+    'build' {
+        Push-Location $Repo
+        try { cargo build; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
+    }
+
+    'launch' {
+        if (-not (Test-Path $Exe)) { throw "No binary at $Exe. Run: verify.ps1 build" }
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        $out = Join-Path $runDir 'stdout.txt'; $err = Join-Path $runDir 'stderr.txt'
+
+        # The child inherits this script's environment, so set the backend here only.
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        if ($RustLog) { $env:RUST_LOG = $RustLog }
+        [VR]::NoInheritStdHandles()
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+
+        $state = [ordered]@{ pid = $p.Id; startTicks = $p.StartTime.Ticks; backend = $Backend; exe = $Exe; hwnd = 0 }
+        $state | ConvertTo-Json | Set-Content (Join-Path $runDir 'state.json')
+        Write-Step $runDir "launched pid=$($p.Id) backend=$Backend"
+
+        # Ready = the model loaded (stdout) AND the title shows a frame rate, which only
+        # happens after a full second of frames was rendered and presented.
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        $ready = $false
+        while ((Get-Date) -lt $deadline) {
+            if ($p.HasExited) { break }
+            $p.Refresh()
+            $hwnd = $p.MainWindowHandle
+            if ($hwnd -ne [IntPtr]::Zero) {
+                $state.hwnd = [int64]$hwnd
+                $title = [VR]::Title($hwnd)
+                $loaded = (Test-Path $out) -and ((Get-Content $out -Raw) -match 'Loaded .* triangles')
+                if ($loaded -and $title -match 'FPS') { $ready = $true; break }
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        $state | ConvertTo-Json | Set-Content (Join-Path $runDir 'state.json')
+        if (-not $ready) {
+            Write-Step $runDir "NOT READY after ${TimeoutSec}s (exited=$($p.HasExited)). See stdout.txt / stderr.txt."
+            Write-Output $runDir
+            exit 1
+        }
+        Write-Step $runDir "ready: title='$([VR]::Title([IntPtr]$state.hwnd))'"
+        Write-Output $runDir
+    }
+
+    'doctor' {
+        $s = Get-State $Run
+        $p = Get-OurProcess $s
+        $hwnd = [IntPtr][int64]$s.hwnd
+        $newestSrc = Get-ChildItem (Join-Path $Repo 'src'), (Join-Path $Repo 'assets') -File -Recurse | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $exeTime = (Get-Item $Exe).LastWriteTime
+        $stderr = Get-Content (Join-Path $Run 'stderr.txt') -Raw -ErrorAction SilentlyContinue
+        $report = [ordered]@{
+            processAlive  = [bool]$p
+            startedByRun  = [bool]$p
+            windowValid   = ($hwnd -ne [IntPtr]::Zero) -and [VR]::IsWindow($hwnd)
+            title         = if ([VR]::IsWindow($hwnd)) { [VR]::Title($hwnd) } else { '' }
+            binaryFresh   = $exeTime -ge $newestSrc.LastWriteTime
+            binaryTime    = $exeTime.ToString('s'); newestSource = "$($newestSrc.Name) $($newestSrc.LastWriteTime.ToString('s'))"
+            stderrErrors  = [bool]($stderr -match 'ERROR|panicked')
+            stdout        = (Get-Content (Join-Path $Run 'stdout.txt') -ErrorAction SilentlyContinue) -join ' / '
+        }
+        $report | ConvertTo-Json
+        $ok = $report.processAlive -and $report.windowValid -and $report.binaryFresh -and -not $report.stderrErrors
+        if (-not $ok) { exit 1 }
+    }
+
+    'title' {
+        $s = Get-State $Run
+        [VR]::Title([IntPtr][int64]$s.hwnd)
+    }
+
+    'screenshot' {
+        $s = Get-State $Run
+        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
+        $shot = Save-Shot $Run ([IntPtr][int64]$s.hwnd) $Name
+        Write-Step $Run "screenshot $Name covered=$($shot.stats.coveredFraction) size=$($shot.stats.width)x$($shot.stats.height)"
+        $shot.stats | ConvertTo-Json
+    }
+
+    'spin' {
+        # Two captures half a second apart. A spinning model changes many pixels.
+        $s = Get-State $Run
+        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
+        $hwnd = [IntPtr][int64]$s.hwnd
+        $a = Save-Shot $Run $hwnd "$Name-spin-a"
+        Start-Sleep -Milliseconds 500
+        $b = Save-Shot $Run $hwnd "$Name-spin-b"
+        $diff = [math]::Round([VR]::Diff($a.bitmap, $b.bitmap), 4)
+        Write-Step $Run "spin changedFraction=$diff"
+        [ordered]@{ changedFraction = $diff; a = $a.stats.file; b = $b.stats.file } | ConvertTo-Json
+    }
+
+    'resize' {
+        $s = Get-State $Run
+        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
+        $hwnd = [IntPtr][int64]$s.hwnd
+        $before = [VR]::ClientSize($hwnd)
+        [void][VR]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, $Width, $Height, 0x0002 -bor 0x0004)  # NOMOVE | NOZORDER
+        Start-Sleep -Milliseconds 500
+        $after = [VR]::ClientSize($hwnd)
+        Write-Step $Run "resize window to ${Width}x${Height}: client $($before -join 'x') -> $($after -join 'x')"
+        [ordered]@{ clientBefore = $before -join 'x'; clientAfter = $after -join 'x' } | ConvertTo-Json
+    }
+
+    'minimize' {
+        $s = Get-State $Run
+        $hwnd = [IntPtr][int64]$s.hwnd
+        [void][VR]::ShowWindow($hwnd, 6)   # SW_MINIMIZE
+        Start-Sleep -Milliseconds 1500
+        $alive = [bool](Get-OurProcess $s)
+        Write-Step $Run "minimize: iconic=$([VR]::IsIconic($hwnd)) alive=$alive"
+        [ordered]@{ iconic = [VR]::IsIconic($hwnd); alive = $alive } | ConvertTo-Json
+    }
+
+    'restore' {
+        $s = Get-State $Run
+        $hwnd = [IntPtr][int64]$s.hwnd
+        [void][VR]::ShowWindow($hwnd, 9)   # SW_RESTORE
+        Start-Sleep -Milliseconds 1500     # long enough for the FPS title to refresh
+        Write-Step $Run "restore: iconic=$([VR]::IsIconic($hwnd)) title='$([VR]::Title($hwnd))'"
+        [ordered]@{ iconic = [VR]::IsIconic($hwnd); title = [VR]::Title($hwnd) } | ConvertTo-Json
+    }
+
+    'close' {
+        # WM_CLOSE is what the title-bar X button sends; winit turns it into CloseRequested.
+        $s = Get-State $Run
+        $p = Get-OurProcess $s
+        if (-not $p) { throw 'Renderer from this run is not running.' }
+        $null = $p.Handle   # open the handle now, or ExitCode is unreadable after exit
+        [void][VR]::PostMessage([IntPtr][int64]$s.hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        $exited = $p.WaitForExit(10000)
+        $code = if ($exited) { $p.ExitCode } else { $null }
+        Write-Step $Run "close: exited=$exited exitCode=$code"
+        [ordered]@{ exited = $exited; exitCode = $code } | ConvertTo-Json
+        if (-not $exited -or $code -ne 0) { exit 1 }
+    }
+
+    'cleanup' {
+        # Stops only the process this run started. Never touches the evidence files.
+        $s = Get-State $Run
+        $p = Get-OurProcess $s
+        if ($p) { Stop-Process -Id $p.Id -Force; Write-Step $Run "cleanup: killed pid=$($p.Id)" }
+        else { Write-Step $Run 'cleanup: nothing to stop' }
+        Write-Host "Evidence kept in $Run"
+    }
+}

@@ -1,0 +1,31 @@
+# Renderer verification map
+
+This folder is the maintained source for verifying what a user of `rust_gpu_renderer` can see and do. Read this index before you drive the app, then use the matching feature file as the recipe. The harness is `scripts/verify.ps1`, described in [../SKILL.md](../SKILL.md). Below, `$v` is its path and `$run` is the run folder that `launch` prints.
+
+## Baseline preconditions
+
+- Windows, PowerShell 7 (`pwsh`), a GPU with Vulkan and DX12 drivers, and an unlocked desktop (screenshots copy from the screen).
+- `pwsh -NoProfile -File $v build` succeeded after your last source change.
+- No renderer from an earlier run of yours is still running. If one is, `close` it first (see Gotchas).
+- Model: `assets/teapot.obj`, the Utah teapot, 3644 vertices and 6320 triangles.
+
+## Driving conventions
+
+- Start every recipe with a fresh `launch` and a passing `doctor`.
+- Give the backend explicitly (`-Backend vulkan` or `-Backend dx12`) unless the recipe tests `default`.
+- One instance per run folder. Pass the same `-Run $run` to every command of that recipe.
+- End every recipe with `close`, then `cleanup`, even after a failure.
+
+## Proof and skip reporting
+
+- Report the run folder, the backend, and the feature and sub-feature IDs you covered.
+- UI proof is a PNG you have looked at (Read tool) plus its `.json` numbers.
+- Process proof is `stdout.txt`, an empty `stderr.txt`, and the `close` exit code.
+- If a step can't be driven (for example the `gl` backend fails on this machine), report it as not verified, with the command and its output. Don't count another backend as proof.
+
+## Features
+
+- [Startup and backend choice](./startup-and-backend.md): GPU and backend chosen with `WGPU_BACKEND`, the stdout lines, the title with GPU, backend and FPS.
+- [Teapot render](./teapot-render.md): the teapot is drawn lit, centred, and spinning.
+- [Window resize and minimize](./window-resize.md): the image follows the new window size without stretching, and minimize/restore doesn't crash or freeze.
+- [Close](./close.md): the X button ends the app cleanly with exit code 0.
