@@ -5,7 +5,7 @@ description: Drive the real rust_gpu_renderer desktop window on Windows (launch 
 
 # Verify the renderer
 
-The app is a single Windows desktop window (winit + wgpu) that draws the Utah teapot spinning. It takes no keyboard or mouse input. A user can only: pick a backend with `WGPU_BACKEND`, watch the window (the title shows GPU, backend and FPS), resize or minimize it, and close it. With `--capture <out.png>` it opens no window and instead draws one frame at a fixed time into a PNG, which is the same on every run. `cargo test` covers `math.rs`, `obj.rs` and the argument parsing, but never draws anything. This skill is how you prove the real app works.
+The app is a single Windows desktop window (winit + wgpu) that draws the Utah teapot spinning. It takes no keyboard or mouse input. A user can only: pick a backend with `WGPU_BACKEND`, watch the window (the title shows GPU, backend and FPS), resize or minimize it, and close it. With `--capture <out.png>` it opens no window and instead draws one frame at a fixed time into a PNG, which is the same on every run. With `--bench <frames>` it draws many frames without a window and prints GPU and CPU times. `cargo test` covers `math.rs`, `obj.rs`, the timing stats and the argument parsing, but never draws anything. This skill is how you prove the real app works.
 
 Everything goes through one helper, `scripts/verify.ps1` (PowerShell 7). Below, `$v` is its path:
 
@@ -61,6 +61,7 @@ Run doctor right after launch, and again whenever something looks wrong.
 | `close -Run $run` | Click the X button (sends `WM_CLOSE`) | `exited`, `exitCode`. Exits 1 unless the app quit by itself with code 0 |
 | `capture -Out <png> [-Backend B] [-Size WxH] [-Time T]` | Run `rust_gpu_renderer --capture <png> --size WxH --time T` (no window) | a new run folder `target/verify/<time>-capture-<backend>-<n>/` with `stdout.txt`, `stderr.txt`, `exitcode.txt` and a copy of the PNG. Prints the run folder last. Exits 1 if the exe failed or wrote no PNG. Defaults: `800x600`, time `0` |
 | `compare -A <png> -B <png> [-MaxFraction F]` | Put two images side by side | JSON: `a`, `b`, `size`, `changedFraction` (share of pixels that differ by more than 24 in a channel), `changedPixels`, and `exactDifferentPixels` (pixels whose bytes differ at all). Exits 1 if the sizes differ or `changedFraction` is above `F` (default 0) |
+| `bench [-Backend B] [-Size WxH] [-Frames N] [-Runs R]` | Run `rust_gpu_renderer --bench N --size WxH` (no window) `R` times in a release build | runs `cargo build --release` once, then a new run folder `target/verify/<time>-bench-<backend>-<n>/` with `bench-<i>.txt` (stdout) and `bench-<i>-stderr.txt` per run. Prints JSON: `backend`, `size`, `frames`, `runs`, `gpuMedianOfMedians`, `gpuSpread`, `cpuMedianOfMedians`, `cpuSpread`, `gpuMedians` (spread = highest minus lowest run median, in ms). Prints the run folder last. Exits 1 if a run fails, or prints a 0 or NaN GPU median while timestamps are supported. Defaults: `800x600`, 600 frames, 5 runs |
 
 Every action is also written, with a timestamp, to `actions.log` in the run folder.
 
@@ -88,4 +89,4 @@ This stops the renderer only if it is still the process this run started (same P
 
 ## Helpers
 
-`scripts/verify.ps1` is the only helper. Its commands are: `build`, `launch`, `doctor`, `title`, `screenshot`, `spin`, `resize`, `minimize`, `restore`, `close`, `cleanup`, `capture` and `compare`. `capture` and `compare` need no window and no unlocked desktop. Usage examples are in the comment at the top of the script. It needs PowerShell 7 (`pwsh`) on Windows, and an unlocked desktop, because screenshots copy pixels from the screen.
+`scripts/verify.ps1` is the only helper. Its commands are: `build`, `launch`, `doctor`, `title`, `screenshot`, `spin`, `resize`, `minimize`, `restore`, `close`, `cleanup`, `capture`, `compare` and `bench`. `capture`, `compare` and `bench` need no window and no unlocked desktop. `bench` drives `target/release/rust_gpu_renderer.exe`, and the other commands drive the debug exe. Usage examples are in the comment at the top of the script. It needs PowerShell 7 (`pwsh`) on Windows, and an unlocked desktop, because screenshots copy pixels from the screen.

@@ -2,6 +2,7 @@ mod capture;
 mod math;
 mod obj;
 mod renderer;
+mod timing;
 mod vertex;
 
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS]]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]]";
 
 /// What the program should do, read from the command line.
 #[derive(Debug, PartialEq)]
@@ -27,6 +28,12 @@ enum Mode {
         height: u32,
         time: f32,
     },
+    /// Draw many frames without a window and print how long they took.
+    Bench {
+        frames: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Turns the command-line arguments (without the program name) into a `Mode`.
@@ -37,6 +44,7 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
     let mut out: Option<PathBuf> = None;
     let mut size: Option<(u32, u32)> = None;
     let mut time: Option<f32> = None;
+    let mut frames: Option<u32> = None;
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -52,24 +60,41 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
             "--capture" => out = Some(PathBuf::from(value()?)),
             "--size" => size = Some(parse_size(value()?)?),
             "--time" => time = Some(parse_time(value()?)?),
+            "--bench" => frames = Some(parse_frames(value()?)?),
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
 
-    match out {
-        Some(out) => {
-            let (width, height) = size.unwrap_or((800, 600));
-            Ok(Mode::Capture {
-                out,
-                width,
-                height,
-                time: time.unwrap_or(0.0),
-            })
+    let (width, height) = size.unwrap_or((800, 600));
+    // Matching on a tuple checks every combination of the two mode flags in one place.
+    match (out, frames) {
+        (Some(_), Some(_)) => Err("--capture and --bench can't be used together".to_string()),
+        (Some(out), None) => Ok(Mode::Capture {
+            out,
+            width,
+            height,
+            time: time.unwrap_or(0.0),
+        }),
+        (None, Some(_)) if time.is_some() => Err("--time doesn't work with --bench".to_string()),
+        (None, Some(frames)) => Ok(Mode::Bench {
+            frames,
+            width,
+            height,
+        }),
+        (None, None) if size.is_some() || time.is_some() => {
+            Err("--size and --time only work with --capture or --bench".to_string())
         }
-        None if size.is_some() || time.is_some() => {
-            Err("--size and --time only work with --capture".to_string())
-        }
-        None => Ok(Mode::Window),
+        (None, None) => Ok(Mode::Window),
+    }
+}
+
+/// Reads a frame count like "600". Must be at least 1.
+fn parse_frames(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "bad --bench '{text}', expected a frame count like 600"
+        )),
     }
 }
 
@@ -158,6 +183,13 @@ fn run_capture(out: &Path, width: u32, height: u32, time: f32) {
     }
 }
 
+fn run_bench(frames: u32, width: u32, height: u32) {
+    if let Err(e) = capture::bench(frames, width, height) {
+        eprintln!("bench failed: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     // Prints wgpu warnings and errors. Set RUST_LOG=info for more detail.
     env_logger::init();
@@ -181,6 +213,11 @@ fn main() {
             height,
             time,
         } => run_capture(&out, width, height, time),
+        Mode::Bench {
+            frames,
+            width,
+            height,
+        } => run_bench(frames, width, height),
     }
 }
 
@@ -237,5 +274,40 @@ mod tests {
         assert!(parse(&["--capture", "a.png", "--size", "0x600"]).is_err());
         assert!(parse(&["--capture", "a.png", "--size", "axb"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn bench_uses_default_size() {
+        assert_eq!(
+            parse(&["--bench", "600"]),
+            Ok(Mode::Bench {
+                frames: 600,
+                width: 800,
+                height: 600,
+            })
+        );
+    }
+
+    #[test]
+    fn bench_reads_size_in_any_order() {
+        assert_eq!(
+            parse(&["--size", "2560x1440", "--bench", "10"]),
+            Ok(Mode::Bench {
+                frames: 10,
+                width: 2560,
+                height: 1440,
+            })
+        );
+    }
+
+    #[test]
+    fn bad_bench_args_are_errors() {
+        assert!(parse(&["--bench"]).is_err());
+        assert!(parse(&["--bench", "0"]).is_err());
+        assert!(parse(&["--bench", "-5"]).is_err());
+        assert!(parse(&["--bench", "ten"]).is_err());
+        assert!(parse(&["--bench", "10", "--time", "1"]).is_err());
+        assert!(parse(&["--bench", "10", "--capture", "a.png"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--bench", "10"]).is_err());
     }
 }

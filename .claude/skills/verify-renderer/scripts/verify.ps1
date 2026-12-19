@@ -17,10 +17,13 @@
   # No window: draw one frame to a PNG, then compare two PNGs.
   $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600 -Time 1   # prints the run folder
   pwsh -File verify.ps1 compare -A a.png -B tests/golden/teapot.png -MaxFraction 0.001
+
+  # No window: time 600 frames, 5 times, in a release build. Prints JSON, then the run folder.
+  pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -38,7 +41,12 @@ param(
     # compare: the two PNGs, and the largest changedFraction that still passes.
     [string]$A,
     [string]$B,
-    [double]$MaxFraction = 0
+    [double]$MaxFraction = 0,
+    # bench: frames measured per run (after 60 warm-up frames), and how many runs.
+    # Bench also uses -Size. Locals must not be called $frames or $runs: PowerShell
+    # names ignore case, so those would be these parameters.
+    [int]$Frames = 600,
+    [int]$Runs = 5
 )
 
 $ErrorActionPreference = 'Stop'
@@ -187,6 +195,29 @@ function Save-Shot([string]$RunDir, [IntPtr]$Hwnd, [string]$ShotName) {
     }
     $stats | ConvertTo-Json | Set-Content (Join-Path $RunDir "$ShotName.json")
     return @{ bitmap = $bmp; stats = $stats }
+}
+
+# Reads X from a bench line like "gpu frame ms: median X p95 Y max Z". $null if the line is missing.
+function Get-BenchMedian([string]$Text, [string]$Label) {
+    if ($Text -notmatch "(?m)^$Label`: median (\S+)") { return $null }
+    $value = 0.0
+    # Invariant culture: the exe always writes "0.0102", whatever the PC's language settings.
+    if (-not [double]::TryParse($Matches[1], [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$value)) { return $null }
+    return $value
+}
+
+# The middle value. With an even count, the mean of the two middle values.
+function Get-Median([double[]]$Values) {
+    $sorted = @($Values | Sort-Object)
+    $n = $sorted.Count
+    if ($n % 2 -eq 1) { return $sorted[[int](($n - 1) / 2)] }
+    return ($sorted[$n / 2 - 1] + $sorted[$n / 2]) / 2
+}
+
+# The highest minus the lowest value.
+function Get-Spread([double[]]$Values) {
+    $m = $Values | Measure-Object -Minimum -Maximum
+    return [math]::Round($m.Maximum - $m.Minimum, 4)
 }
 
 switch ($Command) {
@@ -393,5 +424,57 @@ switch ($Command) {
         }
         $report | ConvertTo-Json
         if (-not $sameSize -or $report.changedFraction -gt $MaxFraction) { exit 1 }
+    }
+
+    'bench' {
+        # Times frames in a release build: a debug build measures the debug CPU code, not the renderer.
+        Push-Location $Repo
+        try { cargo build --release | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" } } finally { Pop-Location }
+        $releaseExe = Join-Path $Repo 'target/release/rust_gpu_renderer.exe'
+
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-bench-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+
+        # -Environment changes variables for the child process only. A $null value removes one.
+        $childEnv = @{ WGPU_BACKEND = if ($Backend -eq 'default') { $null } else { $Backend } }
+        if ($RustLog) { $childEnv.RUST_LOG = $RustLog }
+        $exeArgs = @('--bench', $Frames, '--size', $Size)
+        Write-Step $runDir "bench backend=$Backend runs=$Runs args=$($exeArgs -join ' ')"
+
+        $gpuMedians = @(); $cpuMedians = @(); $failures = @(); $gpuSupported = $true
+        for ($i = 1; $i -le $Runs; $i++) {
+            $outFile = Join-Path $runDir "bench-$i.txt"
+            $errFile = Join-Path $runDir "bench-$i-stderr.txt"
+            $p = Start-Process -FilePath $releaseExe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+                -Environment $childEnv -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $text = Get-Content $outFile -Raw
+            $gpu = Get-BenchMedian $text 'gpu frame ms'
+            $cpu = Get-BenchMedian $text 'cpu frame ms'
+            Write-Step $runDir "bench run ${i}: exitCode=$($p.ExitCode) gpuMedian=$gpu cpuMedian=$cpu"
+
+            if ($p.ExitCode -ne 0 -or $null -eq $cpu) { $failures += "run ${i}: exitCode=$($p.ExitCode), see $outFile"; continue }
+            $cpuMedians += $cpu
+            if ($text -match '(?m)^gpu frame ms: unsupported') { $gpuSupported = $false }
+            elseif ($null -eq $gpu -or [double]::IsNaN($gpu) -or $gpu -le 0) { $failures += "run ${i}: bad GPU median '$gpu'" }
+            else { $gpuMedians += $gpu }
+        }
+
+        $haveGpu = $gpuSupported -and $gpuMedians.Count -gt 0
+        $haveCpu = $cpuMedians.Count -gt 0
+        [ordered]@{
+            backend            = $Backend
+            size               = $Size
+            frames             = $Frames
+            runs               = $Runs
+            gpuMedianOfMedians = if ($haveGpu) { Get-Median $gpuMedians } else { $null }
+            gpuSpread          = if ($haveGpu) { Get-Spread $gpuMedians } else { $null }
+            cpuMedianOfMedians = if ($haveCpu) { Get-Median $cpuMedians } else { $null }
+            cpuSpread          = if ($haveCpu) { Get-Spread $cpuMedians } else { $null }
+            gpuMedians         = @($gpuMedians)
+        } | ConvertTo-Json
+        foreach ($f in $failures) { Write-Step $runDir "FAILED $f" }
+        Write-Output $runDir
+        if ($failures.Count -gt 0) { exit 1 }
     }
 }

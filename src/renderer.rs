@@ -14,9 +14,10 @@
 //!
 //! The code is split by who owns what:
 //! - `Renderer` only draws. It is given a texture view to draw into and a time,
-//!   and knows nothing about windows. Window mode and capture mode both use it.
+//!   and knows nothing about windows. Window, capture and bench modes all use it.
 //! - `WindowRenderer` owns the window, the surface, presenting and the FPS title.
-//! - `capture.rs` owns the offscreen texture and reading the image back.
+//! - `capture.rs` owns the offscreen texture, reading the image back and bench mode.
+//! - `timing.rs` measures how long the GPU takes for each pass (timestamp queries).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use winit::window::Window;
 
 use crate::math::{Mat4, Vec3};
 use crate::obj;
+use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::vertex::Vertex;
 
 const TITLE: &str = "Rust GPU Renderer";
@@ -39,6 +41,11 @@ const MODEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/teapot.obj
 
 // 32-bit float depth: one number per pixel, from 0 (near) to 1 (far).
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+// The names of the render passes we time, in the order a frame runs them.
+// Today there is one pass. Its index in this list is what `pass_writes` takes.
+const PASS_NAMES: &[&str] = &["main"];
+const MAIN_PASS: usize = 0;
 
 /// What we copy into the uniform buffer each frame. Must match `Uniforms` in shader.wgsl.
 #[repr(C)]
@@ -94,8 +101,16 @@ pub async fn open_gpu(
     }
     println!("Using GPU: {label}");
 
+    // Features are optional extras that a device has only if we ask for them when we
+    // open it. Asking for one the adapter lacks makes `request_device` fail, so we ask
+    // for timestamp queries (used to time the GPU) only when the adapter has them.
+    // `&` on two feature sets keeps only the features that are in both.
+    let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
     let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor::default())
+        .request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        })
         .await
         .map_err(|e| format!("failed to create device: {e}"))?;
 
@@ -128,6 +143,8 @@ pub struct Renderer {
     // The size of the image we draw. The aspect ratio comes from it.
     width: u32,
     height: u32,
+    // Times each pass on the GPU. `None` when the device has no timestamp queries.
+    timer: Option<GpuTimer>,
 }
 
 impl Renderer {
@@ -211,6 +228,12 @@ impl Renderer {
         let pipeline = create_pipeline(&device, format, &uniform_layout);
         let depth_view = create_depth_view(&device, width, height);
 
+        // `then` turns `true` into `Some(timer)` and `false` into `None`.
+        let timer = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| GpuTimer::new(&device, &queue, PASS_NAMES));
+
         Ok(Renderer {
             device,
             queue,
@@ -224,7 +247,22 @@ impl Renderer {
             depth_view,
             width,
             height,
+            timer,
         })
+    }
+
+    /// True when this renderer can time the GPU (the device has timestamp queries).
+    pub fn has_gpu_timer(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    /// The GPU times of the latest timed frame, if they arrived since the last call.
+    ///
+    /// Never blocks. The GPU finishes a frame some time after we submit it, so a
+    /// frame's times show up one or more frames later, and most calls return `None`.
+    /// Always `None` when the device has no timestamp queries.
+    pub fn gpu_times(&mut self) -> Option<GpuFrameTimes> {
+        self.timer.as_mut()?.read(&self.device)
     }
 
     /// Changes the size of the image we draw.
@@ -288,7 +326,8 @@ impl Renderer {
                     }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                // Asks the GPU to write its clock when the pass begins and when it ends.
+                timestamp_writes: self.timer.as_ref().and_then(|t| t.pass_writes(MAIN_PASS)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -304,7 +343,13 @@ impl Renderer {
             pass.draw_indexed(0..self.index_count, 0, 0..1);
         }
 
+        if let Some(timer) = &self.timer {
+            timer.resolve(&mut encoder);
+        }
         self.queue.submit([encoder.finish()]);
+        if let Some(timer) = &mut self.timer {
+            timer.after_submit();
+        }
     }
 
     /// Builds the matrices for time `t` (in seconds): the model matrix,
@@ -350,6 +395,9 @@ pub struct WindowRenderer {
     // Frame rate counter: we count frames and update the title once per second.
     frame_count: u32,
     fps_timer: Instant,
+    // GPU frame times that arrived during the same second, to show their average.
+    gpu_ms_sum: f64,
+    gpu_ms_count: u32,
 }
 
 impl WindowRenderer {
@@ -399,6 +447,8 @@ impl WindowRenderer {
             gpu_label: gpu.label,
             frame_count: 0,
             fps_timer: Instant::now(),
+            gpu_ms_sum: 0.0,
+            gpu_ms_count: 0,
         }
     }
 
@@ -414,6 +464,12 @@ impl WindowRenderer {
     }
 
     pub fn render(&mut self) {
+        // Pick up the GPU time of an earlier frame, if it has arrived.
+        if let Some(times) = self.renderer.gpu_times() {
+            self.gpu_ms_sum += times.frame;
+            self.gpu_ms_count += 1;
+        }
+
         // Ask the surface for the next image to draw into.
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
@@ -457,20 +513,30 @@ impl WindowRenderer {
         self.window.request_redraw();
     }
 
-    /// Counts frames, and once a second shows the frame rate in the window title.
-    /// Note: with `PresentMode::Fifo` (vsync) the rate is capped at the monitor's refresh rate.
+    /// Counts frames, and once a second shows the frame rate and the average GPU
+    /// frame time in the window title.
+    /// Note: with `PresentMode::Fifo` (vsync) the frame rate is capped at the monitor's
+    /// refresh rate. The GPU time is not: it is how long the GPU really worked on a frame.
     fn update_fps(&mut self) {
         self.frame_count += 1;
         let elapsed = self.fps_timer.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
             let fps = self.frame_count as f64 / elapsed;
             let frame_ms = 1000.0 / fps;
-            self.window.set_title(&format!(
+            let mut title = format!(
                 "{TITLE} | {} | {fps:.0} FPS ({frame_ms:.2} ms)",
                 self.gpu_label
-            ));
+            );
+            // No GPU times arrive when the device has no timestamp queries.
+            if self.gpu_ms_count > 0 {
+                let gpu_ms = self.gpu_ms_sum / self.gpu_ms_count as f64;
+                title.push_str(&format!(" | GPU {gpu_ms:.2} ms"));
+            }
+            self.window.set_title(&title);
             self.frame_count = 0;
             self.fps_timer = Instant::now();
+            self.gpu_ms_sum = 0.0;
+            self.gpu_ms_count = 0;
         }
     }
 }

@@ -1,0 +1,49 @@
+# Bench and GPU timing
+
+When the GPU supports timestamp queries, the renderer asks it to write its clock at the start and end of each render pass, and reads the numbers back a frame or more later without making the CPU wait. With `--bench <frames>`, the renderer opens no window. It draws 60 warm-up frames that are not counted, then `<frames>` frames offscreen, waiting for the GPU after each one, and prints how long they took. The window frame rate can't measure speed, because vsync holds it near 60 FPS. This probe is what every later PR's perf check uses.
+
+## Sub-features
+
+- `bench-output` prints exactly these lines after the usual `Using GPU: ...` and `Loaded ...` lines, then exits with code 0. Every number has 4 decimals:
+  - `bench: <frames> frames at WxH on <gpu label>`
+  - `gpu frame ms: median X p95 Y max Z` (from the first pass's begin to the last pass's end)
+  - `gpu pass main ms: median X p95 Y max Z` (one line per pass; today there is one pass, `main`)
+  - `cpu frame ms: median X p95 Y max Z` (from just before `draw` to when the GPU has finished the frame)
+- `bench-unsupported` prints `gpu frame ms: unsupported` (and no pass lines) when the adapter has no `TIMESTAMP_QUERY`, and still exits 0.
+- `bench-reacts` gives a lower GPU median at a smaller size: more pixels means more clearing and depth testing.
+- `bench-args` rejects bad arguments with one `error: ... usage: ...` line on stderr and exit code 2: `--bench` with no count, `--bench 0`, `--bench 10 --time 1` and `--bench 10 --capture a.png`.
+- `title-gpu` makes the window title end with ` | GPU 0.12 ms` (the average GPU frame time over the same second as the FPS, 2 decimals). The start of the title and the `FPS (... ms)` part are unchanged. Without timestamp support the GPU part is left out.
+
+## How to get to it (user POV)
+
+- Run `cargo run --release -- --bench 600 --size 2560x1440` (or `target\release\rust_gpu_renderer.exe` with the same flags). Set `WGPU_BACKEND` to choose the backend. `--size` defaults to 800x600.
+- Run the app with no flags and read the window title.
+
+## Driving it with verify.ps1
+
+Preconditions:
+
+- No desktop or window is needed for `bench`. It runs `cargo build --release` itself.
+
+- **Bench.** Run `pwsh -NoProfile -File $v bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5`. The exit code is 0. The JSON has non-zero `gpuMedianOfMedians` and `cpuMedianOfMedians`, and five `gpuMedians`. The last line is the run folder. Each `bench-<i>.txt` in it holds the four lines above, and each `bench-<i>-stderr.txt` is empty. Repeat with `-Backend dx12`.
+- **Reacts to the work.** Run the same with `-Size 640x360`. Its `gpuMedianOfMedians` must be lower than at 2560x1440 by more than both spreads. Measured on the RTX 3090 (Vulkan): 0.0041 ms at 640x360, 0.0102 ms at 2560x1440 and 0.0512 ms at 7680x4320.
+- **Bad arguments.** Run the exe with each of the four cases in `bench-args`. Each exits with code 2.
+- **Title.** `launch`, then `title` twice 2 seconds apart. Both contain `FPS` and `GPU <ms> ms` with a non-zero value. Then `close` (exit code 0) and `cleanup`. Do this on `vulkan` and `dx12`.
+- **Proof.** Keep the bench run folder and the JSON. For the title, keep the launch run folder.
+
+Teapot baselines, RTX 3090, driver 617.24, 2560x1440, 600 frames, 5 runs (2026-12-18):
+
+| Backend | GPU median of medians | GPU spread | CPU median of medians | CPU spread |
+|---|---|---|---|---|
+| vulkan | 0.0102 ms | 0 | 0.2097 ms | 0.0158 ms |
+| dx12 | 0.0082 ms | 0 | 0.2907 ms | 0.0266 ms |
+
+## Gotchas
+
+- On the RTX 3090 the GPU clock reports 1 ns per tick, but the timestamps move in steps of 1024 ns (seen in the raw values). So every GPU time is a whole number of 1.024 µs steps, and the teapot frame is only about 10 steps long. That is why the GPU spread is 0: every run lands on the same step. A change smaller than one step (about 10% of the teapot frame) can't be seen. Heavier scenes will have many more steps.
+- The CPU median drifts between batches more than within one: on Vulkan at 2560x1440, one batch gave 0.1658 ms and another, three minutes later, 0.2097 ms, while each batch's own spread was under 0.03 ms. The GPU median did not move. Compare CPU numbers only within one sitting, and run the two sides back to back.
+- The GPU time is much smaller than the CPU time. The CPU time includes recording, submitting and waiting for the GPU, so for the teapot it is mostly fixed driver overhead.
+- The window title's GPU time can read higher than bench (for example 0.04 ms instead of 0.01 ms). The window draws only 60 frames a second, and the GPU likely lowers its clocks between frames. Bench keeps it busy. Use bench for comparisons, not the title.
+- Use the release build for numbers you compare. A debug build makes the CPU numbers much larger.
+- In window mode, a frame that starts while the last timing result is still waiting to be read is not timed. So the title averages fewer samples than frames. That is on purpose: the CPU never waits for the GPU.
+- PowerShell variable names ignore case, so a local `$frames` in `verify.ps1` would be the `-Frames` parameter. Use other names.

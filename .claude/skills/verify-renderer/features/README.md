@@ -30,3 +30,4 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - [Window resize and minimize](./window-resize.md): the image follows the new window size without stretching, and minimize/restore doesn't crash or freeze.
 - [Close](./close.md): the X button ends the app cleanly with exit code 0.
 - [Capture](./capture.md): `--capture` draws one frame to a PNG without a window, the same on every run and on Vulkan and DX12, and it matches the golden image `tests/golden/teapot.png`.
+- [Bench and GPU timing](./bench.md): `--bench` times frames offscreen with GPU timestamps and prints median, p95 and max; the window title shows the GPU frame time.
