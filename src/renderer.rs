@@ -14,8 +14,8 @@
 //! - `Texture`: an image on the GPU. We use one as the depth buffer.
 //!
 //! The code is split by who owns what:
-//! - `Renderer` only draws. It is given a texture view to draw into and a time,
-//!   and knows nothing about windows. Window, capture and bench modes all use it.
+//! - `Renderer` only draws. It is given a texture view to draw into, a time and a
+//!   camera, and knows nothing about windows or input. Window, capture and bench modes all use it.
 //! - `WindowRenderer` owns the window, the surface, presenting and the FPS title.
 //! - `capture.rs` owns the offscreen texture, reading the image back and bench mode.
 //! - `timing.rs` measures how long the GPU takes for each pass (timestamp queries).
@@ -26,9 +26,10 @@ use std::time::Instant;
 // `DeviceExt` is a trait that adds `create_buffer_init` to `Device`.
 // In Rust, a trait's methods can only be called when the trait is imported.
 use wgpu::util::DeviceExt;
-use winit::window::Window;
+use winit::window::{CursorGrabMode, Window};
 
-use crate::math::{Mat4, Vec3};
+use crate::camera::Camera;
+use crate::math::Mat4;
 use crate::scene::Scene;
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::vertex::Vertex;
@@ -335,15 +336,16 @@ impl Renderer {
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
-    /// Draws one frame into `view`, with the scene turned to where it is at `time_seconds`.
+    /// Draws one frame into `view`, seen from `camera`, with the scene turned to where
+    /// it is at `time_seconds`.
     ///
     /// `view` must have the format and size this renderer was set up for.
     /// The caller decides what happens to the image afterwards (show it or save it).
-    pub fn draw(&mut self, view: &wgpu::TextureView, time_seconds: f32) {
+    pub fn draw(&mut self, view: &wgpu::TextureView, time_seconds: f32, camera: &Camera) {
         // Work out this frame's matrices for every instance and copy them all into the
         // draw buffer with one write. `write_buffer` is queued, so it happens before
         // the draws we submit below.
-        let draws = self.draw_data(time_seconds);
+        let draws = self.draw_data(time_seconds, camera);
         self.queue
             .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&draws));
 
@@ -421,15 +423,10 @@ impl Renderer {
         }
     }
 
-    /// Builds each instance's data for time `t` (in seconds): its model matrix,
-    /// projection * view * model, and its colour.
-    fn draw_data(&self, t: f32) -> Vec<DrawData> {
-        // The camera sits a little above and in front of the scene, looking at its centre.
-        let view = Mat4::look_at(
-            Vec3::new(0.0, 2.0, 6.0),
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
+    /// Builds each instance's data for time `t` (in seconds), seen from `camera`: its
+    /// model matrix, projection * view * model, and its colour.
+    fn draw_data(&self, t: f32, camera: &Camera) -> Vec<DrawData> {
+        let view = camera.view();
 
         let aspect = self.width as f32 / self.height as f32;
         let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.1, 100.0);
@@ -544,7 +541,25 @@ impl WindowRenderer {
         self.renderer.resize(width, height);
     }
 
-    pub fn render(&mut self) {
+    /// Hides the mouse cursor and keeps it inside the window while the user looks
+    /// around (`on`), and gives it back afterwards. The camera turns by the mouse's raw
+    /// movement, so the cursor itself is not needed while looking. Keeping it inside
+    /// the window stops a release of the button from landing on another app.
+    pub fn set_mouse_look(&self, on: bool) {
+        let grab = if on {
+            CursorGrabMode::Confined
+        } else {
+            CursorGrabMode::None
+        };
+        // Not every platform can confine the cursor. Looking still works without it.
+        if let Err(e) = self.window.set_cursor_grab(grab) {
+            log::warn!("could not change the cursor grab: {e}");
+        }
+        self.window.set_cursor_visible(!on);
+    }
+
+    /// Draws and shows one frame, seen from `camera`.
+    pub fn render(&mut self, camera: &Camera) {
         // Pick up the GPU time of an earlier frame, if it has arrived.
         if let Some(times) = self.renderer.gpu_times() {
             self.gpu_ms_sum += times.frame;
@@ -578,7 +593,7 @@ impl WindowRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         self.renderer
-            .draw(&view, self.start_time.elapsed().as_secs_f32());
+            .draw(&view, self.start_time.elapsed().as_secs_f32(), camera);
 
         self.window.pre_present_notify();
         self.renderer.queue.present(frame);

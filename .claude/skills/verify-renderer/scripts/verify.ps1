@@ -11,12 +11,17 @@
   pwsh -File verify.ps1 resize     -Run $run -Width 1200 -Height 500
   pwsh -File verify.ps1 minimize   -Run $run
   pwsh -File verify.ps1 restore    -Run $run
+  pwsh -File verify.ps1 key        -Run $run -Key W -Ms 1000      # hold W for 1 s (real input)
+  pwsh -File verify.ps1 key        -Run $run -Key W,Shift -Ms 250
+  pwsh -File verify.ps1 drag       -Run $run -Dx 200 -Dy 0         # right-drag to look around
   pwsh -File verify.ps1 close      -Run $run
   pwsh -File verify.ps1 cleanup    -Run $run
 
   # No window: draw one frame to a PNG, then compare two PNGs.
   $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600 -Time 1   # prints the run folder
   pwsh -File verify.ps1 compare -A a.png -B tests/golden/teapot.png -MaxFraction 0.001
+  # The same from a chosen camera pose (x,y,z,yaw,pitch; launch and bench take -Camera too).
+  pwsh -File verify.ps1 capture -Out side.png -Backend vulkan -Time 1 -Camera 6,1,0,-90,-10
 
   # No window: time 600 frames, 5 times, in a release build. Prints JSON, then the run folder.
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
@@ -25,7 +30,7 @@
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -52,7 +57,19 @@ param(
     # capture and bench: more arguments for the exe, added after the others.
     # For example `-ExtraArgs --grid,3` or `-ExtraArgs "--grid 3"`. Each item is also
     # split at spaces and commas, because `pwsh -File` passes `--grid,3` as one string.
-    [string[]]$ExtraArgs = @()
+    [string[]]$ExtraArgs = @(),
+    # launch, capture and bench: the start pose, passed as `--camera <value>`, for
+    # example -Camera 6,1,0,-90,-10. Not part of -ExtraArgs, which splits at commas.
+    [string]$Camera,
+    # key: the keys to hold, comma-separated (letters A-Z and Shift), and for how long.
+    # Locals must not be called $key or $ms (PowerShell names ignore case).
+    [string]$Key,
+    [int]$Ms = 1000,
+    # drag: how far to move the mouse with the right button held, in pixels, and in how
+    # many steps. Locals must not be called $dx, $dy or $steps.
+    [int]$Dx = 0,
+    [int]$Dy = 0,
+    [int]$Steps = 20
 )
 
 $ErrorActionPreference = 'Stop'
@@ -83,6 +100,111 @@ public static class VR {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
     [DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
     [DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint mapType);
+    [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+
+    // The INPUT struct of SendInput: a type, then a mouse or keyboard event in the same bytes.
+    [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public INPUTUNION u; }
+
+    static void Send(INPUT input) {
+        if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT))) != 1)
+            throw new Exception("SendInput failed, error " + Marshal.GetLastWin32Error());
+    }
+
+    // Presses or releases a key, given its virtual-key code. It is sent as a scan code (where
+    // the key sits on the keyboard), because winit reads physical keys from the scan code.
+    public static void Key(ushort vk, bool down) {
+        var input = new INPUT { type = 1 };   // INPUT_KEYBOARD
+        input.u.ki.wScan = (ushort)MapVirtualKey(vk, 0);   // MAPVK_VK_TO_VSC
+        input.u.ki.dwFlags = 0x0008u | (down ? 0u : 0x0002u);   // SCANCODE, plus KEYUP to release
+        Send(input);
+    }
+
+    // Moves the mouse by (dx, dy) pixels, relative to where it is.
+    public static void MouseMove(int dx, int dy) {
+        var input = new INPUT { type = 0 };   // INPUT_MOUSE
+        input.u.mi.dx = dx; input.u.mi.dy = dy; input.u.mi.dwFlags = 0x0001;   // MOVE (relative)
+        Send(input);
+    }
+
+    public static void RightButton(bool down) { MouseButton(down ? 0x0008u : 0x0010u); }   // RIGHTDOWN or RIGHTUP
+    static void LeftClick() { MouseButton(0x0002u); MouseButton(0x0004u); }   // LEFTDOWN, LEFTUP
+
+    static void MouseButton(uint flags) {
+        var input = new INPUT { type = 0 };
+        input.u.mi.dwFlags = flags;
+        Send(input);
+    }
+
+    // Puts the cursor in the middle of the window's client area.
+    public static void CursorToClientCenter(IntPtr h) {
+        var size = ClientSize(h);
+        var p = new POINT { X = size[0] / 2, Y = size[1] / 2 };
+        ClientToScreen(h, ref p);
+        SetCursorPos(p.X, p.Y);
+    }
+
+    // Makes h the foreground window, so it receives the keys and clicks SendInput makes.
+    // Windows refuses SetForegroundWindow from a background process unless, for example, its
+    // thread shares input state with the foreground thread. Returns how it worked ("already",
+    // "direct", "attach" or "click"), or null if it failed.
+    public static string Focus(IntPtr h) {
+        if (GetForegroundWindow() == h) return "already";
+        if (IsIconic(h)) ShowWindow(h, 9);   // SW_RESTORE
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (SetForegroundWindow(h) && Settled(h)) return "direct";
+            // Share input state with the foreground window's thread, which lifts the rule.
+            uint fg = GetWindowThreadProcessId(GetForegroundWindow(), IntPtr.Zero), me = GetCurrentThreadId();
+            if (fg != 0 && fg != me && AttachThreadInput(me, fg, true)) {
+                try { BringWindowToTop(h); SetForegroundWindow(h); } finally { AttachThreadInput(me, fg, false); }
+                if (Settled(h)) return "attach";
+            }
+        }
+        // Last resort, what a user does: click the window. Windows always lets a click
+        // activate the window under it. Topmost for a moment, so no other window is in the way.
+        // The renderer ignores the left button. (An ALT tap would also work, but it can open
+        // the menu of whatever window has the focus.)
+        IntPtr topmost = new IntPtr(-1), notTopmost = new IntPtr(-2);
+        SetWindowPos(h, topmost, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040);   // NOSIZE | NOMOVE | SHOWWINDOW
+        try { CursorToClientCenter(h); LeftClick(); } finally { SetWindowPos(h, notTopmost, 0, 0, 0, 0, 0x0001 | 0x0002); }
+        return Settled(h) ? "click" : null;
+    }
+
+    // Milliseconds since the last keyboard or mouse input on this desktop, from anyone.
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize, dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO info);
+    public static uint IdleMs() {
+        var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+        GetLastInputInfo(ref info);
+        return (uint)Environment.TickCount - info.dwTime;
+    }
+
+    // "title (process id)" of the foreground window, to say who has the focus.
+    public static string ForegroundText() {
+        var h = GetForegroundWindow();
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        return "'" + Title(h) + "' (pid " + pid + ")";
+    }
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+    // kernel32's Sleep, because the assembly list above leaves out System.Threading.Thread.
+    [DllImport("kernel32.dll")] static extern void Sleep(uint ms);
+    // True once h is the foreground window, checking for up to half a second.
+    static bool Settled(IntPtr h) {
+        for (int i = 0; i < 10; i++) { if (GetForegroundWindow() == h) return true; Sleep(50); }
+        return false;
+    }
 
     // Stops a child process from inheriting this script's stdin/stdout/stderr. Otherwise the
     // renderer keeps the caller's output pipe open and the caller waits until the renderer exits.
@@ -231,6 +353,41 @@ function Get-Spread([double[]]$Values) {
     return [math]::Round($m.Maximum - $m.Minimum, 4)
 }
 
+# Turns a key name from -Key into a virtual-key code: a letter A-Z, or Shift (left Shift).
+function Get-VirtualKey([string]$KeyName) {
+    if ($KeyName -ieq 'Shift') { return [uint16]0xA0 }   # VK_LSHIFT
+    if ($KeyName -match '^[A-Za-z]$') { return [uint16][char]$KeyName.ToUpper() }
+    throw "Unknown key '$KeyName'. Use letters A-Z or Shift."
+}
+
+# Makes the window the foreground window, so it gets the input SendInput makes. Throws if
+# Windows refuses. Returns how it got there (see VR.Focus).
+function Set-Foreground([IntPtr]$Hwnd) {
+    $how = [VR]::Focus($Hwnd)
+    if (-not $how) { throw "Could not make the renderer the foreground window. The foreground is $([VR]::ForegroundText())." }
+    return $how
+}
+
+# Waits until nobody has touched the keyboard or mouse for a second, up to 30 seconds.
+# Real input from a person at the PC would mix with ours: raw mouse motion from any mouse
+# turns the camera, and a click elsewhere takes the focus. Throws if the desktop stays busy.
+function Wait-Idle {
+    $deadline = (Get-Date).AddSeconds(30)
+    while ([VR]::IdleMs() -lt 1000) {
+        if ((Get-Date) -gt $deadline) { throw 'Someone is using the keyboard or mouse. Real input mixes with the test input, so try again when the desktop is idle.' }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+# The last "Camera: --camera x,y,z,yaw,pitch" line the app printed, or $null. The app prints
+# it when a move key or the right mouse button is released.
+function Get-LastPose([string]$RunDir) {
+    Start-Sleep -Milliseconds 100   # the app prints it on the frame after the release
+    $line = Get-Content (Join-Path $RunDir 'stdout.txt') | Where-Object { $_ -match '^Camera: --camera ' } | Select-Object -Last 1
+    if ($line) { return $line -replace '^Camera: --camera ', '' }
+    return $null
+}
+
 switch ($Command) {
     'build' {
         Push-Location $Repo
@@ -248,11 +405,14 @@ switch ($Command) {
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
         [VR]::NoInheritStdHandles()
-        $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        # Start-Process refuses an empty -ArgumentList, so pass it only with -Camera.
+        $launchArgs = @{}
+        if ($Camera) { $launchArgs.ArgumentList = @('--camera', $Camera) }
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr @launchArgs
 
         $state = [ordered]@{ pid = $p.Id; startTicks = $p.StartTime.Ticks; backend = $Backend; exe = $Exe; hwnd = 0 }
         $state | ConvertTo-Json | Set-Content (Join-Path $runDir 'state.json')
-        Write-Step $runDir "launched pid=$($p.Id) backend=$Backend"
+        Write-Step $runDir "launched pid=$($p.Id) backend=$Backend camera=$Camera"
 
         # Ready = the model loaded (stdout) AND the title shows a frame rate, which only
         # happens after a full second of frames was rendered and presented.
@@ -374,6 +534,67 @@ switch ($Command) {
         if (-not $exited -or $code -ne 0) { exit 1 }
     }
 
+    'key' {
+        # Holds real keys (SendInput) for -Ms milliseconds while the renderer has focus.
+        $s = Get-State $Run
+        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
+        if (-not $Key) { throw 'Pass -Key <keys>, for example -Key W or -Key W,Shift.' }
+        $hwnd = [IntPtr][int64]$s.hwnd
+        $keyNames = @($Key -split '[\s,]+' | Where-Object { $_ })
+        $codes = @($keyNames | ForEach-Object { Get-VirtualKey $_ })
+        Wait-Idle
+        $how = Set-Foreground $hwnd
+        $pressed = [System.Collections.Generic.List[uint16]]::new()
+        try {
+            foreach ($code in $codes) { [VR]::Key($code, $true); $pressed.Add($code) }
+            Start-Sleep -Milliseconds $Ms
+        } finally {
+            # Release in reverse order, even after an error, so no key stays held system-wide.
+            $pressed.Reverse()
+            foreach ($code in $pressed) { [VR]::Key($code, $false) }
+        }
+        Start-Sleep -Milliseconds 200   # let the app draw a few frames after the release
+        $fgAfter = [VR]::GetForegroundWindow() -eq $hwnd
+        $fgText = [VR]::ForegroundText()
+        $pose = Get-LastPose $Run
+        Write-Step $Run "key $($keyNames -join '+') held ${Ms}ms focus=$how foregroundAfter=$fgAfter foreground=$fgText pose=$pose"
+        [ordered]@{ keys = $keyNames; ms = $Ms; focus = $how; foregroundAfter = $fgAfter; foreground = $fgText; pose = $pose } | ConvertTo-Json
+        if (-not $fgAfter) { exit 1 }
+    }
+
+    'drag' {
+        # Presses the right mouse button in the middle of the window, moves the mouse by
+        # -Dx, -Dy in -Steps relative moves (SendInput), then releases the button.
+        $s = Get-State $Run
+        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
+        if ($Steps -lt 1) { throw '-Steps must be at least 1.' }
+        $hwnd = [IntPtr][int64]$s.hwnd
+        Wait-Idle
+        $how = Set-Foreground $hwnd
+        [VR]::CursorToClientCenter($hwnd)
+        Start-Sleep -Milliseconds 50
+        [VR]::RightButton($true)
+        try {
+            Start-Sleep -Milliseconds 50
+            for ($i = 1; $i -le $Steps; $i++) {
+                # Each step goes to the next point on the line, so the steps add up to exactly -Dx, -Dy.
+                $stepX = [math]::Floor($Dx * $i / $Steps) - [math]::Floor($Dx * ($i - 1) / $Steps)
+                $stepY = [math]::Floor($Dy * $i / $Steps) - [math]::Floor($Dy * ($i - 1) / $Steps)
+                [VR]::MouseMove([int]$stepX, [int]$stepY)
+                Start-Sleep -Milliseconds 16   # about one frame at 60 FPS
+            }
+        } finally {
+            [VR]::RightButton($false)
+        }
+        Start-Sleep -Milliseconds 200
+        $fgAfter = [VR]::GetForegroundWindow() -eq $hwnd
+        $fgText = [VR]::ForegroundText()
+        $pose = Get-LastPose $Run
+        Write-Step $Run "drag right button by ($Dx, $Dy) in $Steps steps focus=$how foregroundAfter=$fgAfter foreground=$fgText pose=$pose"
+        [ordered]@{ dx = $Dx; dy = $Dy; steps = $Steps; focus = $how; foregroundAfter = $fgAfter; foreground = $fgText; pose = $pose } | ConvertTo-Json
+        if (-not $fgAfter) { exit 1 }
+    }
+
     'cleanup' {
         # Stops only the process this run started. Never touches the evidence files.
         $s = Get-State $Run
@@ -398,6 +619,7 @@ switch ($Command) {
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
         $exeArgs = @('--capture', "`"$outPath`"", '--size', $Size, '--time', $Time)
+        if ($Camera) { $exeArgs += '--camera', $Camera }
         $exeArgs += Split-ExtraArgs $ExtraArgs
         Write-Step $runDir "capture backend=$Backend args=$($exeArgs -join ' ')"
         $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
@@ -452,6 +674,7 @@ switch ($Command) {
         $childEnv = @{ WGPU_BACKEND = if ($Backend -eq 'default') { $null } else { $Backend } }
         if ($RustLog) { $childEnv.RUST_LOG = $RustLog }
         $exeArgs = @('--bench', $Frames, '--size', $Size)
+        if ($Camera) { $exeArgs += '--camera', $Camera }
         $exeArgs += Split-ExtraArgs $ExtraArgs
         Write-Step $runDir "bench backend=$Backend runs=$Runs args=$($exeArgs -join ' ')"
 

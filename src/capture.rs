@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
+use crate::camera::Camera;
 use crate::renderer::{self, Renderer};
 use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
@@ -71,7 +72,8 @@ fn open_offscreen(scene: &Scene, width: u32, height: u32) -> Result<Offscreen, S
     })
 }
 
-/// Draws one frame of `scene`, `width` x `height` pixels, at `time_seconds` and saves it
+/// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera` at
+/// `time_seconds`, and saves it
 /// to `path` as a PNG.
 pub fn capture(
     scene: &Scene,
@@ -79,6 +81,7 @@ pub fn capture(
     width: u32,
     height: u32,
     time_seconds: f32,
+    camera: &Camera,
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
@@ -104,7 +107,7 @@ pub fn capture(
         mapped_at_creation: false,
     });
 
-    renderer.draw(&view, time_seconds);
+    renderer.draw(&view, time_seconds, camera);
 
     // Copy the image into the buffer. The queue runs work in the order it was
     // submitted, so this copy runs after the draw above.
@@ -171,14 +174,21 @@ pub fn capture(
     .map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// Draws `frames` frames of `scene`, `width` x `height` pixels, after some warm-up frames, and
+/// Draws `frames` frames of `scene`, `width` x `height` pixels, seen from `camera`, after
+/// some warm-up frames, and
 /// prints the median, p95 and max time per frame: on the GPU (whole frame and each
 /// pass) and on the CPU.
 ///
 /// Each frame waits for the GPU to finish before the next one starts. That is slower
 /// than a real app, but it means every frame's timestamps can be read at once, and the
 /// CPU time covers the whole frame, from `draw` until the GPU is done.
-pub fn bench(scene: &Scene, frames: u32, width: u32, height: u32) -> Result<(), String> {
+pub fn bench(
+    scene: &Scene,
+    frames: u32,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         view,
@@ -191,7 +201,7 @@ pub fn bench(scene: &Scene, frames: u32, width: u32, height: u32) -> Result<(), 
     for i in 0..WARM_UP_FRAMES + frames {
         let start = Instant::now();
         // The same clock as the window at 60 FPS, so the teapot turns as it does there.
-        renderer.draw(&view, i as f32 / 60.0);
+        renderer.draw(&view, i as f32 / 60.0, camera);
         // Block until the GPU has finished this frame, and the timestamp buffer is mapped.
         renderer
             .device

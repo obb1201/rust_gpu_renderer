@@ -1,3 +1,4 @@
+mod camera;
 mod capture;
 mod math;
 mod obj;
@@ -8,15 +9,26 @@ mod vertex;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
+use camera::{Camera, MoveInput};
+use math::Vec3;
 use renderer::WindowRenderer;
 use scene::Scene;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--grid N]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--grid N] [--camera x,y,z,yaw,pitch]";
+
+// The longest frame time the camera moves by, in seconds. While the user drags the
+// window or the PC stalls, one frame can take a second or more. Without this limit,
+// a held W would then jump the camera far in one step.
+const MAX_FRAME_SECONDS: f32 = 0.1;
 
 // `env!` reads a value when the program compiles. CARGO_MANIFEST_DIR is the folder
 // that holds Cargo.toml, so this path works whichever folder we run from.
@@ -31,6 +43,8 @@ struct Args {
     mode: Mode,
     /// `--grid N`: draw N x N copies of the model instead of one. Works in every mode.
     grid: Option<u32>,
+    /// `--camera x,y,z,yaw,pitch`: where the camera starts. Works in every mode.
+    camera: Camera,
 }
 
 /// What the program should do, read from the command line.
@@ -63,6 +77,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut time: Option<f32> = None;
     let mut frames: Option<u32> = None;
     let mut grid: Option<u32> = None;
+    let mut camera = Camera::default_view();
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -80,6 +95,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--time" => time = Some(parse_time(value()?)?),
             "--bench" => frames = Some(parse_frames(value()?)?),
             "--grid" => grid = Some(parse_grid(value()?)?),
+            "--camera" => camera = parse_camera(value()?)?,
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -105,7 +121,51 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         (None, None) => Ok(Mode::Window),
     }?;
-    Ok(Args { mode, grid })
+    Ok(Args { mode, grid, camera })
+}
+
+/// Reads a camera pose like "6,1,0,90,-10": the position x, y, z, then yaw and pitch
+/// in degrees. Pitch must be from -89 to 89 (see `camera::MAX_PITCH`).
+fn parse_camera(text: &str) -> Result<Camera, String> {
+    let bad = || {
+        format!(
+            "bad --camera '{text}', expected x,y,z,yaw,pitch like 0,2,6,0,-18 (pitch from -89 to 89)"
+        )
+    };
+    // Read every part as a number. `collect` into a `Result` stops at the first part
+    // that is not one. `parse` also accepts "inf" and "NaN", which make no sense here.
+    let numbers: Vec<f32> = text
+        .split(',')
+        .map(|part| match part.trim().parse::<f32>() {
+            Ok(n) if n.is_finite() => Ok(n),
+            _ => Err(bad()),
+        })
+        .collect::<Result<_, _>>()?;
+    // A slice pattern takes the list apart, and only matches exactly five numbers.
+    let [x, y, z, yaw, pitch] = numbers[..] else {
+        return Err(bad());
+    };
+    if pitch.abs() > 89.0 {
+        return Err(bad());
+    }
+    Ok(Camera::new(
+        Vec3::new(x, y, z),
+        yaw.to_radians(),
+        pitch.to_radians(),
+    ))
+}
+
+/// Writes a camera pose the way `--camera` reads it: "x,y,z,yaw,pitch", angles in degrees.
+fn camera_arg(camera: &Camera) -> String {
+    let p = camera.position;
+    format!(
+        "{:.3},{:.3},{:.3},{:.2},{:.2}",
+        p.x,
+        p.y,
+        p.z,
+        camera.yaw.to_degrees(),
+        camera.pitch.to_degrees()
+    )
 }
 
 /// Reads a grid size like "3". Must be from 1 to `MAX_GRID`.
@@ -152,15 +212,143 @@ fn parse_time(text: &str) -> Result<f32, String> {
     }
 }
 
+/// What the user is doing with the keyboard and mouse right now, in window mode.
+///
+/// winit tells us when a key goes down and when it comes up, not whether it is held.
+/// So we remember each key's state here, and read it once per frame.
+struct Controls {
+    // Held keys: W/S forward and back, A/D left and right, Q/E down and up.
+    w: bool,
+    a: bool,
+    s: bool,
+    d: bool,
+    q: bool,
+    e: bool,
+    shift: bool,
+    /// The right mouse button is held: mouse moves turn the camera.
+    looking: bool,
+    /// Mouse movement while looking, added up since the last frame, in pixels.
+    look_delta: (f32, f32),
+    /// Move speed in units per second. The mouse wheel changes it.
+    speed: f32,
+}
+
+impl Controls {
+    fn new() -> Controls {
+        Controls {
+            w: false,
+            a: false,
+            s: false,
+            d: false,
+            q: false,
+            e: false,
+            shift: false,
+            looking: false,
+            look_delta: (0.0, 0.0),
+            speed: camera::BASE_SPEED,
+        }
+    }
+
+    /// Remembers that `key` went down (`pressed`) or up. Returns false for keys that
+    /// don't control the camera, which are ignored.
+    ///
+    /// We use physical key codes: where the key sits on the keyboard, not the letter
+    /// printed on it. So W, A, S, D stay in the same place on an AZERTY keyboard.
+    fn set_key(&mut self, key: KeyCode, pressed: bool) -> bool {
+        // `match` picks which field to change, then one line changes it.
+        let held = match key {
+            KeyCode::KeyW => &mut self.w,
+            KeyCode::KeyA => &mut self.a,
+            KeyCode::KeyS => &mut self.s,
+            KeyCode::KeyD => &mut self.d,
+            KeyCode::KeyQ => &mut self.q,
+            KeyCode::KeyE => &mut self.e,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => &mut self.shift,
+            _ => return false,
+        };
+        *held = pressed;
+        true
+    }
+
+    /// Forgets every held key and button, but keeps the speed. When the window loses
+    /// focus, it no longer hears key-up events, so a key held at that moment would
+    /// otherwise stay "held" forever and the camera would keep moving.
+    fn release_all(&mut self) {
+        *self = Controls {
+            speed: self.speed,
+            ..Controls::new()
+        };
+    }
+
+    /// The move this frame, from the held keys. Opposite keys cancel out.
+    fn move_input(&self) -> MoveInput {
+        MoveInput {
+            forward: axis(self.w, self.s),
+            right: axis(self.d, self.a),
+            up: axis(self.e, self.q),
+            fast: self.shift,
+        }
+    }
+}
+
+/// 1 if only `plus` is held, -1 if only `minus` is held, 0 for both or neither.
+fn axis(plus: bool, minus: bool) -> f32 {
+    // `true as i32` is 1 and `false as i32` is 0.
+    (plus as i32 - minus as i32) as f32
+}
+
 /// Our app state. winit calls the methods below when something happens
 /// (the app starts, the window resizes, the window needs redrawing, ...).
 ///
 /// `renderer` is an `Option` because we can't create the window until winit
 /// calls `resumed`, so it starts out as `None`. The scene is loaded before that,
 /// and waits here until the renderer can upload it.
+///
+/// The app owns the camera and the input, not the renderer: the renderer only draws
+/// what it is told, so capture and bench can pass a camera without any input.
 struct App {
     scene: Scene,
     renderer: Option<WindowRenderer>,
+    camera: Camera,
+    controls: Controls,
+    /// When the last frame was drawn, to work out how long each frame took.
+    last_frame: Instant,
+    /// A move key or the look button was released: print the camera pose after the
+    /// next update, so the user can copy it into `--camera`.
+    print_pose: bool,
+}
+
+impl App {
+    /// Moves the camera by what the user did since the last frame, then draws.
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().min(MAX_FRAME_SECONDS);
+        self.last_frame = now;
+
+        let look = std::mem::take(&mut self.controls.look_delta);
+        self.camera
+            .update(&self.controls.move_input(), look, dt, self.controls.speed);
+        // Printed after the update, because mouse moves that arrived just before the
+        // button was released are only applied now.
+        if self.print_pose {
+            println!("Camera: --camera {}", camera_arg(&self.camera));
+            self.print_pose = false;
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.render(&self.camera);
+        }
+    }
+
+    /// Starts or stops looking around with the mouse.
+    fn set_looking(&mut self, on: bool) {
+        if self.controls.looking && !on {
+            self.print_pose = true;
+        }
+        self.controls.looking = on;
+        if let Some(renderer) = &self.renderer {
+            renderer.set_mouse_look(on);
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -180,6 +368,9 @@ impl ApplicationHandler for App {
         // `block_on` runs the async setup and waits for it to finish.
         let renderer = pollster::block_on(WindowRenderer::new(window.clone(), &self.scene));
         self.renderer = Some(renderer);
+        // Setup can take a while. Start the frame clock now, so the first frame
+        // doesn't count that time.
+        self.last_frame = Instant::now();
         window.request_redraw();
     }
 
@@ -192,8 +383,47 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
-            WindowEvent::RedrawRequested => renderer.render(),
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                // Keys with no known position (`PhysicalKey::Unidentified`) are ignored.
+                if let PhysicalKey::Code(key) = event.physical_key {
+                    let pressed = event.state == ElementState::Pressed;
+                    if self.controls.set_key(key, pressed) && !pressed {
+                        self.print_pose = true;
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => self.set_looking(state == ElementState::Pressed),
+            // A normal mouse wheel reports whole "lines", one per notch. Touchpads that
+            // report pixels (`PixelDelta`) are not handled yet.
+            WindowEvent::MouseWheel {
+                delta: MouseScrollDelta::LineDelta(_, notches),
+                ..
+            } => {
+                self.controls.speed = camera::wheel_speed(self.controls.speed, notches);
+                println!("Move speed: {:.2} units/s", self.controls.speed);
+            }
+            WindowEvent::Focused(false) => {
+                self.controls.release_all();
+                self.set_looking(false);
+            }
             _ => {}
+        }
+    }
+
+    /// Raw input from a device, not tied to a window. We use the mouse's raw movement
+    /// to look around: unlike the cursor position, it doesn't stop at the edge of the
+    /// screen and isn't changed by the system's pointer speed settings.
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.controls.looking
+        {
+            self.controls.look_delta.0 += dx as f32;
+            self.controls.look_delta.1 += dy as f32;
         }
     }
 }
@@ -214,17 +444,21 @@ fn load_scene(grid: Option<u32>) -> Result<Scene, String> {
     Ok(scene)
 }
 
-fn run_window(scene: Scene) {
+fn run_window(scene: Scene, camera: Camera) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
         renderer: None,
+        camera,
+        controls: Controls::new(),
+        last_frame: Instant::now(),
+        print_pose: false,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 
-fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, time: f32) {
-    match capture::capture(scene, out, width, height, time) {
+fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, time: f32, camera: &Camera) {
+    match capture::capture(scene, out, width, height, time, camera) {
         Ok(()) => println!("Saved {} ({width}x{height}, t={time})", out.display()),
         Err(e) => {
             eprintln!("capture failed: {e}");
@@ -233,8 +467,8 @@ fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, time: f32) {
     }
 }
 
-fn run_bench(scene: &Scene, frames: u32, width: u32, height: u32) {
-    if let Err(e) = capture::bench(scene, frames, width, height) {
+fn run_bench(scene: &Scene, frames: u32, width: u32, height: u32, camera: &Camera) {
+    if let Err(e) = capture::bench(scene, frames, width, height, camera) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -246,7 +480,7 @@ fn main() {
 
     // `skip(1)` drops the first item, which is the program's own path.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Args { mode, grid } = match parse_args(&args) {
+    let Args { mode, grid, camera } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
             // Exit code 2 is the usual code for "wrong command-line arguments".
@@ -264,18 +498,18 @@ fn main() {
     };
 
     match mode {
-        Mode::Window => run_window(scene),
+        Mode::Window => run_window(scene, camera),
         Mode::Capture {
             out,
             width,
             height,
             time,
-        } => run_capture(&scene, &out, width, height, time),
+        } => run_capture(&scene, &out, width, height, time, &camera),
         Mode::Bench {
             frames,
             width,
             height,
-        } => run_bench(&scene, frames, width, height),
+        } => run_bench(&scene, frames, width, height, &camera),
     }
 }
 
@@ -301,6 +535,7 @@ mod tests {
             Ok(Args {
                 mode: Mode::Window,
                 grid: None,
+                camera: Camera::default_view(),
             })
         );
     }
@@ -312,6 +547,7 @@ mod tests {
             Ok(Args {
                 mode: Mode::Window,
                 grid: Some(3),
+                camera: Camera::default_view(),
             })
         );
         assert_eq!(
@@ -324,6 +560,7 @@ mod tests {
                     time: 0.0,
                 },
                 grid: Some(1),
+                camera: Camera::default_view(),
             })
         );
         assert_eq!(
@@ -335,6 +572,7 @@ mod tests {
                     height: 600,
                 },
                 grid: Some(32),
+                camera: Camera::default_view(),
             })
         );
     }
@@ -423,5 +661,51 @@ mod tests {
         assert!(parse(&["--bench", "10", "--time", "1"]).is_err());
         assert!(parse(&["--bench", "10", "--capture", "a.png"]).is_err());
         assert!(parse(&["--capture", "a.png", "--bench", "10"]).is_err());
+    }
+
+    #[test]
+    fn camera_sets_the_start_pose_in_every_mode() {
+        let expected = Camera::new(
+            Vec3::new(6.0, 1.0, -0.5),
+            90f32.to_radians(),
+            (-10f32).to_radians(),
+        );
+        for args in [
+            &["--camera", "6,1,-0.5,90,-10"][..],
+            &["--capture", "a.png", "--camera", "6, 1, -0.5, 90, -10"][..],
+            &["--camera", "6,1,-0.5,90,-10", "--bench", "10"][..],
+        ] {
+            assert_eq!(parse_all(args).map(|a| a.camera), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn a_camera_value_may_start_with_a_minus() {
+        let camera = parse_all(&["--camera", "-6,0,0,-90,0"]).unwrap().camera;
+        assert_eq!(camera.position, Vec3::new(-6.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn bad_camera_args_are_errors() {
+        assert!(parse(&["--camera"]).is_err());
+        assert!(parse(&["--camera", "1,2,3,4"]).is_err());
+        assert!(parse(&["--camera", "1,2,3,4,5,6"]).is_err());
+        assert!(parse(&["--camera", "1,2,3,4,x"]).is_err());
+        assert!(parse(&["--camera", "1,2,3,4,"]).is_err());
+        assert!(parse(&["--camera", "1,2,NaN,4,5"]).is_err());
+        assert!(parse(&["--camera", "1,2,inf,4,5"]).is_err());
+        assert!(parse(&["--camera", "0,0,0,0,90"]).is_err());
+        assert!(parse(&["--camera", "0,0,0,0,-89.5"]).is_err());
+        assert!(parse(&["--camera", "--grid", "2"]).is_err());
+    }
+
+    #[test]
+    fn a_printed_camera_pose_reads_back_as_the_same_pose() {
+        let camera = Camera::new(Vec3::new(1.25, -2.5, 3.0), 1.2, -0.4);
+        let back = parse_camera(&camera_arg(&camera)).unwrap();
+        assert!((back.position - camera.position).length() < 1e-3);
+        // Angles are printed with 2 decimals in degrees.
+        assert!((back.yaw - camera.yaw).abs() < 0.01f32.to_radians());
+        assert!((back.pitch - camera.pitch).abs() < 0.01f32.to_radians());
     }
 }

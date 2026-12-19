@@ -120,15 +120,15 @@ Why: the renderer knows only "one mesh with one matrix". Sponza has 103 meshes a
 
 Why: a scene like Sponza can't be inspected from one fixed view. A fly camera keeps a position and two angles, yaw and pitch, and builds the view matrix from them every frame.
 
-- [ ] Depends on: P3.
-- [ ] Files: new `src/camera.rs`, `src/main.rs`, `src/renderer.rs`, `src/math.rs`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/camera.md`.
-- [ ] Change: hold W, A, S or D to move, Q or E to move down or up, and hold Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the move speed. Add `--camera x,y,z,yaw,pitch` to set the start pose, which `--capture` also uses. The start pose frames the scene's bounding box. Add `verify.ps1 key -Key W -Ms 1000` and `verify.ps1 drag -Dx 200 -Dy 0`, which send real input with `SendInput`.
-- [ ] Result you see: you can walk around the teapot.
-- [ ] Unit: `cargo test` passes. New `math.rs` tests check that yaw 0 and pitch 0 look along -Z, and that pitch is limited to plus or minus 89 degrees.
-- [ ] Live, move: hold W for 1 second. The teapot's `bbox` from `screenshot` is larger than before.
-- [ ] Live, look: drag 200 pixels to the right. The teapot's `bbox` center moves left.
-- [ ] Live, golden: `--capture` with the default camera matches `tests/golden/teapot.png`.
-- [ ] Perf: the teapot bench passes the rule against P3.
+- [x] Depends on: P3.
+- [x] Files: new `src/camera.rs`, `src/main.rs`, `src/renderer.rs`, `src/math.rs`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/camera.md`.
+- [x] Change: hold W, A, S or D to move, Q or E to move down or up, and hold Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the move speed. Add `--camera x,y,z,yaw,pitch` to set the start pose, which `--capture` also uses. The start pose frames the scene's bounding box. Add `verify.ps1 key -Key W -Ms 1000` and `verify.ps1 drag -Dx 200 -Dy 0`, which send real input with `SendInput`.
+- [x] Result you see: you can walk around the teapot.
+- [x] Unit: `cargo test` passes. New `camera.rs` tests check that yaw 0 and pitch 0 look along -Z, and that pitch is limited to plus or minus 89 degrees.
+- [x] Live, move: hold W for 1 second. The teapot's `bbox` from `screenshot` is larger than before.
+- [x] Live, look: drag 200 pixels to the right. The teapot's `bbox` center moves left.
+- [x] Live, golden: `--capture` with the default camera matches `tests/golden/teapot.png`.
+- [x] Perf: the teapot bench passes the rule against P3.
 - [ ] Review: you try the controls before merge. Speeds and mouse sensitivity are your call.
 
 ## P5 `gltf-geometry`: load Sponza's geometry
