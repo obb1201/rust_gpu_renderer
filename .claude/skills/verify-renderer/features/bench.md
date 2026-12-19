@@ -40,12 +40,22 @@ Teapot baselines, RTX 3090, driver 617.24, 2560x1440, 600 frames, 5 runs (2026-1
 
 Heavier baseline for later PRs, 100 teapots (`-ExtraArgs --grid,10`), same settings (2026-12-18, P3): vulkan GPU median of medians 0.0553 ms, spread 0, CPU 0.2397 ms.
 
+Sponza baseline (2026-12-18, P5), same settings plus `-Camera 1,-0.35,0,-90,5 -ExtraArgs --scene,assets/external/sponza/Sponza.gltf`:
+
+| Backend | GPU median of medians | GPU spread | CPU median of medians | CPU spread |
+|---|---|---|---|---|
+| vulkan | 0.1055 ms | 0.0103 ms | 0.2703 ms | 0.0368 ms |
+| dx12 | 0.1009 ms | 0.0010 ms | 0.3432 ms | 0.0640 ms |
+
+At 640x360 Sponza takes 0.0246 ms on Vulkan, so at 2560x1440 most of the time grows with the pixel count.
+
 ## Gotchas
 
 - On the RTX 3090 the GPU clock reports 1 ns per tick, but the timestamps move in steps of 1024 ns (seen in the raw values). So every GPU time is a whole number of 1.024 µs steps, and the teapot frame is only about 10 steps long. That is why the GPU spread is 0: every run lands on the same step. A change smaller than one step (about 10% of the teapot frame) can't be seen. Heavier scenes will have many more steps.
 - The CPU median drifts between batches more than within one: on Vulkan at 2560x1440, one batch gave 0.1658 ms and another, three minutes later, 0.2097 ms, while each batch's own spread was under 0.03 ms. The GPU median did not move. Compare CPU numbers only within one sitting, and run the two sides back to back.
 - The GPU time is much smaller than the CPU time. The CPU time includes recording, submitting and waiting for the GPU, so for the teapot it is mostly fixed driver overhead.
 - The window title's GPU time can read higher than bench (for example 0.04 ms instead of 0.01 ms). The window draws only 60 frames a second, and the GPU likely lowers its clocks between frames. Bench keeps it busy. Use bench for comparisons, not the title.
+- Bench frame `i` draws the scene at time `i / 60` seconds, so the scene spins through about one full turn during a run, as in the window. With `-Camera` inside Sponza, the camera stays put while the building turns around it, so the bench averages many views, not only the pose you gave. It is the same on every run, so numbers still compare. A one-off test with the time held at 0 (the golden view) gave 0.0881 ms at 2560x1440 on Vulkan instead of 0.1055 ms.
 - Use the release build for numbers you compare. A debug build makes the CPU numbers much larger.
 - In window mode, a frame that starts while the last timing result is still waiting to be read is not timed. So the title averages fewer samples than frames. That is on purpose: the CPU never waits for the GPU.
 - PowerShell variable names ignore case, so a local `$frames` in `verify.ps1` would be the `-Frames` parameter. Use other names.

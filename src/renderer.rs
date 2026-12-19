@@ -429,7 +429,10 @@ impl Renderer {
         let view = camera.view();
 
         let aspect = self.width as f32 / self.height as f32;
-        let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.1, 100.0);
+        // Anything closer than the near plane (0.01) is cut away. The scene is scaled
+        // to a 3-unit box, so in Sponza 0.01 is about 10 cm. With 0.1 (about 1 m),
+        // a wall the camera walked up to vanished and showed what was behind it.
+        let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.01, 100.0);
 
         // The angle comes from the time, not from the frame count, so the scene
         // spins at the same speed at any frame rate. It also means the same time

@@ -139,6 +139,51 @@ impl Mat4 {
         }
     }
 
+    /// Stretches by a different amount along each axis: `s.x` along x, and so on.
+    pub fn scale_xyz(s: Vec3) -> Mat4 {
+        Mat4 {
+            cols: [
+                [s.x, 0.0, 0.0, 0.0],
+                [0.0, s.y, 0.0, 0.0],
+                [0.0, 0.0, s.z, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    /// The turn described by the quaternion `[x, y, z, w]`, which must have length 1.
+    ///
+    /// A quaternion is how glTF (and most engines) store a rotation. For a turn of
+    /// `angle` around the unit axis `a`, it is `[a * sin(angle / 2), cos(angle / 2)]`.
+    /// Four numbers are less than the nine of a 3x3 matrix, and they blend smoothly
+    /// between two turns, which matters for animation. To use one, we turn it into a
+    /// matrix with the standard formula below.
+    pub fn from_quaternion([x, y, z, w]: [f32; 4]) -> Mat4 {
+        Mat4 {
+            cols: [
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y + w * z),
+                    2.0 * (x * z - w * y),
+                    0.0,
+                ],
+                [
+                    2.0 * (x * y - w * z),
+                    1.0 - 2.0 * (x * x + z * z),
+                    2.0 * (y * z + w * x),
+                    0.0,
+                ],
+                [
+                    2.0 * (x * z + w * y),
+                    2.0 * (y * z - w * x),
+                    1.0 - 2.0 * (x * x + y * y),
+                    0.0,
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     /// Turns points around the y axis (up) by `angle` radians.
     pub fn rotation_y(angle: f32) -> Mat4 {
         let (s, c) = angle.sin_cos();
@@ -302,6 +347,45 @@ mod tests {
     fn rotation_x_turns_y_towards_z() {
         let p = transform(Mat4::rotation_x(FRAC_PI_2), [0.0, 1.0, 0.0, 1.0]);
         assert_close(p, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn scale_xyz_stretches_each_axis() {
+        let m = Mat4::scale_xyz(Vec3::new(2.0, 3.0, -1.0));
+        assert_close(transform(m, [1.0, 1.0, 1.0, 1.0]), [2.0, 3.0, -1.0, 1.0]);
+    }
+
+    #[test]
+    fn identity_quaternion_is_identity_matrix() {
+        assert_eq!(Mat4::from_quaternion([0.0, 0.0, 0.0, 1.0]), Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn quarter_turn_quaternion_about_y_moves_x_to_minus_z() {
+        // 90 degrees about y: the axis (0, 1, 0) times sin(45), then cos(45).
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let m = Mat4::from_quaternion([0.0, h, 0.0, h]);
+        assert_close(transform(m, [1.0, 0.0, 0.0, 1.0]), [0.0, 0.0, -1.0, 1.0]);
+        // The axis itself does not move.
+        assert_close(transform(m, [0.0, 1.0, 0.0, 1.0]), [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn quarter_turn_quaternion_about_x_moves_y_to_z() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let m = Mat4::from_quaternion([h, 0.0, 0.0, h]);
+        assert_close(transform(m, [0.0, 1.0, 0.0, 1.0]), [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn quaternion_matches_rotation_y_for_any_angle() {
+        let angle: f32 = 0.7;
+        let (s, c) = (angle / 2.0).sin_cos();
+        let q = Mat4::from_quaternion([0.0, s, 0.0, c]);
+        let r = Mat4::rotation_y(angle);
+        for col in 0..4 {
+            assert_close(q.cols[col], r.cols[col]);
+        }
     }
 
     #[test]

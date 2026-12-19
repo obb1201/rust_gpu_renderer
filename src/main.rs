@@ -1,5 +1,6 @@
 mod camera;
 mod capture;
+mod gltf;
 mod math;
 mod obj;
 mod renderer;
@@ -23,7 +24,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--grid N] [--camera x,y,z,yaw,pitch]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -45,6 +46,24 @@ struct Args {
     grid: Option<u32>,
     /// `--camera x,y,z,yaw,pitch`: where the camera starts. Works in every mode.
     camera: Camera,
+    /// `--scene <path>`: the model or scene to draw. The teapot when not given.
+    scene: SceneFile,
+}
+
+/// A scene file to load, sorted by its file type when the arguments are read. So a
+/// wrong file type is an argument error (exit code 2), found before anything loads.
+#[derive(Debug, PartialEq)]
+enum SceneFile {
+    Obj(PathBuf),
+    Gltf(PathBuf),
+}
+
+impl SceneFile {
+    fn path(&self) -> &Path {
+        match self {
+            SceneFile::Obj(path) | SceneFile::Gltf(path) => path,
+        }
+    }
 }
 
 /// What the program should do, read from the command line.
@@ -78,6 +97,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut frames: Option<u32> = None;
     let mut grid: Option<u32> = None;
     let mut camera = Camera::default_view();
+    let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -96,6 +116,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--bench" => frames = Some(parse_frames(value()?)?),
             "--grid" => grid = Some(parse_grid(value()?)?),
             "--camera" => camera = parse_camera(value()?)?,
+            "--scene" => scene = parse_scene(value()?)?,
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -121,7 +142,27 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         (None, None) => Ok(Mode::Window),
     }?;
-    Ok(Args { mode, grid, camera })
+    Ok(Args {
+        mode,
+        grid,
+        camera,
+        scene,
+    })
+}
+
+/// Sorts a scene path by its extension: `.gltf` or `.obj`, in any case.
+fn parse_scene(text: &str) -> Result<SceneFile, String> {
+    let path = PathBuf::from(text);
+    // `extension` is the part after the last dot, if there is one. It is an `OsStr`
+    // (a file name need not be valid text), so turn it into a `String` to compare.
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    match extension.as_deref() {
+        Some("gltf") => Ok(SceneFile::Gltf(path)),
+        Some("obj") => Ok(SceneFile::Obj(path)),
+        _ => Err(format!(
+            "bad --scene '{text}', expected a .gltf or .obj file"
+        )),
+    }
 }
 
 /// Reads a camera pose like "6,1,0,90,-10": the position x, y, z, then yaw and pitch
@@ -428,14 +469,22 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Loads the model as a scene and prints its size. With `grid`, the scene's one
-/// instance is replaced by a grid of `grid` x `grid` copies.
-fn load_scene(grid: Option<u32>) -> Result<Scene, String> {
-    let mut scene = obj::load(Path::new(MODEL_PATH))?;
+/// Loads the scene file and prints its size. With `grid`, the scene's instances are
+/// replaced by a grid of `grid` x `grid` copies of its first mesh.
+fn load_scene(file: &SceneFile, grid: Option<u32>) -> Result<Scene, String> {
+    let mut scene = match file {
+        SceneFile::Obj(path) => obj::load(path)?,
+        SceneFile::Gltf(path) => gltf::load(path)?,
+    };
     // Totals over all meshes. Each mesh is counted once, however many instances use it.
+    let meshes = scene.meshes.len();
     let vertices: usize = scene.meshes.iter().map(|m| m.vertices.len()).sum();
     let triangles: usize = scene.meshes.iter().map(|m| m.indices.len() / 3).sum();
-    println!("Loaded {MODEL_PATH}: {vertices} vertices, {triangles} triangles");
+    let mesh_word = if meshes == 1 { "mesh" } else { "meshes" };
+    println!(
+        "Loaded {}: {meshes} {mesh_word}, {vertices} vertices, {triangles} triangles",
+        file.path().display()
+    );
 
     if let Some(n) = grid {
         scene.set_grid(n);
@@ -480,7 +529,12 @@ fn main() {
 
     // `skip(1)` drops the first item, which is the program's own path.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Args { mode, grid, camera } = match parse_args(&args) {
+    let Args {
+        mode,
+        grid,
+        camera,
+        scene,
+    } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
             // Exit code 2 is the usual code for "wrong command-line arguments".
@@ -489,10 +543,10 @@ fn main() {
         }
     };
 
-    let scene = match load_scene(grid) {
+    let scene = match load_scene(&scene, grid) {
         Ok(scene) => scene,
         Err(e) => {
-            eprintln!("failed to load the model: {e}");
+            eprintln!("failed to load the scene: {e}");
             std::process::exit(1);
         }
     };
@@ -528,6 +582,36 @@ mod tests {
         parse_all(args).map(|a| a.mode)
     }
 
+    // The scene drawn when `--scene` is not given.
+    fn teapot() -> SceneFile {
+        SceneFile::Obj(PathBuf::from(MODEL_PATH))
+    }
+
+    #[test]
+    fn scene_is_sorted_by_extension_in_every_mode() {
+        let scene = |args: &[&str]| parse_all(args).map(|a| a.scene);
+        assert_eq!(
+            scene(&["--scene", "a/Sponza.gltf"]),
+            Ok(SceneFile::Gltf(PathBuf::from("a/Sponza.gltf")))
+        );
+        assert_eq!(
+            scene(&["--capture", "x.png", "--scene", "b.OBJ"]),
+            Ok(SceneFile::Obj(PathBuf::from("b.OBJ")))
+        );
+        assert_eq!(
+            scene(&["--scene", "c.GLTF", "--bench", "10"]),
+            Ok(SceneFile::Gltf(PathBuf::from("c.GLTF")))
+        );
+    }
+
+    #[test]
+    fn bad_scene_args_are_errors() {
+        assert!(parse(&["--scene"]).is_err());
+        assert!(parse(&["--scene", "model.glb"]).is_err());
+        assert!(parse(&["--scene", "model"]).is_err());
+        assert!(parse(&["--scene", "--grid", "2"]).is_err());
+    }
+
     #[test]
     fn no_args_is_window_mode() {
         assert_eq!(
@@ -536,6 +620,7 @@ mod tests {
                 mode: Mode::Window,
                 grid: None,
                 camera: Camera::default_view(),
+                scene: teapot(),
             })
         );
     }
@@ -548,6 +633,7 @@ mod tests {
                 mode: Mode::Window,
                 grid: Some(3),
                 camera: Camera::default_view(),
+                scene: teapot(),
             })
         );
         assert_eq!(
@@ -561,6 +647,7 @@ mod tests {
                 },
                 grid: Some(1),
                 camera: Camera::default_view(),
+                scene: teapot(),
             })
         );
         assert_eq!(
@@ -573,6 +660,7 @@ mod tests {
                 },
                 grid: Some(32),
                 camera: Camera::default_view(),
+                scene: teapot(),
             })
         );
     }

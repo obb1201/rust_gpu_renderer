@@ -9,6 +9,7 @@ With `--capture <out.png>`, the renderer opens no window. It draws one frame of 
 - `capture-backends` gives the same image (at most 0.001 changed) on `vulkan` and `dx12`.
 - `capture-golden` matches `tests/golden/teapot.png` at `--size 800x600 --time 1`.
 - `capture-args` rejects bad arguments with a one-line usage error on stderr and exit code 2: `--size` or `--time` without `--capture`, `--capture` with no path, a bad value such as `--time abc` or `--size 0x600`, and an unknown flag. A failed capture (for example, the output folder doesn't exist) prints the error on stderr and exits 1.
+- `capture-sponza` draws the Khronos Sponza scene (`--scene assets/external/sponza/Sponza.gltf`, fetched by `scripts/fetch-assets.ps1`) from a fixed pose inside the atrium, and matches the golden image `tests/golden/sponza-geometry.png` (Vulkan, `--size 1280x720 --time 0 --camera 1,-0.35,0,-90,5`).
 
 ## How to get to it (user POV)
 
@@ -26,7 +27,8 @@ Preconditions:
 - **Same on DX12.** Capture with `-Backend dx12` to `dx12.png`. Run `compare -A vk1.png -B dx12.png -MaxFraction 0.001`. The exit code is 0. On the RTX 3090 both backends gave a byte-identical image (`exactDifferentPixels: 0`).
 - **Golden.** Run `compare -A tests\golden\teapot.png -B <scratch>\vk1.png`. `exactDifferentPixels` is 0. A PR that changes the picture on purpose replaces the golden image and says so.
 - **Grid.** Capture with `-ExtraArgs --grid,3`. stdout has `Grid: 3 x 3 = 9 instances`. Open the PNG: 9 teapots in a 3x3 grid, all facing the same way. With `-ExtraArgs --grid,1` the PNG matches the golden image with `exactDifferentPixels` 0.
-- **Bad arguments.** Run the exe with `--size 800x600`, with `--capture` alone and with `--capture x.png --time abc`. Each prints one `error: ... usage: ...` line on stderr and exits with code 2.
+- **Sponza.** Run `pwsh -File scripts/fetch-assets.ps1` once (it downloads nothing when the files are already there and verified). Then `$run = pwsh -NoProfile -File $v capture -Out <scratch>\sponza.png -Backend vulkan -Size 1280x720 -Time 0 -Camera 1,-0.35,0,-90,5 -ExtraArgs --scene,assets/external/sponza/Sponza.gltf | Select-Object -Last 1`. stdout has `Loaded assets/external/sponza/Sponza.gltf: 103 meshes, 192496 vertices, 262267 triangles`. Open the PNG: the view looks down the atrium through a big arch, with columns and curtains on both sides, the floor, the upper arches and the lion head on the far wall, all grey (every Sponza material has base colour 0.588) and lit from one side. Plants are solid grey shapes, because alpha masks come with textures. Run `compare -A tests\golden\sponza-geometry.png -B <scratch>\sponza.png`: `exactDifferentPixels` is 0 on Vulkan. With `-Backend dx12` and `-MaxFraction 0.001` it passes (on the RTX 3090: `changedFraction` 0.000007, 16 pixels differ at all). Time 0 matters: the scene spins with time, so any other time shows another view.
+- **Bad arguments.** Run the exe with `--size 800x600`, with `--capture` alone and with `--capture x.png --time abc`. Also `--scene model.glb` (only `.gltf` and `.obj` are read). Each prints one `error: ... usage: ...` line on stderr and exits with code 2.
 - **Proof.** Keep each run folder (`stdout.txt`, `stderr.txt`, `exitcode.txt`, the PNG copy) and the `compare` JSON.
 
 ## Gotchas

@@ -4,7 +4,7 @@ When the user starts the renderer, it picks a GPU and a graphics backend (Vulkan
 
 ## Sub-features
 
-- `start-stdout` prints `Using GPU: <name> | <Backend> [| driver <v>]` and `Loaded <path>: 3644 vertices, 6320 triangles`.
+- `start-stdout` prints `Using GPU: <name> | <Backend> [| driver <v>]` and `Loaded <path>: 1 mesh, 3644 vertices, 6320 triangles`.
 - `start-title` sets the title to `Rust GPU Renderer | <GPU> | <Backend> | <n> FPS (<ms> ms)`, updated once a second.
 - `backend-vulkan` uses Vulkan when `WGPU_BACKEND=vulkan`.
 - `backend-dx12` uses DX12 when `WGPU_BACKEND=dx12`.
@@ -22,7 +22,7 @@ Preconditions:
 - Baseline preconditions from the index hold, and the build is fresh.
 
 - **Launch on Vulkan.** Run `$run = pwsh -NoProfile -File $v launch -Backend vulkan | Select-Object -Last 1`. The last line it prints before the run folder is `ready: title='Rust GPU Renderer | ... | Vulkan | ... FPS (...)'`.
-- **Doctor.** Run `pwsh -NoProfile -File $v doctor -Run $run`. Exit code 0. `stdout` holds `Using GPU: ... | Vulkan` and `Loaded ...teapot.obj: 3644 vertices, 6320 triangles`.
+- **Doctor.** Run `pwsh -NoProfile -File $v doctor -Run $run`. Exit code 0. `stdout` holds `Using GPU: ... | Vulkan` and `Loaded ...teapot.obj: 1 mesh, 3644 vertices, 6320 triangles`.
 - **Title updates.** Run `pwsh -NoProfile -File $v title -Run $run` twice, two seconds apart. Both contain `| Vulkan |` and `FPS`. The FPS number can change between the two.
 - **Close.** Run `close`, then `cleanup` (see [close.md](./close.md)).
 - **Repeat on DX12.** Do the same with `-Backend dx12`. The title and stdout say `Dx12`. DX12 does not report a driver version, so there is no `driver` part.

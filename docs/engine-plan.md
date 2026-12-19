@@ -135,14 +135,14 @@ Why: a scene like Sponza can't be inspected from one fixed view. A fly camera ke
 
 Why: glTF is the standard format for real-time 3D scenes. Its data sits in binary buffers, and "accessors" describe how to read each array of vertex data from them. That indirection is the main thing to learn here.
 
-- [ ] Depends on: P4.
-- [ ] Files: new `src/gltf.rs`, `src/scene.rs`, `src/main.rs`, `src/math.rs`, `Cargo.toml` (add `serde` and `serde_json`), `.gitignore` (add `assets/external/`), new `scripts/fetch-assets.ps1`, new `tests/golden/sponza-geometry.png`.
-- [ ] Change: `scripts/fetch-assets.ps1` downloads Sponza at commit `6927e3f720516e33929f0361d564a2c075f4b3d2` into `assets/external/sponza/` and checks the SHA-256 of `Sponza.gltf` and `Sponza.bin`. `gltf::load(path) -> Result<Scene, String>` reads `.gltf` files with external `.bin` buffers. It supports the `POSITION` and `NORMAL` attributes, `u16` and `u32` indices, triangle-list mode, node `matrix`, `translation`, `rotation` and `scale` along the node tree, and `baseColorFactor`. Anything else gives a clear error, not a panic. Add `--scene <path>`. `.obj` paths still use `obj::load`.
-- [ ] Result you see: Sponza's arches and columns, untextured, lit by the existing light.
-- [ ] Unit: tests with a hand-written two-triangle `.gltf` and `.bin` in `tests/data/` check vertex counts, index values, a node transform and the error for a missing attribute.
-- [ ] Live: `--scene assets/external/sponza/Sponza.gltf` prints `103 meshes, 262267 triangles`. Capture it with a fixed `--camera` and look at the PNG. Then save it as `tests/golden/sponza-geometry.png`.
-- [ ] Live, teapot: the teapot golden still matches.
-- [ ] Perf: record the first Sponza bench at 2560x1440. It has no parent number. Write down which pass dominates.
+- [x] Depends on: P4.
+- [x] Files: new `src/gltf.rs`, `src/scene.rs`, `src/main.rs`, `src/math.rs`, `Cargo.toml` (add `serde` and `serde_json`), `.gitignore` (add `assets/external/`), new `scripts/fetch-assets.ps1`, new `tests/golden/sponza-geometry.png`.
+- [x] Change: `scripts/fetch-assets.ps1` downloads Sponza at commit `6927e3f720516e33929f0361d564a2c075f4b3d2` into `assets/external/sponza/` and checks the SHA-256 of `Sponza.gltf` and `Sponza.bin`. `gltf::load(path) -> Result<Scene, String>` reads `.gltf` files with external `.bin` buffers. It supports the `POSITION` and `NORMAL` attributes, `u16` and `u32` indices, triangle-list mode, node `matrix`, `translation`, `rotation` and `scale` along the node tree, and `baseColorFactor`. Anything else gives a clear error, not a panic. Add `--scene <path>`. `.obj` paths still use `obj::load`.
+- [x] Result you see: Sponza's arches and columns, untextured, lit by the existing light.
+- [x] Unit: tests with a hand-written two-triangle `.gltf` and `.bin` in `tests/data/` check vertex counts, index values, a node transform and the error for a missing attribute.
+- [x] Live: `--scene assets/external/sponza/Sponza.gltf` prints `103 meshes, 262267 triangles`. Capture it with a fixed `--camera` and look at the PNG. Then save it as `tests/golden/sponza-geometry.png`.
+- [x] Live, teapot: the teapot golden still matches.
+- [x] Perf: record the first Sponza bench at 2560x1440. It has no parent number. Write down which pass dominates.
 
 ## P6 `textures`: textured materials and alpha masking
 
