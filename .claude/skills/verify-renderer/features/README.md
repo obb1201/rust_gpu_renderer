@@ -29,3 +29,4 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - [Teapot render](./teapot-render.md): the teapot is drawn lit, centred, and spinning.
 - [Window resize and minimize](./window-resize.md): the image follows the new window size without stretching, and minimize/restore doesn't crash or freeze.
 - [Close](./close.md): the X button ends the app cleanly with exit code 0.
+- [Capture](./capture.md): `--capture` draws one frame to a PNG without a window, the same on every run and on Vulkan and DX12, and it matches the golden image `tests/golden/teapot.png`.

@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. Newest entries go first.
 
 ## 2026-12-18
 
+- Added capture mode (engine plan P1): `cargo run -- --capture out.png [--size WxH] [--time SECONDS]` draws one frame into an offscreen texture and saves it as a PNG, without a window, then exits. The same flags give the same image on every run. Flags are read by hand in `main.rs`; bad arguments exit with code 2. `renderer.rs` is now split by owner: `Renderer` only draws (`draw(view, time_seconds)`), `WindowRenderer` owns the window, surface, presenting and FPS title, and the new `src/capture.rs` owns the offscreen texture and reading it back. Added the `image` crate (PNG only). Saved the first golden image, `tests/golden/teapot.png` (Vulkan, 800x600, time 1). `verify.ps1` has two new commands, `capture` and `compare`, described in `.claude/skills/verify-renderer/features/capture.md`. On the RTX 3090, two Vulkan captures and a DX12 capture were byte-identical.
+
 - Added `docs/engine-plan.md`: the plan to grow the renderer into a high-quality graphics engine. Phase 1, "Foundations", is planned in detail as seven PRs: frame capture, GPU timing, a scene data model, a fly camera, glTF geometry, textures, and HDR with tone mapping. Phases 2 to 6 are listed in outline.
 
 - Added a Claude Code verification skill, `.claude/skills/verify-renderer/`. Its helper script (`scripts/verify.ps1`) launches the real renderer with a chosen backend, reads the window title, takes screenshots and measures them, resizes, minimizes and closes the window, and keeps the evidence in `target/verify/<run>/`. `features/` describes how to check startup and backend choice, the teapot render, resize and minimize, and close. Tested on Vulkan and DX12.

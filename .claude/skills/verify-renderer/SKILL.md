@@ -1,11 +1,11 @@
 ---
 name: verify-renderer
-description: Drive the real rust_gpu_renderer desktop window on Windows (launch with a chosen wgpu backend, read the title, screenshot, resize, minimize, close) and capture evidence that a change works. Use after any change to src/, shaders, assets or dependencies, or when asked to prove the renderer still draws, spins, resizes or picks the right backend.
+description: Drive the real rust_gpu_renderer desktop window on Windows (launch with a chosen wgpu backend, read the title, screenshot, resize, minimize, close), render one frame to a PNG without a window and compare it with a golden image, and capture evidence that a change works. Use after any change to src/, shaders, assets or dependencies, or when asked to prove the renderer still draws, spins, resizes or picks the right backend.
 ---
 
 # Verify the renderer
 
-The app is a single Windows desktop window (winit + wgpu) that draws the Utah teapot spinning. It takes no keyboard or mouse input. A user can only: pick a backend with `WGPU_BACKEND`, watch the window (the title shows GPU, backend and FPS), resize or minimize it, and close it. `cargo test` covers `math.rs` and `obj.rs` but never opens a window. This skill is how you prove the real app works.
+The app is a single Windows desktop window (winit + wgpu) that draws the Utah teapot spinning. It takes no keyboard or mouse input. A user can only: pick a backend with `WGPU_BACKEND`, watch the window (the title shows GPU, backend and FPS), resize or minimize it, and close it. With `--capture <out.png>` it opens no window and instead draws one frame at a fixed time into a PNG, which is the same on every run. `cargo test` covers `math.rs`, `obj.rs` and the argument parsing, but never draws anything. This skill is how you prove the real app works.
 
 Everything goes through one helper, `scripts/verify.ps1` (PowerShell 7). Below, `$v` is its path:
 
@@ -59,6 +59,8 @@ Run doctor right after launch, and again whenever something looks wrong.
 | `resize -Run $run -Width W -Height H` | Drag the window border | client size before and after (W x H is the outer size, so the client is a bit smaller) |
 | `minimize -Run $run` / `restore -Run $run` | Minimize button / click the taskbar | `iconic` state, still alive, title after restore |
 | `close -Run $run` | Click the X button (sends `WM_CLOSE`) | `exited`, `exitCode`. Exits 1 unless the app quit by itself with code 0 |
+| `capture -Out <png> [-Backend B] [-Size WxH] [-Time T]` | Run `rust_gpu_renderer --capture <png> --size WxH --time T` (no window) | a new run folder `target/verify/<time>-capture-<backend>-<n>/` with `stdout.txt`, `stderr.txt`, `exitcode.txt` and a copy of the PNG. Prints the run folder last. Exits 1 if the exe failed or wrote no PNG. Defaults: `800x600`, time `0` |
+| `compare -A <png> -B <png> [-MaxFraction F]` | Put two images side by side | JSON: `a`, `b`, `size`, `changedFraction` (share of pixels that differ by more than 24 in a channel), `changedPixels`, and `exactDifferentPixels` (pixels whose bytes differ at all). Exits 1 if the sizes differ or `changedFraction` is above `F` (default 0) |
 
 Every action is also written, with a timestamp, to `actions.log` in the run folder.
 
@@ -86,4 +88,4 @@ This stops the renderer only if it is still the process this run started (same P
 
 ## Helpers
 
-`scripts/verify.ps1` is the only helper. Its commands are: `build`, `launch`, `doctor`, `title`, `screenshot`, `spin`, `resize`, `minimize`, `restore`, `close` and `cleanup`. Usage examples are in the comment at the top of the script. It needs PowerShell 7 (`pwsh`) on Windows, and an unlocked desktop, because screenshots copy pixels from the screen.
+`scripts/verify.ps1` is the only helper. Its commands are: `build`, `launch`, `doctor`, `title`, `screenshot`, `spin`, `resize`, `minimize`, `restore`, `close`, `cleanup`, `capture` and `compare`. `capture` and `compare` need no window and no unlocked desktop. Usage examples are in the comment at the top of the script. It needs PowerShell 7 (`pwsh`) on Windows, and an unlocked desktop, because screenshots copy pixels from the screen.

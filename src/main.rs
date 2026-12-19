@@ -1,15 +1,101 @@
+mod capture;
 mod math;
 mod obj;
 mod renderer;
 mod vertex;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use renderer::Renderer;
+use renderer::WindowRenderer;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
+
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS]]";
+
+/// What the program should do, read from the command line.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// Open a window and draw the spinning model (no arguments).
+    Window,
+    /// Draw one frame into a PNG file, without a window.
+    Capture {
+        out: PathBuf,
+        width: u32,
+        height: u32,
+        time: f32,
+    },
+}
+
+/// Turns the command-line arguments (without the program name) into a `Mode`.
+///
+/// All checks on the arguments happen here, so the rest of the program can trust
+/// the values. Returns a short message saying what is wrong if an argument is bad.
+fn parse_args(args: &[String]) -> Result<Mode, String> {
+    let mut out: Option<PathBuf> = None;
+    let mut size: Option<(u32, u32)> = None;
+    let mut time: Option<f32> = None;
+
+    // `iter()` walks the list one item at a time. A flag's value is the next item,
+    // so we call `next()` again to take it.
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        // A value that starts with "--" is the next flag, not a value.
+        let mut value = || {
+            iter.next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or(format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--capture" => out = Some(PathBuf::from(value()?)),
+            "--size" => size = Some(parse_size(value()?)?),
+            "--time" => time = Some(parse_time(value()?)?),
+            _ => return Err(format!("unknown argument '{flag}'")),
+        }
+    }
+
+    match out {
+        Some(out) => {
+            let (width, height) = size.unwrap_or((800, 600));
+            Ok(Mode::Capture {
+                out,
+                width,
+                height,
+                time: time.unwrap_or(0.0),
+            })
+        }
+        None if size.is_some() || time.is_some() => {
+            Err("--size and --time only work with --capture".to_string())
+        }
+        None => Ok(Mode::Window),
+    }
+}
+
+/// Reads a size like "800x600".
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("bad --size '{text}', expected WxH like 800x600");
+    let (w, h) = text.split_once('x').ok_or_else(bad)?;
+    let width: u32 = w.parse().map_err(|_| bad())?;
+    let height: u32 = h.parse().map_err(|_| bad())?;
+    // wgpu does not allow 0-sized textures.
+    if width == 0 || height == 0 {
+        return Err(bad());
+    }
+    Ok((width, height))
+}
+
+/// Reads a time in seconds like "1" or "2.5".
+fn parse_time(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        // `parse` also accepts "inf" and "NaN", which make no sense as a time.
+        Ok(t) if t.is_finite() => Ok(t),
+        _ => Err(format!(
+            "bad --time '{text}', expected seconds like 1 or 2.5"
+        )),
+    }
+}
 
 /// Our app state. winit calls the methods below when something happens
 /// (the app starts, the window resizes, the window needs redrawing, ...).
@@ -18,7 +104,7 @@ use winit::window::{Window, WindowId};
 /// calls `resumed`, so it starts out as `None`.
 #[derive(Default)]
 struct App {
-    renderer: Option<Renderer>,
+    renderer: Option<WindowRenderer>,
 }
 
 impl ApplicationHandler for App {
@@ -36,7 +122,7 @@ impl ApplicationHandler for App {
         );
 
         // `block_on` runs the async setup and waits for it to finish.
-        let renderer = pollster::block_on(Renderer::new(window.clone()));
+        let renderer = pollster::block_on(WindowRenderer::new(window.clone()));
         self.renderer = Some(renderer);
         window.request_redraw();
     }
@@ -56,11 +142,100 @@ impl ApplicationHandler for App {
     }
 }
 
+fn run_window() {
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let mut app = App::default();
+    event_loop.run_app(&mut app).expect("event loop failed");
+}
+
+fn run_capture(out: &Path, width: u32, height: u32, time: f32) {
+    match capture::capture(out, width, height, time) {
+        Ok(()) => println!("Saved {} ({width}x{height}, t={time})", out.display()),
+        Err(e) => {
+            eprintln!("capture failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     // Prints wgpu warnings and errors. Set RUST_LOG=info for more detail.
     env_logger::init();
 
-    let event_loop = EventLoop::new().expect("failed to create event loop");
-    let mut app = App::default();
-    event_loop.run_app(&mut app).expect("event loop failed");
+    // `skip(1)` drops the first item, which is the program's own path.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = match parse_args(&args) {
+        Ok(mode) => mode,
+        Err(e) => {
+            // Exit code 2 is the usual code for "wrong command-line arguments".
+            eprintln!("error: {e}. {USAGE}");
+            std::process::exit(2);
+        }
+    };
+
+    match mode {
+        Mode::Window => run_window(),
+        Mode::Capture {
+            out,
+            width,
+            height,
+            time,
+        } => run_capture(&out, width, height, time),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Turns `["--a", "b"]` into the `Vec<String>` that `parse_args` takes.
+    fn parse(args: &[&str]) -> Result<Mode, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        parse_args(&args)
+    }
+
+    #[test]
+    fn no_args_is_window_mode() {
+        assert_eq!(parse(&[]), Ok(Mode::Window));
+    }
+
+    #[test]
+    fn capture_uses_defaults() {
+        assert_eq!(
+            parse(&["--capture", "a.png"]),
+            Ok(Mode::Capture {
+                out: PathBuf::from("a.png"),
+                width: 800,
+                height: 600,
+                time: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn capture_reads_size_and_time_in_any_order() {
+        assert_eq!(
+            parse(&["--time", "1.5", "--capture", "a.png", "--size", "320x200"]),
+            Ok(Mode::Capture {
+                out: PathBuf::from("a.png"),
+                width: 320,
+                height: 200,
+                time: 1.5,
+            })
+        );
+    }
+
+    #[test]
+    fn bad_args_are_errors() {
+        assert!(parse(&["--size", "800x600"]).is_err());
+        assert!(parse(&["--time", "1"]).is_err());
+        assert!(parse(&["--capture"]).is_err());
+        assert!(parse(&["--capture", "--size", "800x600"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--time", "abc"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--time", "NaN"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--size", "800"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--size", "0x600"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--size", "axb"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
+    }
 }

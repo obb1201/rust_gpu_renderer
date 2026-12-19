@@ -13,10 +13,14 @@
   pwsh -File verify.ps1 restore    -Run $run
   pwsh -File verify.ps1 close      -Run $run
   pwsh -File verify.ps1 cleanup    -Run $run
+
+  # No window: draw one frame to a PNG, then compare two PNGs.
+  $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600 -Time 1   # prints the run folder
+  pwsh -File verify.ps1 compare -A a.png -B tests/golden/teapot.png -MaxFraction 0.001
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -25,7 +29,16 @@ param(
     [int]$Width = 1200,
     [int]$Height = 500,
     [int]$TimeoutSec = 30,
-    [string]$RustLog
+    [string]$RustLog,
+    # capture: the PNG to write, its size, and the animation time in seconds.
+    # Size and Time are passed to the exe as text, and the exe checks them.
+    [string]$Out,
+    [string]$Size = '800x600',
+    [string]$Time = '0',
+    # compare: the two PNGs, and the largest changedFraction that still passes.
+    [string]$A,
+    [string]$B,
+    [double]$MaxFraction = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,10 +125,20 @@ public static class VR {
     // Fraction of pixels that changed between two same-size captures.
     public static double Diff(Bitmap a, Bitmap b) {
         if (a.Width != b.Width || a.Height != b.Height) return -1;
+        return (double)DiffCounts(a, b)[0] / (a.Width * a.Height);
+    }
+
+    // Returns [changed, exact] for two same-size images. "changed" counts pixels that differ by
+    // more than 24 in a colour channel (as Diff does). "exact" counts pixels whose bytes differ at
+    // all, alpha included, so exact = 0 means the two images are truly identical.
+    public static int[] DiffCounts(Bitmap a, Bitmap b) {
         var pa = Bytes(a); var pb = Bytes(b);
-        int n = 0;
-        for (int i = 0; i < pa.Length; i += 4) if (Differs(pa, i, pb, i)) n++;
-        return (double)n / (a.Width * a.Height);
+        int changed = 0, exact = 0;
+        for (int i = 0; i < pa.Length; i += 4) {
+            if (Differs(pa, i, pb, i)) changed++;
+            if (pa[i] != pb[i] || pa[i + 1] != pb[i + 1] || pa[i + 2] != pb[i + 2] || pa[i + 3] != pb[i + 3]) exact++;
+        }
+        return new[] { changed, exact };
     }
 }
 '@
@@ -177,13 +200,13 @@ switch ($Command) {
         $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Backend-$(Get-Random -Maximum 9999)"
         $runDir = Join-Path $Repo "target/verify/$id"
         New-Item -ItemType Directory -Force $runDir | Out-Null
-        $out = Join-Path $runDir 'stdout.txt'; $err = Join-Path $runDir 'stderr.txt'
+        $stdout = Join-Path $runDir 'stdout.txt'; $stderr = Join-Path $runDir 'stderr.txt'
 
         # The child inherits this script's environment, so set the backend here only.
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
         [VR]::NoInheritStdHandles()
-        $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+        $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 
         $state = [ordered]@{ pid = $p.Id; startTicks = $p.StartTime.Ticks; backend = $Backend; exe = $Exe; hwnd = 0 }
         $state | ConvertTo-Json | Set-Content (Join-Path $runDir 'state.json')
@@ -200,7 +223,7 @@ switch ($Command) {
             if ($hwnd -ne [IntPtr]::Zero) {
                 $state.hwnd = [int64]$hwnd
                 $title = [VR]::Title($hwnd)
-                $loaded = (Test-Path $out) -and ((Get-Content $out -Raw) -match 'Loaded .* triangles')
+                $loaded = (Test-Path $stdout) -and ((Get-Content $stdout -Raw) -match 'Loaded .* triangles')
                 if ($loaded -and $title -match 'FPS') { $ready = $true; break }
             }
             Start-Sleep -Milliseconds 250
@@ -255,12 +278,13 @@ switch ($Command) {
         $s = Get-State $Run
         if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
         $hwnd = [IntPtr][int64]$s.hwnd
-        $a = Save-Shot $Run $hwnd "$Name-spin-a"
+        # Not $a/$b: PowerShell names ignore case, so those would be the [string] -A/-B parameters.
+        $shotA = Save-Shot $Run $hwnd "$Name-spin-a"
         Start-Sleep -Milliseconds 500
-        $b = Save-Shot $Run $hwnd "$Name-spin-b"
-        $diff = [math]::Round([VR]::Diff($a.bitmap, $b.bitmap), 4)
+        $shotB = Save-Shot $Run $hwnd "$Name-spin-b"
+        $diff = [math]::Round([VR]::Diff($shotA.bitmap, $shotB.bitmap), 4)
         Write-Step $Run "spin changedFraction=$diff"
-        [ordered]@{ changedFraction = $diff; a = $a.stats.file; b = $b.stats.file } | ConvertTo-Json
+        [ordered]@{ changedFraction = $diff; a = $shotA.stats.file; b = $shotB.stats.file } | ConvertTo-Json
     }
 
     'resize' {
@@ -315,5 +339,59 @@ switch ($Command) {
         if ($p) { Stop-Process -Id $p.Id -Force; Write-Step $Run "cleanup: killed pid=$($p.Id)" }
         else { Write-Step $Run 'cleanup: nothing to stop' }
         Write-Host "Evidence kept in $Run"
+    }
+
+    'capture' {
+        # Runs the exe in capture mode (no window) and waits for it to finish.
+        if (-not (Test-Path $Exe)) { throw "No binary at $Exe. Run: verify.ps1 build" }
+        if (-not $Out) { throw 'Pass -Out <png>.' }
+        # The exe runs in the repo folder, so turn a relative -Out into a full path first.
+        $outPath = [System.IO.Path]::GetFullPath($Out, $PWD.Path)
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-capture-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        $stdout = Join-Path $runDir 'stdout.txt'; $stderr = Join-Path $runDir 'stderr.txt'
+
+        # The child inherits this script's environment, so set the backend here only.
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        if ($RustLog) { $env:RUST_LOG = $RustLog }
+        $exeArgs = @('--capture', "`"$outPath`"", '--size', $Size, '--time', $Time)
+        Write-Step $runDir "capture backend=$Backend args=$($exeArgs -join ' ')"
+        $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $code = $p.ExitCode
+        Set-Content (Join-Path $runDir 'exitcode.txt') $code
+
+        $saved = (Test-Path $outPath)
+        if ($saved) { Copy-Item $outPath (Join-Path $runDir (Split-Path $outPath -Leaf)) }
+        Write-Step $runDir "capture: exitCode=$code saved=$saved out=$outPath"
+        Get-Content $stdout
+        Write-Output $runDir
+        if ($code -ne 0 -or -not $saved) { exit 1 }
+    }
+
+    'compare' {
+        # Compares two PNGs pixel by pixel. Read-only, so it makes no run folder.
+        if (-not $A -or -not $B) { throw 'Pass -A <png> -B <png>.' }
+        # .NET resolves relative paths against its own folder, not PowerShell's, so resolve them here.
+        $pathA = (Resolve-Path $A).Path; $pathB = (Resolve-Path $B).Path
+        $bmpA = [System.Drawing.Bitmap]::new($pathA); $bmpB = [System.Drawing.Bitmap]::new($pathB)
+        try {
+            $sameSize = $bmpA.Width -eq $bmpB.Width -and $bmpA.Height -eq $bmpB.Height
+            $report = [ordered]@{ a = $pathA; b = $pathB; size = "$($bmpA.Width)x$($bmpA.Height)" }
+            if ($sameSize) {
+                $counts = [VR]::DiffCounts($bmpA, $bmpB)
+                $report.changedFraction = [math]::Round([VR]::Diff($bmpA, $bmpB), 6)
+                $report.changedPixels = $counts[0]
+                $report.exactDifferentPixels = $counts[1]
+            } else {
+                $report.size = "$($bmpA.Width)x$($bmpA.Height) vs $($bmpB.Width)x$($bmpB.Height)"
+            }
+        } finally {
+            # A loaded Bitmap keeps its file locked until it is disposed.
+            $bmpA.Dispose(); $bmpB.Dispose()
+        }
+        $report | ConvertTo-Json
+        if (-not $sameSize -or $report.changedFraction -gt $MaxFraction) { exit 1 }
     }
 }

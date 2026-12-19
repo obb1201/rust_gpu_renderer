@@ -33,7 +33,7 @@ P1 capture -> P2 gpu-timing -> P3 scene-model -> P4 camera -> P5 gltf-geometry -
 
 | PR | Depends on | Files it may touch | Waits for your review |
 |---|---|---|---|
-| P1 `capture` | trunk | `src/main.rs`, `src/renderer.rs`, `Cargo.toml`, `tests/golden/`, `.claude/skills/verify-renderer/` | no |
+| P1 `capture` | trunk | `src/main.rs`, `src/renderer.rs`, new `src/capture.rs`, `Cargo.toml`, `tests/golden/`, `.claude/skills/verify-renderer/` | no |
 | P2 `gpu-timing` | P1 | `src/main.rs`, `src/renderer.rs`, new `src/timing.rs`, `.claude/skills/verify-renderer/` | no |
 | P3 `scene-model` | P2 | new `src/scene.rs`, `src/obj.rs`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs` | no |
 | P4 `camera` | P3 | new `src/camera.rs`, `src/main.rs`, `src/renderer.rs`, `src/math.rs`, `.claude/skills/verify-renderer/` | **yes**, it changes how the app feels to use |
@@ -56,14 +56,14 @@ A PR is verified only when its unit, live and perf boxes are all checked. Passin
 
 Why: every later PR needs a frame that is the same on every run. The spinning teapot in a window never gives the same frame twice.
 
-- [ ] Depends on: trunk.
-- [ ] Files: `src/main.rs`, `src/renderer.rs`, `Cargo.toml` (add `image` with only the `png` feature), `tests/golden/teapot.png`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/capture.md`.
-- [ ] Change: add `cargo run -- --capture <out.png> [--size WxH] [--time SECONDS]`. It opens no window. It renders one frame into an offscreen `Rgba8UnormSrgb` texture, with the animation clock set to `--time`, copies the texture to a buffer, writes the PNG and exits with code 0. `Renderer` splits into the device part and a render target, `enum Target { Window(..), Offscreen(..) }`, so that both modes share the same draw code. Add `verify.ps1 compare -A <png> -B <png>`.
-- [ ] Result you see: `--capture out.png --size 800x600 --time 1` writes a PNG of the teapot, and the window mode still works.
-- [ ] Unit: `cargo test` passes.
-- [ ] Live, determinism: capture twice on `vulkan` with the same flags. `compare` reports 0 changed pixels.
-- [ ] Live, backends: capture on `vulkan` and on `dx12`. `compare` reports at most 0.001 changed. Save the Vulkan capture as `tests/golden/teapot.png`.
-- [ ] Live, window: run the `teapot-render` and `close` recipes of `verify-renderer`. Both pass.
+- [x] Depends on: trunk.
+- [x] Files: `src/main.rs`, `src/renderer.rs`, new `src/capture.rs`, `Cargo.toml` (add `image` with only the `png` feature), `tests/golden/teapot.png`, `.claude/skills/verify-renderer/scripts/verify.ps1`, new `.claude/skills/verify-renderer/features/capture.md`.
+- [x] Change: add `cargo run -- --capture <out.png> [--size WxH] [--time SECONDS]`. It opens no window. It renders one frame into an offscreen `Rgba8UnormSrgb` texture, with the animation clock set to `--time`, copies the texture to a buffer, writes the PNG and exits with code 0. The code splits by owner. `Renderer` only draws, with `draw(view, time_seconds)`, and knows nothing about windows. `WindowRenderer` owns the window, the surface, presenting and the FPS title. `capture::capture` owns the offscreen texture and the readback. Both modes call the same `draw`, which has no branches about where the image goes. Add `verify.ps1 capture` and `verify.ps1 compare -A <png> -B <png>`.
+- [x] Result you see: `--capture out.png --size 800x600 --time 1` writes a PNG of the teapot, and the window mode still works.
+- [x] Unit: `cargo test` passes.
+- [x] Live, determinism: capture twice on `vulkan` with the same flags. `compare` reports 0 changed pixels.
+- [x] Live, backends: capture on `vulkan` and on `dx12`. `compare` reports at most 0.001 changed. Save the Vulkan capture as `tests/golden/teapot.png`.
+- [x] Live, window: run the `teapot-render` and `close` recipes of `verify-renderer`. Both pass.
 
 ## P2 `gpu-timing`: measure GPU time per frame
 

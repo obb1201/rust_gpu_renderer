@@ -14,9 +14,9 @@ The owner is learning Rust and building a GPU renderer in it. Treat this as a le
 
 ## Current state
 
-A Cargo binary project named `rust_gpu_renderer` (edition 2024). It opens a window, loads a model from an OBJ file (`assets/teapot.obj`) with a hand-written reader, and draws it spinning with wgpu, lit by one directional light (vertex and index buffers, a uniform buffer for the matrices, a depth buffer, back-face culling). Tested on Windows 11 (MSVC toolchain, RTX 3090) with both the Vulkan and DX12 backends.
+A Cargo binary project named `rust_gpu_renderer` (edition 2024). It opens a window, loads a model from an OBJ file (`assets/teapot.obj`) with a hand-written reader, and draws it spinning with wgpu, lit by one directional light (vertex and index buffers, a uniform buffer for the matrices, a depth buffer, back-face culling). With `--capture` it draws one frame to a PNG instead, without a window. Tested on Windows 11 (MSVC toolchain, RTX 3090) with both the Vulkan and DX12 backends.
 
-Dependencies: `wgpu` 30, `winit` 0.30, `pollster` (runs async setup code), `bytemuck` (turns vertex data into bytes), `env_logger` and `log`. wgpu 30 changed several APIs compared with older tutorials. For example, frames are shown with `queue.present(frame)`, `get_current_texture()` returns a `CurrentSurfaceTexture` enum, `VertexState::buffers` takes `Option<VertexBufferLayout>` items, `PipelineLayoutDescriptor::bind_group_layouts` takes `Option<&BindGroupLayout>` items, and `DepthStencilState`'s `depth_write_enabled` and `depth_compare` are `Option`s.
+Dependencies: `wgpu` 30, `winit` 0.30, `pollster` (runs async setup code), `bytemuck` (turns vertex data into bytes), `image` (PNG only, for writing captures), `env_logger` and `log`. wgpu 30 changed several APIs compared with older tutorials. For example, frames are shown with `queue.present(frame)`, `get_current_texture()` returns a `CurrentSurfaceTexture` enum, `VertexState::buffers` takes `Option<VertexBufferLayout>` items, `PipelineLayoutDescriptor::bind_group_layouts` takes `Option<&BindGroupLayout>` items, and `DepthStencilState`'s `depth_write_enabled` and `depth_compare` are `Option`s.
 
 No math library: the owner chose a small hand-written `Mat4` in `src/math.rs` to learn how the matrices work. Extend it when new math is needed rather than adding `glam` or `cgmath`. In the same spirit, the OBJ reader in `src/obj.rs` is hand-written (no `tobj`). Check the crate source in `~/.cargo/registry/src` when unsure.
 
@@ -25,6 +25,7 @@ No math library: the owner chose a small hand-written `Mat4` in `src/math.rs` to
 - `cargo build`: compile
 - `cargo run`: compile and run
 - `$env:WGPU_BACKEND="vulkan"; cargo run` (PowerShell): force a backend (`vulkan`, `dx12`, `metal`, `gl`). The chosen GPU and backend are printed at startup.
+- `cargo run -- --capture out.png [--size WxH] [--time SECONDS]`: draw one frame to a PNG without a window (defaults 800x600, time 0) and exit. Bad arguments exit with code 2, a failed capture with code 1.
 - `cargo test`: run all tests. `cargo test <name>` runs tests whose name contains `<name>`.
 - `cargo clippy`: lint
 - `cargo fmt`: format code
@@ -41,8 +42,10 @@ Decided:
 
 Code layout:
 
-- `src/main.rs`: creates the window and handles winit events (resize, redraw, close).
-- `src/renderer.rs`: all wgpu code. `Renderer::new` sets up the instance, surface, adapter, device, queue, pipeline and buffers, and loads the model. `render()` draws one frame. `Uniforms` (`mvp` and `model` matrices) must match the struct in the shader.
+- `src/main.rs`: reads the command-line flags by hand into a `Mode` (window or capture). In window mode it creates the window and handles winit events (resize, redraw, close).
+- `src/renderer.rs`: all the drawing code. `create_instance` and `open_gpu` pick the GPU and open the device (shared by both modes). `Renderer` only draws: `Renderer::new` takes the device, queue, color format and size, builds the pipeline and buffers and loads the model, and `draw(view, time_seconds)` draws one frame into any texture view. It knows nothing about windows. `WindowRenderer` owns the window, surface, presenting and the FPS title, and calls `draw` each frame. `Uniforms` (`mvp` and `model` matrices) must match the struct in the shader.
+- `src/capture.rs`: capture mode. Draws one frame with `Renderer::draw` into an offscreen `Rgba8UnormSrgb` texture, copies it to a buffer the CPU can read (rows padded to 256 bytes), and saves a PNG with the `image` crate.
+- `tests/golden/`: golden images, known-good captures to compare against. `teapot.png` is the Vulkan capture at `--size 800x600 --time 1`.
 - `src/vertex.rs`: the `Vertex` struct (`position`, `normal`; `#[repr(C)]`, bytemuck `Pod`) and its buffer layout.
 - `src/obj.rs`: `Mesh` (vertices and `u32` indices) and the OBJ reader (`load`, `parse`). Reads only `v` and `f`, fan-splits polygons, and computes smooth normals (file normals are ignored). Triangles must be counter-clockwise from outside, because back faces are culled. Has unit tests.
 - `assets/`: model files. `teapot.obj` is the Utah teapot.
