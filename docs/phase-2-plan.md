@@ -1,0 +1,299 @@
+# Plan: phase 2, physically based shading for Sponza
+
+Goal: draw Sponza with the glTF metallic-roughness material model, normal maps, a sun and image-based lighting from an HDR sky, at 2560x1440 well inside the 60 FPS budget on the RTX 3090.
+
+This file plans phase 2 of [the engine plan](engine-plan.md) as seven pull requests (PRs). It uses the same format as phase 1. Every number in it was measured on 2026-12-19 and 2026-12-20 on this machine (RTX 3090, driver 617.24, wgpu 30.0.1), unless it is marked as an estimate.
+
+Still open from phase 1: the P4 review box. The operator has not yet tried the camera controls (speeds and mouse feel). It does not block phase 2.
+
+## What changes
+
+At the end of phase 2:
+
+- Materials use base colour, metallic, roughness, normal, occlusion and emissive textures, shaded with the BRDF of glTF 2.0 Appendix B.
+- The light comes from an HDR sky image. Its sun is cut out of the image and drawn as an analytic directional light with one shadow map. The rest of the sky lights the scene through a prefiltered specular cubemap, a DFG lookup table and 9 spherical harmonics (SH) coefficients for diffuse light.
+- The sky is visible behind the scene.
+- A depth prepass keeps the shading cost to one fragment per pixel.
+- `verify.ps1 compare` scores images with FLIP, and a white furnace test checks the BRDF in capture mode.
+
+## PRs in landing order
+
+| PR | Depends on | Files it may touch | Waits for your review |
+|---|---|---|---|
+| 2.1 `flip-compare` | trunk | new `src/bin/imgcheck.rs`, `Cargo.toml`, `.claude/skills/verify-renderer/` | no |
+| 2.2 `gltf-materials` | trunk | `src/gltf.rs`, `src/scene.rs`, `src/vertex.rs`, `src/mips.rs`, `src/renderer.rs` (vertex layout and texture upload only), `Cargo.toml`, `tests/data/` | no |
+| 2.3 `pbr-direct` | 2.1, 2.2 | `src/renderer.rs`, `src/shader.wgsl`, new `src/brdf.rs`, `src/main.rs`, `tests/golden/` | **yes**, the look changes |
+| 2.4 `depth-prepass` | 2.3 | `src/renderer.rs`, `src/shader.wgsl` | no |
+| 2.5 `environment` | 2.4 | new `src/environment.rs`, new `src/environment.wgsl`, `src/renderer.rs`, `src/main.rs`, `src/capture.rs`, `Cargo.toml`, `scripts/fetch-assets.ps1`, `tests/golden/` | **yes**, you pick the sky |
+| 2.6 `ibl` | 2.5 | `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `src/bin/imgcheck.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/` | **yes**, the look changes |
+| 2.7 `sun-shadow` | 2.6 | `src/renderer.rs`, `src/shader.wgsl`, new `src/shadow.rs`, `tests/golden/` | **yes**, the look changes |
+
+```text
+2.1 flip-compare ----\
+                      +--> 2.3 pbr-direct -> 2.4 depth-prepass -> 2.5 environment -> 2.6 ibl -> 2.7 sun-shadow
+2.2 gltf-materials --/
+```
+
+2.1 and 2.2 are independent and both branch from trunk. They share only `Cargo.toml`, so the second one to land rebases. 2.3 to 2.7 form one chain, because each of them edits `src/renderer.rs` and `src/shader.wgsl`.
+
+Every PR also updates `docs/CHANGELOG.md` and, where the layout changes, the "Code layout" part of `CLAUDE.md`.
+
+## How every PR is verified
+
+The phase 1 rules still hold. A PR is verified only when its unit, live and perf boxes are all checked.
+
+- **Unit** means `cargo test`, `cargo clippy` and `cargo fmt --check` pass.
+- **Live** means the real exe, driven through `verify.ps1` with no window: `capture`, `compare` and `bench`. Run it on both `vulkan` and `dx12`. This phase needs no window checks, because no PR changes input or window code.
+- **Perf** means `verify.ps1 bench` in a release build at 2560x1440, 600 frames, at the golden pose `--camera 1,-0.35,0,-90,5` and at the default pose `--camera 0,2,6,0,-18.43`. Alternate parent and PR runs, five of each. Each PR names its own budget below. A PR fails when it is over its budget, or, where it has no budget of its own, when it breaks the phase 1 rule (parent median plus the largest of the spread, 5% and 0.0021 ms).
+- **Golden images** keep `changedFraction` and add a FLIP score from 2.1 on. The limits are in [How to compare against a reference](#how-to-compare-against-a-reference). A PR that changes the look on purpose recaptures the goldens and waits for your review.
+
+### The frame budget this phase starts from
+
+Trunk `91e695c`, release, 2560x1440, 600 frames, 5 runs, medians of the run medians:
+
+| Backend | Pose | GPU frame | main pass | tonemap pass | CPU frame |
+|---|---|---|---|---|---|
+| Vulkan | golden | 0.2181 ms (spread 0.0123) | 0.1761 ms | 0.0338 ms | 0.455 ms |
+| Vulkan | default | 0.0788 ms (spread 0) | 0.0389 ms | 0.0317 ms | 0.316 ms |
+| DX12 | golden | 0.2150 ms (spread 0.0123) | 0.1802 ms | 0.0328 ms | 0.513 ms |
+| DX12 | default | 0.0676 ms (spread 0) | 0.0348 ms | 0.0317 ms | 0.403 ms |
+
+A 60 FPS frame has 16.67 ms. Trunk uses 1.3% of it. The phase 2 budget for the whole GPU frame at the golden pose is **1.5 ms**, 9% of a frame, which leaves room for phases 3 and 4. The run folders are `target/verify/20261219-2354*-bench-*`.
+
+## Gap analysis: what is missing, ranked
+
+I captured Sponza and three Khronos test models with `--capture` and compared them with the screenshots that ship with each model (`screenshot/` at commit `6927e3f`) and with Sponza's `screenshot/large.jpg`. The models were MetalRoughSpheres, NormalTangentMirrorTest and DamagedHelmet. All three load with our reader, because each has a `glTF/` folder with separate files. None needs GLB, `data:` URIs or an extension, so nothing here forces the swap to the `gltf` crate. Blender is not installed, and the glTF Sample Viewer was not run. The Khronos screenshots use other cameras, other skies and another renderer, so I compared them by eye only.
+
+| Rank | What the captures show | Evidence | Phase 2 PR | GPU cost at 2560x1440, golden pose |
+|---|---|---|---|---|
+| 1 | No specular reflection at all. Metal and non-metal spheres look the same matte colour. The helmet visor is flat grey-blue. | MetalRoughSpheres front capture against its screenshot. The metal rows in the screenshot mirror the sky. | 2.3 (sun highlight), 2.6 (sky reflection) | Shading moves the main pass from 0.178 ms to 0.661 ms (Vulkan) and 0.677 ms (DX12), measured with a stand-in shader. See [Prototype results](#prototype-results). |
+| 2 | Light has no range. One unit-strength light plus a 0.12 constant ambient lights every surface the same way. The sky is a flat clear colour. | Sponza golden pose against `large.jpg`. The reference has bright lit areas and dark corners. | 2.5, 2.6 | Sky pass: about 0.03 ms (estimate from the tonemap pass, which is also one full-screen triangle: 0.033 ms). Precompute at load: 0.6 ms GPU. |
+| 3 | No normal maps. The 15 test tiles in NormalTangentMirrorTest are flat, except the 5 "Geometry" tiles. Sponza's fabric and stone have no relief. | NormalTangentMirrorTest capture against `screenshot-larger.png`. | 2.2, 2.3 | Part of rank 1's cost: one more texture sample and a TBN transform. |
+| 4 | Roughness and metalness are ignored. Sponza has real metals: materials 13 and 21 are 100% metal, material 20 is 86%, and the gold embroidery on the curtains (material 17) is 13.7% of its texture. | Channel statistics of Sponza's textures. | 2.2, 2.3 | One more texture sample. |
+| 5 | Nothing casts a shadow. A sun that is 65% of the sky's light reaches the floor under every arcade. | The HDR sky measurement below, and the reference's dark arcades. | 2.7 (moved forward from phase 3) | Estimate: 0.1 to 0.3 ms for a 4096x4096 depth-only pass over 262,267 triangles. Not measured. |
+| 6 | Rough metals lose up to 60% of their light. | White furnace: single-scatter GGX metal at roughness 1 returns 0.397 of the light. | 2.6 (energy compensation) | Arithmetic only, no extra texture sample. |
+| 7 | No emissive or occlusion texture. Sponza uses neither. The helmet uses both, and the mirror test uses occlusion. | DamagedHelmet capture: the visor display is missing. | 2.2, 2.3 | Zero for Sponza. |
+| 8 | Sampler wrap modes are ignored. MetalRoughSpheres asks for clamp-to-edge and prints a warning. | Load warning. | Not planned. It has no visible effect on these models. | none |
+| 9 | Sky light leaks under the arcades. | Expected after 2.6. | Phase 4 (GTAO) | none in phase 2 |
+
+## Shading model and its sources
+
+The shading model follows glTF 2.0, which the scene format defines. Filament and Karis 2013 supply the real-time parts.
+
+- **BRDF.** glTF 2.0 Appendix B, sections B.3.2 "Specular BRDF" (GGX `D` and the height-correlated Smith visibility `V`), B.3.3 "Diffuse BRDF" (Lambert, `baseColor / π`), B.3.4 "Fresnel" (Schlick), and B.3.5 "Metal BRDF and Dielectric BRDF" (`metal_brdf`, `dielectric_brdf` with `f0 = 0.04`, and `mix(dielectric_brdf, metal_brdf, metallic)`). `α = roughness²`. The note in B.3.2 says never to use `α = 0`, so clamp it, as Filament's "Roughness remapping and clamping" does.
+- **Known flaw of the model.** B.3.6.3 "Coupling Diffuse and Specular Reflection" says that `fresnel_mix` "breaks ... energy conservation". The furnace prototype measured it: a white dielectric reflects 1.022 of the light at roughness 0 and 0.975 at roughness 1. The split-sum form below uses `diffuse * (1 - specular albedo)`, which reflects exactly 1.000.
+- **Multiple scattering.** B.3.6.1 "Masking-Shadowing Term and Multiple Scattering", and Filament's "Energy loss in specular reflectance" and "Pre-integration for multiscattering". Filament's `DFG1` and `DFG2` terms replace Karis's `A` and `B` and fix the 60% loss of rough metals.
+- **Image-based light.** Karis 2013, "Image-Based Lighting": "Split Sum Approximation", "Pre-Filtered Environment Map" (GGX importance sampling, `n = v = r`, weighted by `cos θ`) and "Environment BRDF" (the 2D lookup table). Filament "Processing light probes" and "Specular BRDF integration", plus the annex sections "Pre-filtered importance sampling" (sample a lower mip level when the sample's solid angle is large, which removes noise) and "Hammersley sequence".
+- **Diffuse sky light.** Filament "Diffuse BRDF integration" and the annex "Spherical Harmonics": "only 4 or 9 coefficients (i.e.: 2 or 3 bands) are enough". The prototype below picks 9.
+- **Sun.** Filament "Directional lights" (illuminance in lux, sun about 100,000 lx) and "Pre-exposed lights", which explains why sun values overflow 16-bit floats unless the exposure is applied to the lights.
+- **Normal maps.** glTF 2.0 "Materials", "Additional Textures", "Normal Texture": the normal texture maps red to X, green to Y (+Y up) and blue to Z, and "SHOULD NOT contain blue values less than or equal to 0.5". "Meshes", "Using Primitive Data": missing tangents are calculated "using the default MikkTSpace algorithms". Filament "Normal mapping".
+- **Occlusion.** Filament "Diffuse occlusion" and "Specular occlusion" (Lagarde's formula). The occlusion texture scales indirect light only, never the sun.
+
+## Prototype results
+
+All prototypes are throwaway code in `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/phase2/` (`proto/` is a Cargo crate pinned to wgpu 30.0.1 and naga 30.0.1, the same versions as trunk; `mainpass/` is a patched copy of trunk). Nothing was added to `src/`.
+
+### Sponza's textures and tangents
+
+- **Metallic-roughness textures** are 1024x1024 RGB JPEGs, 20 unique files for 24 materials. Red is unused (mean 0.002). Green is roughness: over all texels the median is 0.596, the 1st percentile 0.000 and the 99th 1.000. Blue is metalness and is nearly binary: 0 for stone and cloth, about 1.0 for materials 13 and 21, 0.71 mean for material 20. `metallicFactor` and `roughnessFactor` are absent, so both are 1. Material 4 is a constant roughness 1.0. Material 2 has no textures and `metallicFactor: 0`.
+- **Normal textures** are 24 RGB JPEGs, 1024x1024, `scale` absent (1). They break the spec in places: 2 textures have texels with Z = -1 and 8 have Z below 0, and decoded lengths reach 1.73 (black or white texels). The shader must normalise the sampled normal and clamp Z, for example `z = max(z, 0.01)` before `normalize`.
+- **Tangents.** 102 of 103 primitives carry `TANGENT` (float VEC4). The one without has no normal texture. I ran the `mikktspace` crate (0.3.0) on Sponza's positions, normals and UVs. The directions match the file to 0.03 degrees at the 99th percentile. The sign `w` disagrees on 99.98% of corners when MikkTSpace gets glTF's UVs as they are, and on 0.095% (degenerate UVs) when it gets `v' = 1 - v`. **So generated tangents must use `1 - v`**, because glTF's UV origin is top-left and MikkTSpace expects bottom-left. MikkTSpace takes 282 ms for all of Sponza in a release build. Only DamagedHelmet (1 primitive, 15,452 triangles) needs it among our test models.
+- **The `gltf` crate** (1.4.1) loads Sponza with all 69 images in 404 ms. Our reader decodes the 25 base colour images in about 220 ms. Phase 2 needs 44 more images, so decode them on several threads.
+
+### Compute shaders for the sky precompute on Vulkan and DX12
+
+naga 30.0.1 compiles all eight compute shaders on both backends: equirect to cube, mip downsample, GGX prefilter, DFG lookup table, brute-force irradiance cube, SH projection with workgroup memory, irradiance comparison, and sphere shading. Results are identical on both backends to the printed digit.
+
+GPU time per pass, 4096x2048 sky into a 1024x1024 cube, medians of runs at full GPU clocks:
+
+| Pass | Vulkan | DX12 |
+|---|---|---|
+| equirect to 1024² cube | 0.125 ms | 0.110 ms |
+| all 10 mip levels | 0.081 ms | 0.089 ms |
+| GGX prefilter, 256² base, 6 levels, 256 samples per texel | 0.262 ms | 0.234 ms |
+| DFG lookup table, 128², 1024 samples | 0.180 ms | 0.179 ms |
+| irradiance cube 32², brute force over the 64² level | 8.37 ms | 4.70 ms |
+| SH9 projection over the 64² level | 0.008 ms | 0.013 ms |
+
+- The whole precompute without the brute-force irradiance cube is about 0.65 ms of GPU work. The first DX12 runs took 6 to 30 times longer, because the GPU was still at idle clocks, so the load budget uses wall time.
+- **DX12 shader compile time is a real risk.** wgpu 30 falls back to FXC when no DXC is present. FXC took 16.5 s and 24.6 s (two runs) to compile the SH projection shader, which loops over a workgroup array. With wgpu's `static-dxc` feature the same shader compiled in 0.82 s, but the exe grew from 7.9 MB to 30.5 MB. Every other shader compiled in 12 to 144 ms. Decision: project SH on the CPU, so no such shader exists, and print each pipeline's compile time at startup in 2.6.
+- Pipeline compile times on Vulkan: 14 to 65 ms each.
+
+### Diffuse sky light: SH9 or an irradiance cubemap
+
+Both were compared with a brute-force irradiance integral over 256x128 directions, and on shaded spheres with FLIP.
+
+| Sky | SH9 error (median, p95, max) | 32² cube error (median, max) | FLIP, cube against SH9 on spheres |
+|---|---|---|---|
+| with the sun in the image | 5.6%, 35%, 57% | 0.04%, 4.7% | 0.029 |
+| sun cut out (clamped at 200) | 1.3%, 4.4%, 6.1% | 0.03%, 0.5% | 0.0078 |
+
+With the sun in the image, SH9 rings badly. With the sun cut out, SH9 differs from the cube by FLIP 0.0078, which is less than the 0.0086 that separates our own Vulkan and DX12 captures. Shading cost is the same: 0.071 ms for every pixel of 2560x1440 with either (Vulkan). Decision: cut the sun out and use SH9. The 9 coefficients fit in a uniform buffer, need no texture and no compute pass. Evaluate them as an unrolled polynomial: a loop over an array cost 0.136 ms instead of 0.082 ms under DXC.
+
+### The HDR sky image
+
+- The `image` crate with its `hdr` feature decodes Poly Haven's `kloofendal_48d_partly_cloudy_puresky_4k.hdr` (20.7 MB, 4096x2048) in 51 to 62 ms, plus 32 ms to convert to RGBA f32. The 1K version decodes in 3 ms.
+- The sun peaks at a luminance of 74,609 at pixel (2437, 479), 47.9 degrees above the horizon. That matches the "48d" in the file name. The peak is above the largest 16-bit float, 65,504, so 16 pixels overflow an `Rgba16Float` texture unless they are clamped.
+- Pixels brighter than 1000 cover 1.6e-4 sr and give 65.5% of the light that falls on a flat, upward-facing surface. The rest of the sky gives 34.5%. Cutting the sun out (clamping at 200 changes 243 pixels) and replacing it with a directional light keeps that 65.5%, makes SH9 accurate, and lets 2.7 cast its shadow.
+
+### White furnace test
+
+The furnace lights everything with radiance 1. A correct, energy-conserving surface with base colour 1 then looks the same as the background. Sphere means, roughness 0, 0.2, 0.4, 0.6, 0.8, 1:
+
+| BRDF | Metal | Dielectric |
+|---|---|---|
+| split-sum, glTF mix (planned) | 1.000 0.997 0.944 0.800 0.594 0.397 | 1.000 1.000 1.000 1.000 1.000 1.000 |
+| brute force of glTF Appendix B, 4096 samples | 1.000 0.996 0.944 0.800 0.594 0.394 | 1.022 1.021 1.013 0.998 0.985 0.975 |
+| naive: diffuse plus specular, no Fresnel weighting | as planned | 1.065 1.064 1.055 1.041 1.028 1.018 |
+| naive: Lambert without `1/π` | as planned | 3.003 to 3.104 |
+
+So the test works. A dielectric limit of 1% catches both naive BRDFs, and the metal row shows the 60% single-scatter loss that energy compensation must remove. Capture mode can run the test once it has a uniform-sky option and a sphere scene: the readback path is the one capture already uses. Measure on a `--tonemap none` capture with the sky at 0.5, so 8-bit output does not clip.
+
+### Split-sum against a brute-force reference
+
+On a 6x2 sphere grid, with the sun cut out of the sky, the split-sum result scores mean FLIP 0.043 against an 8192-sample Monte Carlo reference of the same BRDF and sky. The error sits in rough metals, which split-sum draws up to 17% darker (0.104 against 0.126 at roughness 1). Karis 2013 names the cause in "Pre-Filtered Environment Map": the `n = v = r` assumption "is actually the larger source of error". With the sun left in the sky the score is 0.127, and rough metals are 27% darker, which is one more reason to cut the sun out.
+
+### Main pass cost with physically based shading
+
+I patched a copy of trunk's `shader.wgsl` with a stand-in for the full shader: 4 more texture samples (standing in for metallic-roughness, normal, prefiltered cube and lookup table), a TBN transform, GGX sun lighting and SH9. Golden pose, 2560x1440, 5 alternating runs each:
+
+| Build | Vulkan main pass | DX12 main pass |
+|---|---|---|
+| trunk | 0.178 ms | 0.180 ms |
+| stand-in shading | 0.661 ms (0.658 to 0.667) | 0.677 ms (0.671 to 0.685) |
+| stand-in shading plus depth prepass | 0.334 ms (0.333 to 0.335) | 0.328 ms (0.327 to 0.331) |
+
+At the default pose (Vulkan): trunk 0.038 ms, stand-in 0.078 ms, stand-in with prepass 0.066 ms. The prepass image equals the plain one (FLIP 0.0013). The limiter is overdraw: the forward pass shades hidden fragments, and the prepass halves the cost. The stand-in samples one texture several times, which hits the cache more often than 4 different textures will, so the real shader may cost more.
+
+### How to compare against a reference
+
+FLIP (NVIDIA, through the `nv-flip` 0.1.2 crate, which builds the C++ code with the MSVC toolchain) scores a 1280x720 pair in about 0.4 s. I calibrated it on Sponza golden-pose captures:
+
+| Pair | mean FLIP | `changedFraction` (over 24 in a channel) |
+|---|---|---|
+| the same build captured twice | 0.0000 | 0 |
+| Vulkan against DX12 | 0.0086 | 0.00089 |
+| exposure +0.1 EV | 0.069 | 0 |
+| exposure +0.25 EV | 0.133 | 0 |
+| exposure +0.5 EV | 0.222 | 0 |
+| exposure +1 EV | 0.371 | 0.819 |
+| AgX against ACES | 0.396 | 0.836 |
+| camera moved 0.01 units | 0.160 | 0.174 |
+
+The current metric misses a half-stop brightness change completely. FLIP sees it. Limits for this phase:
+
+- Same backend, same build: mean FLIP at most 0.001.
+- Vulkan against DX12: mean FLIP at most 0.02.
+- Phase 2 renderer against the prototype's brute-force spheres: 0.05 counts as a match (split-sum scored 0.043).
+- The Khronos screenshots have other cameras and skies. They are a check by eye, not a score.
+
+## 2.1 `flip-compare`: score images with FLIP
+
+Why: every later PR changes how things look. The current metric (`changedFraction`) reports 0 for a +0.5 EV brightness change, so it cannot judge shading changes.
+
+- [ ] Depends on: trunk.
+- [ ] Files: new `src/bin/imgcheck.rs`, `Cargo.toml` (add `nv-flip`), `.claude/skills/verify-renderer/scripts/verify.ps1`, `.claude/skills/verify-renderer/features/capture.md`.
+- [ ] Change: add a second binary, `imgcheck flip <a.png> <b.png> [--heatmap out.png]`, which prints mean, p95, p99 and max FLIP. `verify.ps1 compare` calls it and adds `meanFlip` and `p99Flip` to its JSON, and takes `-MaxFlip F` (default: no limit, so old calls behave as before).
+- [ ] Result you see: `compare` prints the FLIP fields next to `changedFraction`.
+- [ ] Unit: a test in `imgcheck.rs` scores an image against itself as 0, and against a copy with one channel shifted by 64 as above 0.1.
+- [ ] Live: rerun the calibration table above with `compare`. The same-build pair gives 0, Vulkan against DX12 gives 0.0086 plus or minus 0.002, and +0.25 EV gives 0.133 plus or minus 0.01.
+- [ ] Perf: no file the renderer exe is built from changes. Prove it with `git diff --stat` and one bench run at the golden pose that passes the phase 1 rule.
+
+## 2.2 `gltf-materials`: read every texture and tangent
+
+Why: the shader needs metallic-roughness, normal, occlusion and emissive textures, and tangents. This PR only loads and uploads them, so the next PR changes the shader alone.
+
+- [ ] Depends on: trunk.
+- [ ] Files: `src/gltf.rs`, `src/scene.rs`, `src/vertex.rs`, `src/mips.rs`, `src/renderer.rs` (vertex layout and texture upload only), `Cargo.toml` (add `mikktspace`), `tests/data/`.
+- [ ] Change: `Material` gains `metallic_factor`, `roughness_factor`, `metallic_roughness_texture`, `normal_texture` with `scale`, `occlusion_texture` with `strength`, `emissive_texture` and `emissive_factor`. `Image` gains its encoding (`Srgb` for base colour and emissive, `Linear` for the others). An image used in both encodings is uploaded twice. `mips.rs` averages linear images without the sRGB table. `Vertex` gains `tangent: [f32; 4]` (32 to 48 bytes). The reader takes `TANGENT` from the file. When a primitive has a normal texture and no tangents, it generates them with `mikktspace` using `1 - v`. Images decode on several threads. The renderer uploads every texture but does not sample the new ones yet.
+- [ ] Result you see: the same pictures. A new load line: `Materials: 25 (24 with normal maps, 24 with metallic-roughness, 0 with occlusion, 0 emissive), tangents: 102 from file, 0 generated` for Sponza.
+- [ ] Unit: green is roughness and blue is metalness, read from a 2x2 test image. Tangents generated for `two_triangles.gltf` with a normal texture point along +U and have `w = 1`. A test fixture with its V axis flipped gets `w = -1`.
+- [ ] Live: both goldens match with mean FLIP 0 on Vulkan and at most 0.02 on DX12. DamagedHelmet loads with `1 generated`. NormalTangentMirrorTest loads with `1 from file`.
+- [ ] Perf: the main pass passes the phase 1 rule at both poses (the vertex grows by 16 bytes). Release load time to the first saved frame is at most 1.5 s. It was about 1.0 s after P6.
+
+## 2.3 `pbr-direct`: glTF BRDF, normal maps and the sun
+
+Why: this is the biggest visible gap. Surfaces get roughness, metalness and relief, lit by one sun.
+
+- [ ] Depends on: 2.1, 2.2.
+- [ ] Files: `src/renderer.rs`, `src/shader.wgsl`, new `src/brdf.rs`, `src/main.rs`, `tests/golden/`.
+- [ ] Change: the fragment shader implements glTF Appendix B.3.5 with `α = max(roughness², 0.002)`. Normal maps use the TBN frame with the tangent's `w`, clamp the sampled Z to at least 0.01 and normalise. Occlusion scales only the ambient term. Emissive is added. The fixed light becomes a `Sun` (direction, colour, illuminance) in a uniform buffer, with a `--sun yaw,elevation,illuminance` flag. Until 2.6, a constant ambient term stands in for the sky. `src/brdf.rs` holds a CPU copy of the BRDF for tests.
+- [ ] Result you see: metal looks like metal and cloth has a weave. MetalRoughSpheres shows sun highlights that widen and dim along the roughness axis.
+- [ ] Unit: `brdf.rs` matches hand-computed values of `D`, `V` and Fresnel at three points to 1e-5. A CPU furnace integral (1024 samples) gives the prototype's values: dielectric 1.022 plus or minus 0.005 at roughness 0, metal 0.394 plus or minus 0.01 at roughness 1.
+- [ ] Live, normal maps: capture NormalTangentMirrorTest at `--camera 0,0,4.2,0,0`. In each row, crop the "Geometry" tile and the "Normal", "V Mirror" and "U Mirror" tiles. Each tile scores mean FLIP at most 0.1 against the row's "Geometry" tile. Build once with the green channel flipped and show that the same check fails. Calibrate the 0.1 limit from both runs before relying on it.
+- [ ] Live, roughness: on MetalRoughSpheres, the brightest pixel of each sphere in the top row gets dimmer from left to right.
+- [ ] Live, goldens: recapture `sponza-textured.png` and `teapot.png` on Vulkan. DX12 matches them with mean FLIP at most 0.02. Look at both.
+- [ ] Perf: main pass at most 0.8 ms at the golden pose on both backends. The stand-in measured 0.661 ms on Vulkan and 0.677 ms on DX12.
+- [ ] Review: you look at the new goldens and at the three test models before merge.
+
+## 2.4 `depth-prepass`: shade each pixel once
+
+Why: the stand-in shader halves its cost with a depth prepass, because Sponza's overdraw makes the forward pass shade hidden fragments.
+
+- [ ] Depends on: 2.3.
+- [ ] Files: `src/renderer.rs`, `src/shader.wgsl`.
+- [ ] Change: inside the main pass, draw all opaque items first with a pipeline whose colour write mask is empty. Then draw them with depth compare `LessEqual` and depth writes off. Mark the vertex output position `@invariant`. Masked items keep today's pipeline and stay out of the prepass.
+- [ ] Result you see: the same picture.
+- [ ] Unit: `cargo test` passes.
+- [ ] Live: both goldens match the 2.3 goldens with mean FLIP at most 0.002 on Vulkan. The prototype scored 0.0013.
+- [ ] Perf: main pass at most 0.6 times the 2.3 main pass at the golden pose, on both backends. The stand-in went from 0.661 ms to 0.334 ms. At the default pose it must pass the phase 1 rule.
+
+## 2.5 `environment`: load the HDR sky and cut out its sun
+
+Why: the sky supplies all light in 2.6 and the sun's direction and strength now. The sky image holds the sun, which is too bright for 16-bit floats and would make SH9 ring.
+
+- [ ] Depends on: 2.4.
+- [ ] Files: new `src/environment.rs`, new `src/environment.wgsl`, `src/renderer.rs`, `src/main.rs`, `src/capture.rs`, `Cargo.toml` (add the `hdr` feature of `image`), `scripts/fetch-assets.ps1`, `tests/golden/`.
+- [ ] Change: add `--env <file.hdr>` and `--env uniform:<value>`. The default sky is the one you pick (question 3). `fetch-assets.ps1` downloads it and checks its SHA-256. `environment.rs` decodes the image, finds pixels with luminance over 1000, and turns them into the `Sun`: direction from their luminance-weighted mean, illuminance from their sum. It clamps those pixels to the sky around them and uploads the image as `Rgba16Float`. A compute pass converts it to a 1024x1024 cube with all mips. A sky pass draws the cube behind the scene, in the main pass after opaque items, as one full-screen triangle at depth 1.0 with depth compare `LessEqual`. `--sun` overrides the extracted sun.
+- [ ] Result you see: the sky behind Sponza. Startup prints `Sun: elevation 47.9 deg, azimuth A deg, illuminance E` and the precompute time.
+- [ ] Unit: a synthetic 64x32 sky with one hot pixel gives a sun direction within 1 degree and an illuminance within 1% of the known values. The cube face direction function maps each face centre to its axis.
+- [ ] Live: with Poly Haven's `kloofendal_48d_partly_cloudy_puresky`, the printed elevation is 48 plus or minus 2 degrees. A capture at the default pose shows the sky. Recapture the goldens on Vulkan. DX12 matches with mean FLIP at most 0.02.
+- [ ] Perf: the sky pass costs at most 0.05 ms. Load time grows by at most 300 ms (decode measured at 51 to 62 ms, the GPU work at 0.2 ms).
+- [ ] Review: you pick the sky from captures with two or three candidates.
+
+## 2.6 `ibl`: light from the sky
+
+Why: reflections and soft sky light are what make metal and stone read as real (gap ranks 1, 2 and 6).
+
+- [ ] Depends on: 2.5.
+- [ ] Files: `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `src/bin/imgcheck.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/`.
+- [ ] Change: compute passes build the prefiltered cube (256x256, 6 levels, roughness = level / 5, 256 GGX samples with filtered importance sampling) and a 128x128 `Rgba16Float` lookup table with Filament's multiscatter `DFG1` and `DFG2`. The CPU projects the sun-free sky onto 9 SH coefficients. The shader replaces the constant ambient with split-sum specular, SH9 diffuse weighted by `1 - specular albedo`, and Filament's energy compensation. Startup prints each pipeline's compile time. `examples/make_spheres.rs` writes the 6x2 sphere grid used by the furnace test. `imgcheck furnace <png>` prints each sphere's mean. `verify.ps1` gets a `furnace` command.
+- [ ] Result you see: the metal spheres mirror the sky, and Sponza's lamps and chains reflect it.
+- [ ] Unit: `cargo test` passes. The CPU SH projection of a constant sky of 1 gives `L00 = 2√π` (about 3.545) and every other coefficient 0.
+- [ ] Live, furnace: capture `spheres.gltf` with `--env uniform:0.5 --tonemap none`. Every dielectric sphere mean is within 1% of the background. Every metal sphere is within 3%. Build once without the `1 - specular albedo` weighting and show the dielectric row fails.
+- [ ] Live, look: MetalRoughSpheres and DamagedHelmet look like their Khronos screenshots by eye: metal rows mirror the sky, and reflections blur with roughness. Recapture the goldens on Vulkan. DX12 matches with mean FLIP at most 0.02.
+- [ ] Perf: main pass at most 0.1 ms above 2.5 at the golden pose (the prototype measured 0.071 ms for the whole screen). Precompute at most 10 ms wall time at load on both backends. No pipeline takes more than 1 s to compile on DX12 with FXC.
+- [ ] Review: you look at the goldens and the test models before merge.
+
+## 2.7 `sun-shadow`: one shadow map for the sun
+
+Why: after 2.5 the sun gives 65% of the light, and without a shadow it reaches the floor under every arcade. This PR moves a single shadow map forward from phase 3. Cascades, filtering and many lights stay in phase 3.
+
+- [ ] Depends on: 2.6.
+- [ ] Files: `src/renderer.rs`, `src/shader.wgsl`, new `src/shadow.rs`, `tests/golden/`.
+- [ ] Change: before the main pass, draw all opaque and masked items into a 4096x4096 `Depth32Float` map from the sun, with an orthographic projection fitted to the scene's bounds and a slope-scaled depth bias. The main pass samples it with a comparison sampler and a 3x3 PCF kernel, and scales only the sun term.
+- [ ] Result you see: sunlight through the roof opening falls in a patch on the floor, and the arcades are in shade.
+- [ ] Unit: `shadow.rs` tests that the fitted projection puts all 8 corners of the scene's box inside the clip volume.
+- [ ] Live: in a golden-pose capture, the mean luminance under the left arcade drops below half its 2.6 value, and the sunlit floor patch keeps at least 90% of its 2.6 value. Recapture the goldens. DX12 matches with mean FLIP at most 0.02.
+- [ ] Perf: the shadow pass costs at most 0.3 ms at the golden pose. This 0.3 ms is a guess, so record the measured value. The whole frame stays under the phase budget of 1.5 ms.
+- [ ] Review: you look at the goldens before merge.
+
+## Questions only you can answer
+
+1. **Which game or look is the reference?** I recommend no single game for phase 2. Match the physically based result first, judged by the furnace, FLIP and the Khronos screenshots. Pick a game look later, when phase 4 adds colour grading.
+2. **Physical light units or the sky image's own values?** I recommend the sky image's own values in phase 2, with the sun taken from the same image, so sun and sky always agree. Physical units (lux and EV100) need pre-exposure, because a 100,000 lux sun overflows 16-bit floats (Filament, "Pre-exposed lights"). Move to them in phase 4 together with automatic exposure.
+3. **Which sky image?** I recommend Poly Haven's `kloofendal_48d_partly_cloudy_puresky` at 4K: CC0, a clear sun at 48 degrees, measured above. It is downloaded by the fetch script, not stored in git.
+4. **Does the sun move?** I recommend a fixed sun from the image, plus a `--sun` flag to override it. The precompute takes under 1 ms of GPU time, so a moving sun stays possible later.
+5. **Move one sun shadow map from phase 3 into phase 2 (PR 2.7)?** I recommend yes. Without it, a sun that gives 65% of the light lights the inside of Sponza like the outside.
+6. **Keep energy compensation for rough metals?** It makes rough metals brighter than the glTF Sample Viewer draws them (the furnace shows a 60% loss without it). I recommend yes, as Filament does.
+7. **DX12 shader compiler.** I recommend keeping wgpu's default (FXC) and keeping heavy loops out of shaders. Turn on `static-dxc` only if a shader takes more than 1 s to compile. It adds 22.6 MB to the exe.
+
+## What this plan does not prove yet
+
+- The main pass budgets come from a stand-in shader that samples one texture several times. The real shader samples four different textures and may cost more.
+- The shadow pass cost in 2.7 is a guess.
+- The glTF Sample Viewer and Blender Cycles were not run, so there is no same-camera reference image of the test models. The only score against a ground truth is the prototype's sphere grid (FLIP 0.043).
+- The 0.1 FLIP limit for the normal map tiles in 2.3 is not calibrated yet. 2.3 calibrates it with a deliberately broken build.
+- Specular aliasing (sparkle on rough, normal-mapped surfaces in motion) is not measured. A still capture cannot show it, and phase 4's TAA is the planned fix.
+- Light still leaks under the arcades from the sky after 2.6. Ambient occlusion is phase 4.
+- Texture memory grows from 134.2 MB to an estimated 380 MB with 44 more uncompressed 1024x1024 textures. That fits in 24 GB. Block compression is not planned.

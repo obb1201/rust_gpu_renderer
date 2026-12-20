@@ -200,7 +200,7 @@ Why: real light ranges from a dim corner to the bright sun, far beyond the 0 to 
 
 Each phase gets a plan like this one after the phase before it lands.
 
-2. **Physically based shading.** Normal maps, using Sponza's tangents. Metallic-roughness materials with the GGX specular model. Image-based lighting from an HDR environment map: a prefiltered specular map, an irradiance map and a BRDF lookup table. One sun light.
+2. **Physically based shading.** Normal maps, using Sponza's tangents. Metallic-roughness materials with the GGX specular model. Image-based lighting from an HDR environment map: a prefiltered specular map, diffuse sky light and a BRDF lookup table. One sun light. Planned in detail in [phase-2-plan.md](phase-2-plan.md), as seven PRs. That plan uses 9 spherical harmonics coefficients instead of an irradiance map, and moves one sun shadow map forward from phase 3.
 3. **Shadows and many lights.** Cascaded shadow maps for the sun. Clustered forward shading for hundreds of point lights and spot lights, with shadows for the nearest ones.
 4. **Post-processing.** Motion vectors and temporal anti-aliasing (TAA). Ground-truth ambient occlusion (GTAO). Bloom. Automatic exposure. Screen-space reflections.
 5. **GPU-driven rendering.** Bindless material textures. GPU frustum culling and occlusion culling with a depth pyramid. `multi_draw_indexed_indirect_count`, so that one draw call draws the whole scene.

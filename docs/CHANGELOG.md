@@ -2,6 +2,10 @@
 
 All notable changes to this project are recorded here. Newest entries go first.
 
+## 2026-12-20
+
+- Added `docs/phase-2-plan.md`: the detailed plan for phase 2, physically based shading for Sponza, as seven PRs (FLIP image scoring, glTF material textures and tangents, the glTF BRDF with normal maps and a sun, a depth prepass, an HDR sky with its sun cut out, image-based lighting, and one sun shadow map). It starts from a gap analysis of Sponza and three Khronos test models, a measured frame budget (trunk: 0.218 ms GPU at 2560x1440, golden pose, Vulkan), and throwaway prototypes: Sponza's texture channels and tangents, the sky precompute in wgpu compute shaders on Vulkan and DX12, SH9 against an irradiance cube, HDR decoding, a white furnace test, a stand-in for the shading cost, and FLIP calibration. `docs/engine-plan.md` links to it from phase 2.
+
 ## 2026-12-19
 
 - AgX is now the default tone curve (`Tone::default()` in `src/tonemap.rs`), picked by the operator from the four P7 captures; this closes the P7 review box in `docs/engine-plan.md`. `--tonemap none|reinhard|aces|agx` and the T key still offer every curve; from the default, T goes to none, reinhard, aces and back to agx. Both golden images are recaptured with the new default on Vulkan: `tests/golden/teapot.png` (800x600, default camera) and `tests/golden/sponza-textured.png` (1280x720, `--camera 1,-0.35,0,-90,5`). DX12 captures match them: the teapot byte for byte, Sponza with changedFraction 0.000895 (0.000697 with `none`). `--tonemap none` still reproduces the previous goldens byte for byte. The teapot background moves from (63, 63, 80) to (70, 70, 91).
