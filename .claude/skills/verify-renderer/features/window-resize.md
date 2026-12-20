@@ -26,7 +26,7 @@ Preconditions:
 - **Tall resize.** Run `resize -Width 500 -Height 900` and take a screenshot named `after-tall`. The teapot is the same shape again, but larger: its height follows the window height (about 1.4 times larger for a client height of about 861 instead of 600), and it may be cut off at the sides.
 - **Minimize.** Run `pwsh -NoProfile -File $v minimize -Run $run`. `iconic` is true and `alive` is true.
 - **Restore.** Run `pwsh -NoProfile -File $v restore -Run $run`. `iconic` is false, and the title still shows FPS. Run `doctor`: it passes, with nothing in stderr.
-- **Drawing again.** Run `spin -Run $run -Name after-restore`. `changedFraction` is above 0.005.
+- **Drawing again.** Run `screenshot -Run $run -Name after-restore`. The size equals the one in `after-tall.json`, and `coveredFraction` and `bbox` are close to `after-tall.json` (the scene stands still, so the picture comes back the same). A black or empty picture means drawing did not resume.
 - **Proof.** Keep the before, after and after-tall PNGs and JSONs, the resize output, the minimize and restore output, and the doctor result after restore.
 
 ## Gotchas

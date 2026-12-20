@@ -2,9 +2,8 @@
 //! - capture: draws one frame into an offscreen texture and saves it as a PNG.
 //! - bench: draws many frames into an offscreen texture and prints how long they took.
 //!
-//! The model's angle comes from the time we pass in, not from a clock, so the same
-//! flags give the same picture on every run. Later changes compare against such
-//! pictures (golden images in `tests/golden/`).
+//! The same flags give the same picture on every run. Later changes compare against
+//! such pictures (golden images in `tests/golden/`).
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -74,15 +73,13 @@ fn open_offscreen(scene: &Scene, width: u32, height: u32, tone: Tone) -> Result<
     })
 }
 
-/// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera` at
-/// `time_seconds`, tone mapped with `tone`, and saves it
-/// to `path` as a PNG.
+/// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
+/// mapped with `tone`, and saves it to `path` as a PNG.
 pub fn capture(
     scene: &Scene,
     path: &Path,
     width: u32,
     height: u32,
-    time_seconds: f32,
     camera: &Camera,
     tone: Tone,
 ) -> Result<(), String> {
@@ -110,7 +107,7 @@ pub fn capture(
         mapped_at_creation: false,
     });
 
-    renderer.draw(&view, time_seconds, camera);
+    renderer.draw(&view, camera);
 
     // Copy the image into the buffer. The queue runs work in the order it was
     // submitted, so this copy runs after the draw above.
@@ -205,8 +202,7 @@ pub fn bench(
     let mut gpu_times: Vec<GpuFrameTimes> = Vec::with_capacity(frames as usize);
     for i in 0..WARM_UP_FRAMES + frames {
         let start = Instant::now();
-        // The same clock as the window at 60 FPS, so the teapot turns as it does there.
-        renderer.draw(&view, i as f32 / 60.0, camera);
+        renderer.draw(&view, camera);
         // Block until the GPU has finished this frame, and the timestamp buffer is mapped.
         renderer
             .device

@@ -1,6 +1,6 @@
 # Camera
 
-The window has a fly camera. Hold W or S to move forward or back along the view direction, A or D to move sideways, and Q or E to move down or up. Hold Shift to move 4 times faster. Hold the right mouse button and move the mouse to look around. The mouse wheel changes the move speed. `--camera x,y,z,yaw,pitch` sets the start pose in window, capture and bench mode. The default pose is the fixed view the renderer had before the camera existed, so captures with the default camera still match `tests/golden/teapot.png`. The teapot keeps spinning in window mode. Its spin is separate from the camera.
+The window has a fly camera. Hold W or S to move forward or back along the view direction, A or D to move sideways, and Q or E to move down or up. Hold Shift to move 4 times faster. Hold the right mouse button and move the mouse to look around. The mouse wheel changes the move speed. `--camera x,y,z,yaw,pitch` sets the start pose in window, capture and bench mode. Captures with the default pose match `tests/golden/teapot.png`. The scene stands still, so the camera is the only thing that moves the picture.
 
 ## Sub-features
 
@@ -15,7 +15,7 @@ The window has a fly camera. Hold W or S to move forward or back along the view 
 ## How to get to it (user POV)
 
 - Run `cargo run`, click the window, and hold W. Hold the right mouse button and drag. Turn the mouse wheel.
-- Run `cargo run -- --capture side.png --time 1 --camera 6,1,0,-90,-10` to capture the teapot from the side (from +x, looking along -x, which is yaw -90).
+- Run `cargo run -- --capture side.png --camera 6,1,0,-90,-10` to capture the teapot from its spout end (from +x, looking along -x, which is yaw -90).
 
 ## Driving it with verify.ps1
 
@@ -32,14 +32,14 @@ Recipe, on `vulkan` and then `dx12`:
 - **Look up.** `drag -Run $run -Dx 0 -Dy -100`. `pose` pitch goes from `-18.43` to `-1.25` (+17.19 degrees). `screenshot`: the `bbox` centre y moves down, from about 315 to about 515: looking up moves the scene down on screen. `drag -Dy 100` brings pitch back.
 - **Shift.** `key -Run $run -Key W,Shift -Ms 250` moves about 3 units (12 units per second for a quarter of a second).
 - **End.** `doctor` passes and `stderr.txt` is empty. `close` exits 0, then `cleanup`.
-- **Capture.** `capture -Out <scratch>\default.png -Backend vulkan -Time 1`, then `compare -A tests\golden\teapot.png -B <scratch>\default.png -MaxFraction 0.001`. Exit code 0. `capture -Out <scratch>\side.png -Time 1 -Camera 6,1,0,-90,-10`, then open the PNG: the teapot is centred, seen from the side with the spout toward the camera on the right and the handle hidden behind the body.
+- **Capture.** `capture -Out <scratch>\default.png -Backend vulkan`, then `compare -A tests\golden\teapot.png -B <scratch>\default.png -MaxFraction 0.001`. Exit code 0. `capture -Out <scratch>\side.png -Camera 6,1,0,-90,-10`, then open the PNG: the teapot is centred, its spout pointing straight at the camera in the middle of the body, and the handle hidden behind the body.
 - **Proof.** Keep the run folder: the screenshots, `actions.log` (each step with its focus method and pose), and `stdout.txt` (every `Camera:` line).
 
 Measured on the RTX 3090, 800x600 window (2026-12-18): `before` bbox height 194, after W 408 (vulkan) and 378 (dx12), after S 190. After `-Dx 200` the centre x went from 402 to 73.5 (vulkan) and 45.5 (dx12). After `-Dy -100` the centre y went from about 313 to 516.
 
 ## Gotchas
 
-- The teapot spins, so the `bbox` width and area change by up to about 50% with no input at all (the handle and spout turn in and out of view). Compare the `bbox` height, which barely changes with the spin, or better, the printed `pose`.
+- The measured `bbox` numbers above are from 2026-12-18, when the teapot still spun. The `bbox` height barely changed with the spin, so the height checks still hold. The printed `pose` is the most exact check.
 - Raw mouse motion (`DeviceEvent::MouseMotion`) is what turns the camera, and Windows delivers `SendInput` relative moves to it 1:1. It also counts every real mouse on the PC. During one test someone moved the real mouse, and a 200-pixel drag turned the camera 195 degrees. If a `pose` is not what the step should give, the desktop was in use. Run the step again.
 - `key` and `drag` must make the renderer the foreground window first, or Windows sends the input elsewhere. Windows refuses `SetForegroundWindow` from a background process in some states. `Focus` tries it directly, then with `AttachThreadInput` (sharing input state with the foreground window's thread), up to 3 times, then clicks the middle of the window as a user would. Each command logs the method (`already`, `direct`, `attach` or `click`) and checks `GetForegroundWindow` afterwards. `foregroundAfter: false` means something took the focus during the step, and the command exits 1.
 - Minimizing the renderer can give the focus to its console window (the exe is a console program, so `launch` opens a console for it).

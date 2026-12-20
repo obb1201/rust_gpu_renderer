@@ -609,17 +609,16 @@ impl Renderer {
         );
     }
 
-    /// Draws one frame into `view`, seen from `camera`, with the scene turned to where
-    /// it is at `time_seconds`.
+    /// Draws one frame into `view`, seen from `camera`.
     ///
     /// `view` must have the format and size this renderer was set up for.
     /// The caller decides what happens to the image afterwards (show it or save it).
     /// The scene is drawn into the HDR texture first, then tone mapped into `view`.
-    pub fn draw(&mut self, view: &wgpu::TextureView, time_seconds: f32, camera: &Camera) {
+    pub fn draw(&mut self, view: &wgpu::TextureView, camera: &Camera) {
         // Work out this frame's matrices for every instance and copy them all into the
         // draw buffer with one write. `write_buffer` is queued, so it happens before
         // the draws we submit below.
-        let draws = self.draw_data(time_seconds, camera);
+        let draws = self.draw_data(camera);
         self.queue
             .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&draws));
 
@@ -749,9 +748,9 @@ impl Renderer {
         }
     }
 
-    /// Builds each instance's data for time `t` (in seconds), seen from `camera`: its
-    /// model matrix, projection * view * model, and its colour.
-    fn draw_data(&self, t: f32, camera: &Camera) -> Vec<DrawData> {
+    /// Builds each instance's data, seen from `camera`: its model matrix,
+    /// projection * view * model, and its colour.
+    fn draw_data(&self, camera: &Camera) -> Vec<DrawData> {
         let view = camera.view();
 
         let aspect = self.width as f32 / self.height as f32;
@@ -760,10 +759,6 @@ impl Renderer {
         // a wall the camera walked up to vanished and showed what was behind it.
         let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.01, 100.0);
 
-        // The angle comes from the time, not from the frame count, so the scene
-        // spins at the same speed at any frame rate. It also means the same time
-        // always gives the same picture, which capture mode relies on.
-        let spin = Mat4::rotation_y(t * 0.6);
         // The same for every instance, so work it out once. `proj * view * model`
         // is read as `(proj * view) * model`, so this gives exactly the same numbers.
         let proj_view = proj * view;
@@ -771,9 +766,9 @@ impl Renderer {
         self.items
             .iter()
             .map(|item| {
-                // `a * b` does `b` first: place the instance in the scene, fit the
-                // scene to the view, then turn it.
-                let model = spin * self.fit_model * item.transform;
+                // `a * b` does `b` first: place the instance in the scene, then fit
+                // the scene to the view.
+                let model = self.fit_model * item.transform;
                 DrawData {
                     mvp: proj_view * model,
                     model,
@@ -795,8 +790,6 @@ pub struct WindowRenderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
-    // When we started. The model's angle comes from the time since then.
-    start_time: Instant,
     // Shown in the window title, for example "NVIDIA GeForce RTX 3090 | Dx12 | driver 581.57".
     gpu_label: String,
     // Frame rate counter: we count frames and update the title once per second.
@@ -851,7 +844,6 @@ impl WindowRenderer {
             surface,
             config,
             renderer,
-            start_time: Instant::now(),
             gpu_label: gpu.label,
             frame_count: 0,
             fps_timer: Instant::now(),
@@ -928,8 +920,7 @@ impl WindowRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.renderer
-            .draw(&view, self.start_time.elapsed().as_secs_f32(), camera);
+        self.renderer.draw(&view, camera);
 
         self.window.pre_present_notify();
         self.renderer.queue.present(frame);

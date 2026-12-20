@@ -6,7 +6,7 @@ A real-time renderer in Rust and wgpu. The goal is to draw a real game scene wit
 
 ![Sponza, textured, seen through the front arch](docs/sponza.png)
 
-Khronos Sponza: 262,267 triangles, 25 materials and textures with mipmaps, with the alpha-masked plants cut out. It renders into an HDR target, and a tone-mapping pass writes the screen image. At 2560x1440 on an RTX 3090 a frame takes about 0.19 ms of GPU time on Vulkan.
+Khronos Sponza: 262,267 triangles, 25 materials and textures with mipmaps, with the alpha-masked plants cut out. It renders into an HDR target, and a tone-mapping pass writes the screen image. At 2560x1440 on an RTX 3090, a frame from inside the atrium takes about 0.23 ms of GPU time on Vulkan.
 
 ## Goal
 

@@ -27,7 +27,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure EV]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure EV]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -75,14 +75,13 @@ impl SceneFile {
 /// What the program should do, read from the command line.
 #[derive(Debug, PartialEq)]
 enum Mode {
-    /// Open a window and draw the spinning model (no arguments).
+    /// Open a window and draw the model (no arguments).
     Window,
     /// Draw one frame into a PNG file, without a window.
     Capture {
         out: PathBuf,
         width: u32,
         height: u32,
-        time: f32,
     },
     /// Draw many frames without a window and print how long they took.
     Bench {
@@ -99,7 +98,6 @@ enum Mode {
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out: Option<PathBuf> = None;
     let mut size: Option<(u32, u32)> = None;
-    let mut time: Option<f32> = None;
     let mut frames: Option<u32> = None;
     let mut grid: Option<u32> = None;
     let mut camera = Camera::default_view();
@@ -119,7 +117,6 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--capture" => out = Some(PathBuf::from(value()?)),
             "--size" => size = Some(parse_size(value()?)?),
-            "--time" => time = Some(parse_time(value()?)?),
             "--bench" => frames = Some(parse_frames(value()?)?),
             "--grid" => grid = Some(parse_grid(value()?)?),
             "--camera" => camera = parse_camera(value()?)?,
@@ -134,20 +131,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     // Matching on a tuple checks every combination of the two mode flags in one place.
     let mode = match (out, frames) {
         (Some(_), Some(_)) => Err("--capture and --bench can't be used together".to_string()),
-        (Some(out), None) => Ok(Mode::Capture {
-            out,
-            width,
-            height,
-            time: time.unwrap_or(0.0),
-        }),
-        (None, Some(_)) if time.is_some() => Err("--time doesn't work with --bench".to_string()),
+        (Some(out), None) => Ok(Mode::Capture { out, width, height }),
         (None, Some(frames)) => Ok(Mode::Bench {
             frames,
             width,
             height,
         }),
-        (None, None) if size.is_some() || time.is_some() => {
-            Err("--size and --time only work with --capture or --bench".to_string())
+        (None, None) if size.is_some() => {
+            Err("--size only works with --capture or --bench".to_string())
         }
         (None, None) => Ok(Mode::Window),
     }?;
@@ -269,17 +260,6 @@ fn parse_size(text: &str) -> Result<(u32, u32), String> {
         return Err(bad());
     }
     Ok((width, height))
-}
-
-/// Reads a time in seconds like "1" or "2.5".
-fn parse_time(text: &str) -> Result<f32, String> {
-    match text.parse::<f32>() {
-        // `parse` also accepts "inf" and "NaN", which make no sense as a time.
-        Ok(t) if t.is_finite() => Ok(t),
-        _ => Err(format!(
-            "bad --time '{text}', expected seconds like 1 or 2.5"
-        )),
-    }
 }
 
 /// What the user is doing with the keyboard and mouse right now, in window mode.
@@ -546,17 +526,9 @@ fn run_window(scene: Scene, camera: Camera, tone: Tone) {
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 
-fn run_capture(
-    scene: &Scene,
-    out: &Path,
-    width: u32,
-    height: u32,
-    time: f32,
-    camera: &Camera,
-    tone: Tone,
-) {
-    match capture::capture(scene, out, width, height, time, camera, tone) {
-        Ok(()) => println!("Saved {} ({width}x{height}, t={time})", out.display()),
+fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, camera: &Camera, tone: Tone) {
+    match capture::capture(scene, out, width, height, camera, tone) {
+        Ok(()) => println!("Saved {} ({width}x{height})", out.display()),
         Err(e) => {
             eprintln!("capture failed: {e}");
             std::process::exit(1);
@@ -602,12 +574,9 @@ fn main() {
 
     match mode {
         Mode::Window => run_window(scene, camera, tone),
-        Mode::Capture {
-            out,
-            width,
-            height,
-            time,
-        } => run_capture(&scene, &out, width, height, time, &camera, tone),
+        Mode::Capture { out, width, height } => {
+            run_capture(&scene, &out, width, height, &camera, tone)
+        }
         Mode::Bench {
             frames,
             width,
@@ -694,7 +663,6 @@ mod tests {
                     out: PathBuf::from("a.png"),
                     width: 800,
                     height: 600,
-                    time: 0.0,
                 },
                 grid: Some(1),
                 camera: Camera::default_view(),
@@ -737,32 +705,36 @@ mod tests {
                 out: PathBuf::from("a.png"),
                 width: 800,
                 height: 600,
-                time: 0.0,
             })
         );
     }
 
     #[test]
-    fn capture_reads_size_and_time_in_any_order() {
+    fn capture_reads_size_in_any_order() {
         assert_eq!(
-            parse(&["--time", "1.5", "--capture", "a.png", "--size", "320x200"]),
+            parse(&["--size", "320x200", "--capture", "a.png"]),
             Ok(Mode::Capture {
                 out: PathBuf::from("a.png"),
                 width: 320,
                 height: 200,
-                time: 1.5,
             })
+        );
+    }
+
+    #[test]
+    fn time_is_an_unknown_flag() {
+        // Nothing in the scene moves with time, so there is no clock to set.
+        assert_eq!(
+            parse(&["--capture", "a.png", "--time", "1"]),
+            Err("unknown argument '--time'".to_string())
         );
     }
 
     #[test]
     fn bad_args_are_errors() {
         assert!(parse(&["--size", "800x600"]).is_err());
-        assert!(parse(&["--time", "1"]).is_err());
         assert!(parse(&["--capture"]).is_err());
         assert!(parse(&["--capture", "--size", "800x600"]).is_err());
-        assert!(parse(&["--capture", "a.png", "--time", "abc"]).is_err());
-        assert!(parse(&["--capture", "a.png", "--time", "NaN"]).is_err());
         assert!(parse(&["--capture", "a.png", "--size", "800"]).is_err());
         assert!(parse(&["--capture", "a.png", "--size", "0x600"]).is_err());
         assert!(parse(&["--capture", "a.png", "--size", "axb"]).is_err());
@@ -799,7 +771,6 @@ mod tests {
         assert!(parse(&["--bench", "0"]).is_err());
         assert!(parse(&["--bench", "-5"]).is_err());
         assert!(parse(&["--bench", "ten"]).is_err());
-        assert!(parse(&["--bench", "10", "--time", "1"]).is_err());
         assert!(parse(&["--bench", "10", "--capture", "a.png"]).is_err());
         assert!(parse(&["--capture", "a.png", "--bench", "10"]).is_err());
     }

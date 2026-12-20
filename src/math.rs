@@ -184,35 +184,6 @@ impl Mat4 {
         }
     }
 
-    /// Turns points around the y axis (up) by `angle` radians.
-    pub fn rotation_y(angle: f32) -> Mat4 {
-        let (s, c) = angle.sin_cos();
-        Mat4 {
-            cols: [
-                [c, 0.0, -s, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [s, 0.0, c, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        }
-    }
-
-    /// Turns points around the x axis (right) by `angle` radians.
-    // Not used by the renderer right now (the teapot only turns around y), but kept
-    // for later. `allow(dead_code)` stops the "never used" warning.
-    #[allow(dead_code)]
-    pub fn rotation_x(angle: f32) -> Mat4 {
-        let (s, c) = angle.sin_cos();
-        Mat4 {
-            cols: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, c, s, 0.0],
-                [0.0, -s, c, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
-        }
-    }
-
     /// The view (camera) matrix: moves the world so the camera sits at the origin,
     /// looking down -z, with `up` pointing up on screen.
     pub fn look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
@@ -286,7 +257,6 @@ impl Mul for Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::FRAC_PI_2;
 
     /// Multiplies the matrix by a point (x, y, z, w).
     fn transform(m: Mat4, p: [f32; 4]) -> [f32; 4] {
@@ -305,7 +275,7 @@ mod tests {
 
     #[test]
     fn identity_changes_nothing() {
-        let m = Mat4::rotation_y(0.7);
+        let m = Mat4::translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::scale(2.0);
         assert_eq!(Mat4::IDENTITY * m, m);
         assert_eq!(m * Mat4::IDENTITY, m);
     }
@@ -337,19 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn rotation_y_turns_x_towards_minus_z() {
-        // A quarter turn to the left (seen from above) moves +x to -z.
-        let p = transform(Mat4::rotation_y(FRAC_PI_2), [1.0, 0.0, 0.0, 1.0]);
-        assert_close(p, [0.0, 0.0, -1.0, 1.0]);
-    }
-
-    #[test]
-    fn rotation_x_turns_y_towards_z() {
-        let p = transform(Mat4::rotation_x(FRAC_PI_2), [0.0, 1.0, 0.0, 1.0]);
-        assert_close(p, [0.0, 0.0, 1.0, 1.0]);
-    }
-
-    #[test]
     fn scale_xyz_stretches_each_axis() {
         let m = Mat4::scale_xyz(Vec3::new(2.0, 3.0, -1.0));
         assert_close(transform(m, [1.0, 1.0, 1.0, 1.0]), [2.0, 3.0, -1.0, 1.0]);
@@ -378,13 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn quaternion_matches_rotation_y_for_any_angle() {
+    fn quaternion_about_y_turns_by_any_angle() {
         let angle: f32 = 0.7;
         let (s, c) = (angle / 2.0).sin_cos();
         let q = Mat4::from_quaternion([0.0, s, 0.0, c]);
-        let r = Mat4::rotation_y(angle);
-        for col in 0..4 {
-            assert_close(q.cols[col], r.cols[col]);
+        // The rotation about y by `angle`, written out.
+        let (s, c) = angle.sin_cos();
+        let r = [
+            [c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (q_col, r_col) in q.cols.iter().zip(r) {
+            assert_close(*q_col, r_col);
         }
     }
 

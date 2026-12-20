@@ -7,7 +7,6 @@
   $run = pwsh -File verify.ps1 launch -Backend vulkan     # prints the run folder
   pwsh -File verify.ps1 doctor     -Run $run
   pwsh -File verify.ps1 screenshot -Run $run -Name first
-  pwsh -File verify.ps1 spin       -Run $run
   pwsh -File verify.ps1 resize     -Run $run -Width 1200 -Height 500
   pwsh -File verify.ps1 minimize   -Run $run
   pwsh -File verify.ps1 restore    -Run $run
@@ -18,10 +17,10 @@
   pwsh -File verify.ps1 cleanup    -Run $run
 
   # No window: draw one frame to a PNG, then compare two PNGs.
-  $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600 -Time 1   # prints the run folder
+  $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600   # prints the run folder
   pwsh -File verify.ps1 compare -A a.png -B tests/golden/teapot.png -MaxFraction 0.001
   # The same from a chosen camera pose (x,y,z,yaw,pitch; launch and bench take -Camera too).
-  pwsh -File verify.ps1 capture -Out side.png -Backend vulkan -Time 1 -Camera 6,1,0,-90,-10
+  pwsh -File verify.ps1 capture -Out side.png -Backend vulkan -Camera 6,1,0,-90,-10
 
   # No window: time 600 frames, 5 times, in a release build. Prints JSON, then the run folder.
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
@@ -30,7 +29,7 @@
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'spin', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -40,11 +39,10 @@ param(
     [int]$Height = 500,
     [int]$TimeoutSec = 30,
     [string]$RustLog,
-    # capture: the PNG to write, its size, and the animation time in seconds.
-    # Size and Time are passed to the exe as text, and the exe checks them.
+    # capture: the PNG to write and its size.
+    # Size is passed to the exe as text, and the exe checks it.
     [string]$Out,
     [string]$Size = '800x600',
-    [string]$Time = '0',
     # compare: the two PNGs, and the largest changedFraction that still passes.
     [string]$A,
     [string]$B,
@@ -475,20 +473,6 @@ switch ($Command) {
         $shot.stats | ConvertTo-Json
     }
 
-    'spin' {
-        # Two captures half a second apart. A spinning model changes many pixels.
-        $s = Get-State $Run
-        if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
-        $hwnd = [IntPtr][int64]$s.hwnd
-        # Not $a/$b: PowerShell names ignore case, so those would be the [string] -A/-B parameters.
-        $shotA = Save-Shot $Run $hwnd "$Name-spin-a"
-        Start-Sleep -Milliseconds 500
-        $shotB = Save-Shot $Run $hwnd "$Name-spin-b"
-        $diff = [math]::Round([VR]::Diff($shotA.bitmap, $shotB.bitmap), 4)
-        Write-Step $Run "spin changedFraction=$diff"
-        [ordered]@{ changedFraction = $diff; a = $shotA.stats.file; b = $shotB.stats.file } | ConvertTo-Json
-    }
-
     'resize' {
         $s = Get-State $Run
         if (-not (Get-OurProcess $s)) { throw 'Renderer from this run is not running.' }
@@ -618,7 +602,7 @@ switch ($Command) {
         # The child inherits this script's environment, so set the backend here only.
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
-        $exeArgs = @('--capture', "`"$outPath`"", '--size', $Size, '--time', $Time)
+        $exeArgs = @('--capture', "`"$outPath`"", '--size', $Size)
         if ($Camera) { $exeArgs += '--camera', $Camera }
         $exeArgs += Split-ExtraArgs $ExtraArgs
         Write-Step $runDir "capture backend=$Backend args=$($exeArgs -join ' ')"
