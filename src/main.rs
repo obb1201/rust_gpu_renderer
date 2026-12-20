@@ -846,7 +846,14 @@ mod tests {
             })
         );
         assert_eq!(
-            tone(&["--tonemap", "none", "--exposure", "0"]),
+            tone(&["--tonemap", "none"]),
+            Ok(Tone {
+                curve: ToneCurve::None,
+                exposure_ev: 0.0
+            })
+        );
+        assert_eq!(
+            tone(&["--tonemap", "agx", "--exposure", "0"]),
             Ok(Tone::default())
         );
     }

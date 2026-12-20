@@ -36,7 +36,7 @@ cargo run --release                                                    # open th
 cargo test                                                             # unit tests
 ```
 
-In the window, hold W, A, S or D to move, Q or E to move down or up, and Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the speed. T cycles the tone curve.
+In the window, hold W, A, S or D to move, Q or E to move down or up, and Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the speed. T cycles the tone curve (AgX by default, then none, Reinhard and ACES).
 
 Pick a backend:
 

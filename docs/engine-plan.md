@@ -194,7 +194,7 @@ Why: real light ranges from a dim corner to the bright sun, far beyond the 0 to 
   The tonemap pass passes its budget. The main pass got about 0.04 ms slower because `Rgba16Float` writes 8 bytes per pixel instead of 4. A test with an `Rgba8Unorm` target brought the main pass back to the P6 time, which confirms the cause. `Rg11b10Ufloat` writes 4 bytes but was still at the limit, changed 98% of teapot pixels by 1 or 2 levels, and has no alpha channel. Decision: keep `Rgba16Float` and accept the cost, which is 0.25% of a 60 FPS frame. The new main-pass baseline is the P7 number.
 
   Curve check: the scene has no light brighter than 1 yet. The brightest Sponza pixel at EV 0 is about 0.45 in linear terms. So at EV +1.5, `none` clips almost nothing. At EV +3, `none` clips 99.2% of the sunlit floor patch, while Reinhard, ACES and AgX clip 0% and keep the tile pattern. The clipping difference becomes visible at normal exposure when phase 2 adds a sun brighter than 1. Window mode, the T key and the title, waits for a free desktop.
-- [ ] Review: you pick the default curve from the four captures before merge.
+- [x] Review: you pick the default curve from the four captures before merge. The operator picked AgX on 2026-12-19. `--tonemap` and the T key still offer all four curves for comparison.
 
 ## Later phases
 

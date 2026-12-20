@@ -78,10 +78,10 @@ pub struct Tone {
 }
 
 impl Default for Tone {
-    /// No curve and no exposure change: the picture looks as it did before HDR.
+    /// AgX, picked by eye from the four curves, and no exposure change.
     fn default() -> Tone {
         Tone {
-            curve: ToneCurve::None,
+            curve: ToneCurve::AgX,
             exposure_ev: 0.0,
         }
     }
@@ -128,9 +128,28 @@ mod tests {
     }
 
     #[test]
-    fn default_tone_is_no_curve_and_no_exposure_change() {
+    fn default_tone_is_agx_with_no_exposure_change() {
         let tone = Tone::default();
-        assert_eq!(tone.curve, ToneCurve::None);
+        assert_eq!(tone.curve, ToneCurve::AgX);
         assert_eq!(tone.exposure_ev, 0.0);
+    }
+
+    #[test]
+    fn t_key_visits_every_curve_from_the_default() {
+        let mut curve = Tone::default().curve;
+        let mut seen = Vec::new();
+        for _ in 0..ALL.len() {
+            curve = curve.next();
+            seen.push(curve);
+        }
+        assert_eq!(
+            seen,
+            [
+                ToneCurve::None,
+                ToneCurve::Reinhard,
+                ToneCurve::AcesFitted,
+                ToneCurve::AgX
+            ]
+        );
     }
 }

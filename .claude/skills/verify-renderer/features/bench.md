@@ -12,7 +12,7 @@ When the GPU supports timestamp queries, the renderer asks it to write its clock
 - `bench-unsupported` prints `gpu frame ms: unsupported` (and no pass lines) when the adapter has no `TIMESTAMP_QUERY`, and still exits 0.
 - `bench-reacts` gives a lower GPU median at a smaller size: more pixels means more clearing and depth testing.
 - `bench-args` rejects bad arguments with one `error: ... usage: ...` line on stderr and exit code 2: `--bench` with no count, `--bench 0`, `--bench 10 --time 1` (an unknown flag) and `--bench 10 --capture a.png`.
-- `title-gpu` puts ` | GPU 0.12 ms` after the FPS part of the window title (the average GPU frame time over the same second as the FPS, 2 decimals), followed by ` | <tone curve>` (since P7, for example ` | none`). The start of the title and the `FPS (... ms)` part are unchanged. Without timestamp support the GPU part is left out.
+- `title-gpu` puts ` | GPU 0.12 ms` after the FPS part of the window title (the average GPU frame time over the same second as the FPS, 2 decimals), followed by ` | <tone curve>` (since P7, for example ` | agx`, the default). The start of the title and the `FPS (... ms)` part are unchanged. Without timestamp support the GPU part is left out.
 
 ## How to get to it (user POV)
 
