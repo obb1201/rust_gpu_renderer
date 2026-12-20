@@ -10,8 +10,8 @@ This file plans phase 1, "Foundations", in detail, as seven pull requests (PRs).
 
 Each decision can be reversed. Say which one you want changed before work starts.
 
-1. **Features before the raw Vulkan port.** `CLAUDE.md` puts the raw Vulkan backend next. This plan builds phase 1 on wgpu first, because every phase 1 PR except P1 and P2 is CPU-side data or shader work that a later backend reuses. The ordering question comes back after phase 1, see "Later phases".
-2. **Hand-written glTF reader, with crates for generic formats.** The glTF reader is hand-written, like the OBJ reader. JSON parsing uses `serde_json` with `serde` derive. PNG and JPEG use the `image` crate. JSON and JPEG decoding teach nothing about graphics, and a JPEG decoder is a project of its own.
+1. **wgpu only.** On 2026-12-19 the operator dropped learning Rust and the GPU APIs as a goal. Image quality and frame time are the only goal. The raw Vulkan and DX12 backends were there to learn those APIs, so they are out of the plan. A raw backend comes back only if wgpu can't do something a phase needs. See phase 6.
+2. **Hand-written glTF reader, kept while it works.** P5 wrote the glTF reader by hand, which was a learning choice. It reads Sponza correctly and is tested, so it stays. Swap it for the `gltf` crate when a scene needs GLB files, `data:` URIs or glTF extensions, and prove the swap with the golden images.
 3. **No command-line crate.** Flags are read from `std::env::args` by hand.
 
 ## Facts this plan rests on
@@ -204,7 +204,7 @@ Each phase gets a plan like this one after the phase before it lands.
 3. **Shadows and many lights.** Cascaded shadow maps for the sun. Clustered forward shading for hundreds of point lights and spot lights, with shadows for the nearest ones.
 4. **Post-processing.** Motion vectors and temporal anti-aliasing (TAA). Ground-truth ambient occlusion (GTAO). Bloom. Automatic exposure. Screen-space reflections.
 5. **GPU-driven rendering.** Bindless material textures. GPU frustum culling and occlusion culling with a depth pyramid. `multi_draw_indexed_indirect_count`, so that one draw call draws the whole scene.
-6. **Ray tracing and the raw APIs.** Ray-traced shadows and reflections. On wgpu, these exist only on Vulkan and only as experimental features. The decision for this phase is when to build the raw Vulkan (`ash`) and DX12 (`windows`) backends. One option is after phase 1, while the renderer is still small. The other is at phase 6, when wgpu cannot do what the phase needs. Make this call when phase 1 lands.
+6. **Ray tracing.** Ray-traced shadows and reflections, first with wgpu's experimental ray query on Vulkan. On 2026-12-18 wgpu 30 reported ray query, ray tracing pipelines and mesh shaders on Vulkan, but none of them on DX12. A raw Vulkan (`ash`) or DX12 (`windows`) backend is built only if wgpu's support turns out too limited or too slow for this phase. Measure that before deciding.
 
 ## What this plan does not prove yet
 

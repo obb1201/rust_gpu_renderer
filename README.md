@@ -1,88 +1,75 @@
 # Rust GPU Renderer
 
-A small GPU renderer written in Rust, built step by step as a learning project.
+A real-time renderer in Rust and wgpu. The goal is to draw a real game scene with the image quality of a current console game.
 
 ## Demo
 
-![The Utah teapot, spinning and lit by one directional light](docs/teapot.png)
+![Sponza, textured, seen through the front arch](docs/sponza.png)
 
-The Utah teapot (3,644 vertices, 6,320 triangles), loaded from an OBJ file with a hand-written reader. It spins around the y axis, with diffuse and ambient lighting. It runs at 60 FPS on an RTX 3090 with both the Vulkan and DX12 backends.
+Khronos Sponza: 262,267 triangles, 25 materials and textures with mipmaps, with the alpha-masked plants cut out. It renders into an HDR target, and a tone-mapping pass writes the screen image. At 2560x1440 on an RTX 3090 a frame takes about 0.19 ms of GPU time on Vulkan.
 
-## Why this repo exists
+## Goal
 
-I want to **learn Rust by comparing it with C++**. I don't just want to know the syntax. I want to understand why Rust works the way it does, and what it does better or worse than C++.
+The target is Sponza at 2560x1440 and 60 FPS or better on an RTX 3090, with physically based materials, shadows, image-based lighting, ambient occlusion, temporal anti-aliasing and bloom. The renderer is the whole scope. An editor, physics, audio and animation are not.
 
-To make this real, I'm building something I know well. I worked in the game industry, where I focused on **graphics rendering**, and it is still what interests me most. Rendering is a good test for a language:
+wgpu is the only graphics backend. It runs on Vulkan, DX12 and Metal. A raw Vulkan or DX12 backend is added only if wgpu can't do something the engine needs.
 
-- It needs **speed**: per-frame work, tight loops, no garbage-collector pauses.
-- It needs **careful memory handling**: GPU buffers, textures and objects that must outlive each other in the right order.
-- It talks to **low-level C APIs** (Vulkan, DX12) that are easy to misuse.
-- It gains from **multithreading**, which is where C++ code often gets data races.
+The full plan, with every step's checks and measured numbers, is in [docs/engine-plan.md](docs/engine-plan.md).
 
-These are the places where Rust claims to be better than C++, so this project lets me check those claims on a problem I already understand.
+## Progress
 
-## How I'm comparing Rust with C++
-
-While building, I pay attention to things like:
-
-| Topic | C++ habit | What Rust does instead |
-|---|---|---|
-| Freeing resources | Destructors / RAII, raw pointers | Ownership and `Drop`. The compiler checks who owns what. |
-| Object lifetimes | Remember the rules yourself | Lifetimes and `Arc`: a surface can't outlive its window. |
-| Errors | Exceptions, error codes, null | `Result` and `Option`, which you must handle. |
-| Threads | Locks and care | `Send` / `Sync`: data races become compile errors. |
-| Unsafe code | Everything can be unsafe | Risky code sits in small, marked `unsafe` blocks. |
-| Data for the GPU | `struct` + `memcpy` | `#[repr(C)]` + bytemuck `Pod`, checked at compile time. |
-| Build and libraries | CMake, vcpkg/Conan, a test framework | One tool: `cargo` (build, deps, test, lint, format). |
-
-I also write some things by hand that a library would normally do (the matrix math, the OBJ model reader), so I can see how they look in Rust.
-
-## Plan
-
-1. **wgpu** first: a safe, cross-platform Rust graphics API that runs on top of Vulkan, DX12 and Metal.
-2. **Raw Vulkan** with `ash`: the same renderer, but with the low-level API, to see how Rust handles `unsafe` code.
-3. **Raw DX12** with the `windows` crate.
-4. After the second backend exists, put the backends behind one shared Rust trait.
-
-Progress:
-
-- [x] Triangle
-- [x] Vertex and index buffers
-- [x] Spinning 3D cube (hand-written `Mat4`, depth buffer)
-- [x] Load a model from an OBJ file (Utah teapot) with diffuse lighting
-- [ ] Raw Vulkan backend
-- [ ] Raw DX12 backend
-
-## What it does now
-
-Opens a window and draws the Utah teapot spinning, lit by one directional light. The window title shows the GPU, the backend and the frame rate. Tested on Windows 11 with an RTX 3090, using both the Vulkan and DX12 backends.
+- [x] Phase 1, foundations: one-frame capture to PNG, GPU timing, a scene model, a fly camera, a glTF reader, textures with mipmaps and alpha masking, HDR and tone mapping
+- [ ] Phase 2, physically based shading: normal maps, metallic-roughness materials, a sun, image-based lighting
+- [ ] Phase 3, shadows and many lights
+- [ ] Phase 4, post-processing: temporal anti-aliasing, ambient occlusion, bloom, auto exposure, screen-space reflections
+- [ ] Phase 5, GPU-driven rendering
+- [ ] Phase 6, ray tracing
 
 ## Build and run
 
-You need [Rust](https://rustup.rs) (stable, edition 2024).
-
-```sh
-cargo run              # build and run
-cargo test             # run the unit tests
-cargo clippy           # lint
-```
-
-Pick a backend (PowerShell):
+You need [Rust](https://rustup.rs) (stable, edition 2024) and PowerShell 7 for the scripts.
 
 ```powershell
-$env:WGPU_BACKEND="vulkan"; cargo run
-$env:WGPU_BACKEND="dx12"; cargo run
+pwsh -File scripts/fetch-assets.ps1                                   # download Sponza (52.7 MB, once)
+cargo run --release -- --scene assets/external/sponza/Sponza.gltf     # open Sponza
+cargo run --release                                                    # open the teapot
+cargo test                                                             # unit tests
 ```
+
+In the window, hold W, A, S or D to move, Q or E to move down or up, and Shift to move faster. Hold the right mouse button and drag to look around. The mouse wheel changes the speed. T cycles the tone curve.
+
+Pick a backend:
+
+```powershell
+$env:WGPU_BACKEND="vulkan"; cargo run --release
+$env:WGPU_BACKEND="dx12"; cargo run --release
+```
+
+Draw one frame to a PNG without a window, or measure GPU time:
+
+```powershell
+cargo run --release -- --capture out.png --size 1280x720
+cargo run --release -- --bench 600 --size 2560x1440
+```
+
+All flags are listed in `CLAUDE.md` under "Commands".
 
 ## Code layout
 
 | File | What it does |
 |---|---|
-| `src/main.rs` | Creates the window and handles window events. |
-| `src/renderer.rs` | All the wgpu code: setup, pipeline, buffers, drawing a frame. |
-| `src/shader.wgsl` | Vertex and fragment shaders (WGSL). |
-| `src/vertex.rs` | The `Vertex` struct and its GPU buffer layout. |
-| `src/math.rs` | Hand-written `Vec3` and `Mat4`, with tests. |
-| `src/obj.rs` | Hand-written OBJ model reader, with tests. |
-| `assets/` | Model files. |
+| `src/main.rs` | Reads the flags, loads the scene, runs the window, capture or bench mode, and owns the camera and input. |
+| `src/renderer.rs` | All wgpu drawing: buffers, textures, pipelines, the scene pass and the tone-mapping pass. |
+| `src/capture.rs` | Offscreen capture to PNG and the bench mode. |
+| `src/scene.rs` | The scene data: meshes, materials, instances and images. |
+| `src/gltf.rs`, `src/obj.rs` | Scene readers. |
+| `src/camera.rs` | The fly camera. |
+| `src/mips.rs` | Mipmap generation. |
+| `src/timing.rs` | GPU timestamps and timing statistics. |
+| `src/tonemap.rs`, `src/tonemap.wgsl` | Tone curves and the tone-mapping pass. |
+| `src/shader.wgsl` | The scene shaders. |
+| `src/math.rs`, `src/vertex.rs` | Vectors, matrices and the vertex layout. |
+| `tests/golden/` | Known-good images that captures are compared with. |
+| `scripts/fetch-assets.ps1` | Downloads Sponza at a pinned version. |
+| `docs/engine-plan.md` | The plan. |
 | `docs/CHANGELOG.md` | What changed, and when. |
