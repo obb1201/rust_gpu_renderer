@@ -49,7 +49,19 @@ Sponza baseline (2026-12-18, P5), same settings plus `-Camera 1,-0.35,0,-90,5 -E
 
 At 640x360 Sponza takes 0.0246 ms on Vulkan, so at 2560x1440 most of the time grows with the pixel count.
 
+Textured Sponza baseline (2026-12-19, P6: base colour textures with mipmaps, 16x anisotropic filtering, masked plants), same settings. This is the parent number for P7:
+
+| Backend | GPU median of medians | GPU spread | CPU median of medians | CPU spread |
+|---|---|---|---|---|
+| vulkan | 0.1157 ms | 0.0102 ms | 0.3301 ms | 0.0277 ms |
+| dx12 | 0.1178 ms | 0.0052 ms | 0.4294 ms | 0.0321 ms |
+
+P5 re-measured in the same sitting, right before: vulkan 0.0963 ms (spread 0.0133), dx12 0.1004 ms (spread 0.0010). Two more back-to-back Vulkan pairs gave P5 0.1014 / P6 0.1147 and P5 0.1055 / P6 0.1075. Texturing costs roughly 0.01 to 0.02 ms (10 to 20%) at this pose. The teapot is unchanged at 0.0102 ms on Vulkan.
+
 ## Gotchas
+
+- Vulkan Sponza medians move between batches by more than one batch's spread: three P5 batches in one sitting gave 0.0963, 0.1014 and 0.1055 ms, and in the first the five runs fell steadily from 0.1055 to 0.0922. When a PR lands within a step or two of its limit, run another parent-then-PR pair and report every batch. DX12 is much steadier (spread about 0.001 ms).
+- `pwsh -File verify.ps1 ... -ExtraArgs --scene,C:/path/Sponza.gltf` fails with "Missing an argument for parameter 'ExtraArgs'": with `-File`, an argument that starts with `-` and holds a `:` is read as `-name:value`. Use a relative path, or call the script through `pwsh -Command "& 'verify.ps1' bench ... -ExtraArgs '--scene','C:/path/Sponza.gltf'"` (needed to bench a `git worktree` of the parent against this checkout's Sponza).
 
 - On the RTX 3090 the GPU clock reports 1 ns per tick, but the timestamps move in steps of 1024 ns (seen in the raw values). So every GPU time is a whole number of 1.024 µs steps, and the teapot frame is only about 10 steps long. That is why the GPU spread is 0: every run lands on the same step. A change smaller than one step (about 10% of the teapot frame) can't be seen. Heavier scenes will have many more steps.
 - The CPU median drifts between batches more than within one: on Vulkan at 2560x1440, one batch gave 0.1658 ms and another, three minutes later, 0.2097 ms, while each batch's own spread was under 0.03 ms. The GPU median did not move. Compare CPU numbers only within one sitting, and run the two sides back to back.

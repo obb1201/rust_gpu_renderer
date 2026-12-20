@@ -1,15 +1,18 @@
 //! The scene: everything that is drawn, kept on the CPU.
 //!
-//! A scene has three lists:
+//! A scene has four lists:
 //! - `meshes`: shapes (corners and triangles). Each one is stored once.
-//! - `materials`: how a surface looks. Today that is only a colour.
+//! - `materials`: how a surface looks: a colour, an optional texture, and whether
+//!   it has see-through holes (alpha masking).
 //! - `instances`: "draw this mesh here". Many instances can share one mesh, so a
 //!   hundred copies of a teapot cost one copy of its vertices.
+//! - `images`: decoded pictures that materials use as textures. Several materials
+//!   can share one image, so each is stored (and later uploaded) once.
 //!
-//! Meshes and materials are referred to by their position in their list, wrapped
-//! in `MeshId` and `MaterialId`. A plain `u32` would work too, but a separate type
-//! for each makes it a compile error to pass a material number where a mesh number
-//! is expected.
+//! Meshes, materials and images are referred to by their position in their list,
+//! wrapped in `MeshId`, `MaterialId` and `ImageId`. A plain `u32` would work too,
+//! but a separate type for each makes it a compile error to pass a material number
+//! where a mesh number is expected.
 //!
 //! There are no wgpu types in this file on purpose. The raw Vulkan and DX12
 //! backends planned later can then read the same scene.
@@ -25,11 +28,41 @@ pub struct MeshId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MaterialId(pub u32);
 
+/// The position of an image in `Scene::images`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageId(pub u32);
+
 #[derive(Debug)]
 pub struct Scene {
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
     pub instances: Vec<Instance>,
+    pub images: Vec<Image>,
+}
+
+/// A decoded picture: `width` x `height` pixels, row by row from the top-left corner,
+/// 4 bytes per pixel (red, green, blue, alpha).
+///
+/// The colour bytes are sRGB-encoded, as they were in the PNG or JPEG file: the
+/// numbers follow how bright things look to us, not how much light there is. The
+/// renderer uploads them in an sRGB texture format, so the GPU turns them back into
+/// linear light when the shader reads them. Alpha is always linear.
+///
+/// Only the full-size picture is stored. Its smaller copies (mipmaps) are made from
+/// it when it is uploaded, see `mips.rs`.
+#[derive(Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+}
+
+// A hand-written `Debug`, because the derived one would print every byte of the
+// pixels: millions of numbers for one Sponza texture.
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}x{})", self.width, self.height)
+    }
 }
 
 /// A shape ready to upload to the GPU: corners, and the triangles that join them.
@@ -46,7 +79,38 @@ pub struct Mesh {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// Red, green, blue and alpha, each from 0 to 1, in linear colour (not sRGB).
+    /// With a texture, each texture pixel is multiplied by this colour.
     pub base_color: [f32; 4],
+    /// The picture painted on the surface, if any. Without one, the surface has the
+    /// plain `base_color`.
+    pub base_color_texture: Option<ImageId>,
+    pub alpha: AlphaMode,
+}
+
+/// Whether a material can have see-through holes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlphaMode {
+    /// Solid: alpha is ignored.
+    Opaque,
+    /// Pixels whose alpha (texture alpha times `base_color` alpha) is below `cutoff`
+    /// are not drawn at all, which cuts leaves out of a square of texture. There is
+    /// no half-transparency: a pixel is either drawn or not.
+    ///
+    /// Masked surfaces are drawn from both sides (no back-face culling). glTF keeps
+    /// that as a separate `doubleSided` flag, but every masked material we load (the
+    /// Sponza plants) is double-sided, so for now `Mask` implies it.
+    Mask { cutoff: f32 },
+}
+
+impl Material {
+    /// A solid material of one colour, with no texture.
+    pub fn plain(base_color: [f32; 4]) -> Material {
+        Material {
+            base_color,
+            base_color_texture: None,
+            alpha: AlphaMode::Opaque,
+        }
+    }
 }
 
 /// One copy of a mesh in the world.
@@ -131,6 +195,7 @@ mod tests {
         let vertex = |x, y, z| Vertex {
             position: [x, y, z],
             normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
         };
         Scene {
             meshes: vec![Mesh {
@@ -142,13 +207,12 @@ mod tests {
                 indices: vec![0, 1, 2],
                 material: MaterialId(0),
             }],
-            materials: vec![Material {
-                base_color: [1.0, 1.0, 1.0, 1.0],
-            }],
+            materials: vec![Material::plain([1.0, 1.0, 1.0, 1.0])],
             instances: vec![Instance {
                 mesh: MeshId(0),
                 transform: Mat4::IDENTITY,
             }],
+            images: Vec::new(),
         }
     }
 

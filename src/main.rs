@@ -2,6 +2,7 @@ mod camera;
 mod capture;
 mod gltf;
 mod math;
+mod mips;
 mod obj;
 mod renderer;
 mod scene;

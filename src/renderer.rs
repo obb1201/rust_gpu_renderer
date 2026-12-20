@@ -10,8 +10,13 @@
 //! - `Buffer`: a block of GPU memory. We use one for the vertices of all meshes, one
 //!   for the indices of all meshes, and one for each instance's matrices and colour
 //!   (a storage buffer).
-//! - `BindGroup`: tells the shader which buffers (and later, textures) to use.
-//! - `Texture`: an image on the GPU. We use one as the depth buffer.
+//! - `BindGroup`: tells the shader which buffers and textures to use. Group 0 holds
+//!   the draw data buffer and never changes. Group 1 holds one material's texture and
+//!   the sampler, so there is one group 1 per material.
+//! - `Texture`: an image on the GPU. We use one as the depth buffer, and one for each
+//!   scene image, with all its mip levels.
+//! - `Sampler`: how the shader reads a texture: blending between pixels and mip
+//!   levels, and what happens past the edge. One sampler serves every texture.
 //!
 //! The code is split by who owns what:
 //! - `Renderer` only draws. It is given a texture view to draw into, a time and a
@@ -30,7 +35,8 @@ use winit::window::{CursorGrabMode, Window};
 
 use crate::camera::Camera;
 use crate::math::Mat4;
-use crate::scene::Scene;
+use crate::mips::mip_chain;
+use crate::scene::{AlphaMode, Image, Scene};
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::vertex::Vertex;
 
@@ -45,7 +51,7 @@ const PASS_NAMES: &[&str] = &["main"];
 const MAIN_PASS: usize = 0;
 
 /// What one draw (one instance) needs, as the shader reads it from the storage buffer.
-/// Must match `DrawData` in shader.wgsl: 64 + 64 + 16 = 144 bytes, with no gaps.
+/// Must match `DrawData` in shader.wgsl: 64 + 64 + 16 + 16 = 160 bytes, with no gaps.
 /// `#[repr(C)]` keeps the fields in this order, like `Vertex`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -53,7 +59,15 @@ struct DrawData {
     mvp: Mat4,
     model: Mat4,
     base_color: [f32; 4],
+    /// x: the alpha cutoff of a masked material (0 for opaque ones). y, z, w: unused,
+    /// 0. A whole `vec4` rather than one float keeps the struct a multiple of 16
+    /// bytes, which WGSL needs for the items of an array.
+    params: [f32; 4],
 }
+
+// Checked when the program compiles: a wrong size would make the shader read every
+// instance after the first from the wrong place.
+const _: () = assert!(size_of::<DrawData>() == 160);
 
 /// Where one mesh sits inside the shared vertex and index buffers.
 struct MeshRange {
@@ -71,8 +85,13 @@ struct DrawItem {
     /// The position of the instance's mesh in `Renderer::meshes`.
     mesh: usize,
     transform: Mat4,
+    /// The position of the mesh's material in the scene, which is also the position
+    /// of its bind group in `Renderer::material_bind_groups`.
+    material: usize,
     /// The colour of the mesh's material, looked up once at load time.
     base_color: [f32; 4],
+    /// The material's alpha cutoff, or 0 when it is opaque.
+    alpha_cutoff: f32,
 }
 
 /// What `open_gpu` returns: the chosen GPU and our open connection to it.
@@ -149,7 +168,10 @@ pub struct Renderer {
     // for example to configure the surface or to copy the image back.
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    // Two pipelines from the same shaders: one for solid materials, and one for
+    // masked materials, which cut holes and are drawn from both sides.
+    opaque_pipeline: wgpu::RenderPipeline,
+    masked_pipeline: wgpu::RenderPipeline,
     // The vertices and indices of every mesh, one mesh after the other.
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -157,6 +179,12 @@ pub struct Renderer {
     meshes: Vec<MeshRange>,
     // One per scene instance, in the scene's order. Item `i` is drawn as instance `i`.
     items: Vec<DrawItem>,
+    // The order to draw the items in, as positions in `items`: first the opaque
+    // ones, then the masked ones, each list sorted by material. Built once.
+    opaque_order: Vec<usize>,
+    masked_order: Vec<usize>,
+    // Bind group 1 for each scene material: its base colour texture and the sampler.
+    material_bind_groups: Vec<wgpu::BindGroup>,
     // Moves and scales the whole scene so it sits at the origin and fits the view.
     fit_model: Mat4,
     // One `DrawData` per item, rewritten every frame.
@@ -224,13 +252,32 @@ impl Renderer {
             .iter()
             .map(|instance| {
                 let mesh = &scene.meshes[instance.mesh.0 as usize];
+                let material = &scene.materials[mesh.material.0 as usize];
                 DrawItem {
                     mesh: instance.mesh.0 as usize,
                     transform: instance.transform,
-                    base_color: scene.materials[mesh.material.0 as usize].base_color,
+                    material: mesh.material.0 as usize,
+                    base_color: material.base_color,
+                    alpha_cutoff: match material.alpha {
+                        AlphaMode::Opaque => 0.0,
+                        AlphaMode::Mask { cutoff } => cutoff,
+                    },
                 }
             })
             .collect();
+
+        // The draw order. Opaque items go first, so masked ones, drawn later, are
+        // hidden by the depth test wherever something solid is in front of them.
+        // Within each list, items with the same material sit next to each other,
+        // so the draw loop changes bind group 1 only when the material changes.
+        // `sort_by_key` is stable: items with the same material keep the scene's order.
+        let (mut masked_order, mut opaque_order): (Vec<usize>, Vec<usize>) = (0..items.len())
+            .partition(|&i| {
+                let material = &scene.materials[items[i].material];
+                matches!(material.alpha, AlphaMode::Mask { .. })
+            });
+        opaque_order.sort_by_key(|&i| items[i].material);
+        masked_order.sort_by_key(|&i| items[i].material);
 
         // Copy the mesh data into GPU memory. `bytemuck::cast_slice` views our
         // `&[Vertex]` as `&[u8]` (raw bytes) without copying anything on the CPU.
@@ -283,7 +330,94 @@ impl Renderer {
             }],
         });
 
-        let pipeline = create_pipeline(&device, format, &draw_layout);
+        // Upload every scene image as a texture with all its mip levels, and keep a
+        // view of each. Materials without a texture use a 1x1 white texture: the
+        // shader multiplies the texture by the material colour, and white (1.0)
+        // leaves the colour as it is. That way one shader serves both kinds.
+        let image_views: Vec<wgpu::TextureView> = scene
+            .images
+            .iter()
+            .map(|image| upload_image(&device, &queue, image))
+            .collect();
+        let white = Image {
+            width: 1,
+            height: 1,
+            rgba8: vec![255; 4],
+        };
+        let white_view = upload_image(&device, &queue, &white);
+
+        // One sampler for every texture.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("texture sampler"),
+            // Past the edge (UV below 0 or above 1), start the texture again.
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            // Blend the 4 nearest pixels when the texture is enlarged or shrunk...
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            // ...and also blend the two nearest mip levels ("trilinear" filtering),
+            // so there is no visible line where one level hands over to the next.
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // A floor seen at a low angle is squashed on screen in one direction
+            // only. Plain mipmapping picks a level for the squashed direction and
+            // blurs the other. Anisotropic filtering takes up to 16 reads along the
+            // squashed direction instead, which keeps the far floor sharp.
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+
+        // Group 1: one material's texture (binding 0) and the sampler (binding 1).
+        // Only the fragment shader reads them.
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        // `filterable` lets a sampler blend between pixels.
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let material_bind_groups: Vec<wgpu::BindGroup> = scene
+            .materials
+            .iter()
+            .map(|material| {
+                let view = match material.base_color_texture {
+                    Some(id) => &image_views[id.0 as usize],
+                    None => &white_view,
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("material bind group"),
+                    layout: &material_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                })
+            })
+            .collect();
+
+        let (opaque_pipeline, masked_pipeline) =
+            create_pipelines(&device, format, &draw_layout, &material_layout);
         let depth_view = create_depth_view(&device, width, height);
 
         // `then` turns `true` into `Some(timer)` and `false` into `None`.
@@ -295,11 +429,15 @@ impl Renderer {
         Ok(Renderer {
             device,
             queue,
-            pipeline,
+            opaque_pipeline,
+            masked_pipeline,
             vertex_buffer,
             index_buffer,
             meshes,
             items,
+            opaque_order,
+            masked_order,
+            material_bind_groups,
             fit_model,
             draw_buffer,
             draw_bind_group,
@@ -392,25 +530,42 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            // Group 0 matches `@group(0)` in the shader.
+            // Group 0 matches `@group(0)` in the shader. Both pipelines share one
+            // layout, so it stays set when the pipeline changes.
             pass.set_bind_group(0, &self.draw_bind_group, &[]);
             // Slot 0 matches the first entry in the pipeline's `buffers` list.
             // `slice(..)` means "the whole buffer".
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             // Uint32 must match the `u32` type of `Mesh::indices`.
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            // One draw per instance: the mesh's part of the index buffer, its first
-            // vertex, and the instance range `i..i + 1`. The shader's `instance_index`
-            // is then `i`, which is where this instance's `DrawData` sits.
-            for (i, item) in self.items.iter().enumerate() {
-                let mesh = &self.meshes[item.mesh];
-                let i = i as u32;
-                pass.draw_indexed(
-                    mesh.first_index..mesh.first_index + mesh.index_count,
-                    mesh.base_vertex,
-                    i..i + 1,
-                );
+            for (pipeline, order) in [
+                (&self.opaque_pipeline, &self.opaque_order),
+                (&self.masked_pipeline, &self.masked_order),
+            ] {
+                if order.is_empty() {
+                    continue;
+                }
+                pass.set_pipeline(pipeline);
+                // The material whose bind group is set. `None` before the first draw.
+                let mut bound_material = None;
+                // One draw per instance: the mesh's part of the index buffer, its first
+                // vertex, and the instance range `i..i + 1`. The shader's
+                // `instance_index` is then `i`, which is where this instance's
+                // `DrawData` sits, whatever order the items are drawn in.
+                for &i in order {
+                    let item = &self.items[i];
+                    if bound_material != Some(item.material) {
+                        pass.set_bind_group(1, &self.material_bind_groups[item.material], &[]);
+                        bound_material = Some(item.material);
+                    }
+                    let mesh = &self.meshes[item.mesh];
+                    let i = i as u32;
+                    pass.draw_indexed(
+                        mesh.first_index..mesh.first_index + mesh.index_count,
+                        mesh.base_vertex,
+                        i..i + 1,
+                    );
+                }
             }
         }
 
@@ -452,6 +607,7 @@ impl Renderer {
                     mvp: proj_view * model,
                     model,
                     base_color: item.base_color,
+                    params: [item.alpha_cutoff, 0.0, 0.0, 0.0],
                 }
             })
             .collect()
@@ -662,27 +818,111 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn create_pipeline(
+/// Uploads `image` as a texture with its full mip chain, and returns a view of it.
+fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::TextureView {
+    let levels = mip_chain(image);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("base colour texture"),
+        size: wgpu::Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // The image bytes are sRGB-encoded. "Srgb" tells the GPU so: when the shader
+        // reads a pixel, the GPU turns it into linear light first, and blends pixels
+        // after that. Lighting maths only works on linear values. With plain
+        // `Rgba8Unorm`, colours would come out too dark and too saturated.
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        // TEXTURE_BINDING: shaders may read it. COPY_DST: we may copy pixels into it.
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    // Copy each level into its own mip level of the texture. Like `write_buffer`,
+    // this is queued and happens before the first frame we submit.
+    for (mip_level, level) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: mip_level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &level.rgba8,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                // 4 bytes per pixel, and the rows follow each other with no gap.
+                bytes_per_row: Some(4 * level.width),
+                rows_per_image: Some(level.height),
+            },
+            wgpu::Extent3d {
+                width: level.width,
+                height: level.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    // The default view covers every mip level, so the sampler can pick among them.
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Creates the two pipelines: (opaque, masked).
+///
+/// They share the shader module and the layout and differ in two settings:
+/// - The fragment shader. `fs_masked` throws away pixels below the alpha cutoff
+///   (`discard`). `fs_opaque` never does. That matters for speed: when a shader can
+///   discard, the GPU can't do the depth test and write depth before running it (the
+///   "early depth test"), because it doesn't know yet whether the pixel survives. So
+///   the GPU would run the shader for pixels that end up hidden. Keeping `discard`
+///   out of the opaque shader keeps the early test for nearly everything.
+/// - Culling. Leaves are flat cards seen from both sides, so the masked pipeline
+///   draws back faces too.
+fn create_pipelines(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     draw_layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
+    material_layout: &wgpu::BindGroupLayout,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
     let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
 
-    // The layout lists the bind groups the shaders use. Entry 0 is `@group(0)`.
-    // Each entry is an `Option` because wgpu 30 allows empty groups.
+    // The layout lists the bind groups the shaders use. Entry 0 is `@group(0)`, entry
+    // 1 is `@group(1)`. Each entry is an `Option` because wgpu 30 allows empty groups.
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("main layout"),
-        bind_group_layouts: &[Some(draw_layout)],
+        bind_group_layouts: &[Some(draw_layout), Some(material_layout)],
         immediate_size: 0,
     });
 
+    let opaque = create_pipeline(
+        device,
+        format,
+        &layout,
+        &shader,
+        "fs_opaque",
+        // Skip triangles that face away from the camera (the back of the model).
+        // We can't see them anyway, so this saves the GPU work.
+        Some(wgpu::Face::Back),
+    );
+    let masked = create_pipeline(device, format, &layout, &shader, "fs_masked", None);
+    (opaque, masked)
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fragment_entry: &str,
+    cull_mode: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("main pipeline"),
-        layout: Some(&layout),
+        label: Some(fragment_entry),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &shader,
+            module: shader,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             // One vertex buffer (slot 0), laid out as described by `Vertex::layout()`.
@@ -690,8 +930,8 @@ fn create_pipeline(
             buffers: &[Some(Vertex::layout())],
         },
         fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
+            module: shader,
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
@@ -702,9 +942,7 @@ fn create_pipeline(
         primitive: wgpu::PrimitiveState {
             // Counter-clockwise triangles are the front.
             front_face: wgpu::FrontFace::Ccw,
-            // Skip triangles that face away from the camera (the back of the model).
-            // We can't see them anyway, so this saves the GPU work.
-            cull_mode: Some(wgpu::Face::Back),
+            cull_mode,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {

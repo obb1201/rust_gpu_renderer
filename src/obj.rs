@@ -94,6 +94,9 @@ pub fn parse(text: &str) -> Result<Scene, String> {
         .map(|(p, n)| Vertex {
             position: [p.x, p.y, p.z],
             normal: [n.x, n.y, n.z],
+            // OBJ texture coordinates (`vt`) are not read, and there is no texture to
+            // read with them, so every corner gets (0, 0).
+            uv: [0.0, 0.0],
         })
         .collect();
 
@@ -103,13 +106,12 @@ pub fn parse(text: &str) -> Result<Scene, String> {
             indices,
             material: MaterialId(0),
         }],
-        materials: vec![Material {
-            base_color: BASE_COLOR,
-        }],
+        materials: vec![Material::plain(BASE_COLOR)],
         instances: vec![Instance {
             mesh: MeshId(0),
             transform: Mat4::IDENTITY,
         }],
+        images: Vec::new(),
     })
 }
 
@@ -196,9 +198,7 @@ mod tests {
         assert_eq!(scene.meshes[0].material, MaterialId(0));
         assert_eq!(
             scene.materials,
-            vec![Material {
-                base_color: [0.9, 0.55, 0.25, 1.0],
-            }]
+            vec![Material::plain([0.9, 0.55, 0.25, 1.0])]
         );
         assert_eq!(
             scene.instances,

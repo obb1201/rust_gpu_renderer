@@ -14,11 +14,20 @@
 //! Nodes place meshes in the world. They form a tree, and each node's matrix is
 //! applied on top of its parent's.
 //!
-//! We read only what the renderer uses: POSITION and NORMAL (floats), indices (u8, u16
-//! or u32), triangle lists, the node tree, and each material's base colour. Anything
-//! else that would change the result (sparse accessors, other primitive modes, GLB
-//! files, embedded `data:` buffers) gives a clear error instead of a wrong picture.
-//! Every read from a buffer is checked first, so a broken file gives an error, not a panic.
+//! Materials name their textures in three steps too:
+//!
+//! ```text
+//! material.baseColorTexture.index -> textures[i]   a texture: an image plus a sampler
+//! textures[i].source              -> images[j]     the picture file, "1234.jpg"
+//! ```
+//!
+//! We read only what the renderer uses: POSITION and NORMAL (floats), TEXCOORD_0 (the
+//! texture coordinates), indices (u8, u16 or u32), triangle lists, the node tree, and
+//! each material's base colour, base colour texture and alpha mode. Anything else that
+//! would change the result (sparse accessors, other primitive modes, GLB files,
+//! embedded `data:` buffers or images, a second set of texture coordinates) gives a
+//! clear error instead of a wrong picture. Every read from a buffer is checked first,
+//! so a broken file gives an error, not a panic.
 //!
 //! The JSON is read with `serde`: we write Rust structs with the same shape as the
 //! JSON, and `#[derive(Deserialize)]` writes the code that fills them in. Fields that
@@ -26,11 +35,15 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use serde::Deserialize;
 
 use crate::math::{Mat4, Vec3};
-use crate::scene::{Instance, Material, MaterialId, Mesh, MeshId, Scene};
+use crate::mips::mip_sizes;
+use crate::scene::{
+    AlphaMode, Image, ImageId, Instance, Material, MaterialId, Mesh, MeshId, Scene,
+};
 use crate::vertex::Vertex;
 
 // glTF names each number type with a code taken from OpenGL.
@@ -41,6 +54,13 @@ const FLOAT: u32 = 5126;
 
 /// Primitive mode 4: every 3 indices make one triangle. The default in glTF.
 const TRIANGLES: u32 = 4;
+
+// Sampler settings, also OpenGL codes. LINEAR blends the 4 nearest texture pixels.
+// LINEAR_MIPMAP_LINEAR does that in the two nearest mip levels and blends those too
+// ("trilinear"). REPEAT tiles the texture when a UV goes past 0 or 1.
+const LINEAR: u32 = 9729;
+const LINEAR_MIPMAP_LINEAR: u32 = 9987;
+const REPEAT: u32 = 10497;
 
 /// The colour of a material that gives none, and of primitives with no material.
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
@@ -70,6 +90,12 @@ struct Document {
     buffers: Vec<Buffer>,
     #[serde(default)]
     materials: Vec<MaterialDef>,
+    #[serde(default)]
+    textures: Vec<TextureDef>,
+    #[serde(default)]
+    images: Vec<ImageDef>,
+    #[serde(default)]
+    samplers: Vec<SamplerDef>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +189,20 @@ struct Buffer {
 #[serde(rename_all = "camelCase")]
 struct MaterialDef {
     pbr_metallic_roughness: Option<PbrMetallicRoughness>,
+    /// "OPAQUE", "MASK" or "BLEND".
+    #[serde(default = "opaque")]
+    alpha_mode: String,
+    /// Used only with "MASK": pixels with less alpha than this are not drawn.
+    #[serde(default = "half")]
+    alpha_cutoff: f32,
+}
+
+fn opaque() -> String {
+    "OPAQUE".to_string()
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 #[derive(Deserialize)]
@@ -170,10 +210,53 @@ struct MaterialDef {
 struct PbrMetallicRoughness {
     #[serde(default = "white")]
     base_color_factor: [f32; 4],
+    base_color_texture: Option<TextureInfo>,
 }
 
 fn white() -> [f32; 4] {
     WHITE
+}
+
+/// A material's link to a texture.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextureInfo {
+    /// The texture's position in `textures`.
+    index: usize,
+    /// Which set of texture coordinates to use: 0 means TEXCOORD_0.
+    #[serde(default)]
+    tex_coord: u32,
+}
+
+#[derive(Deserialize)]
+struct TextureDef {
+    /// The image's position in `images`. Missing when only an extension gives the
+    /// image (for example a compressed GPU format), which we don't support.
+    source: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ImageDef {
+    /// The picture file, relative to the `.gltf` file. Missing when the picture sits
+    /// inside a buffer view instead, which we don't support.
+    uri: Option<String>,
+}
+
+/// How to read a texture: filters and wrapping. Filters may be left out, which lets
+/// the renderer choose. Wrapping defaults to REPEAT.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SamplerDef {
+    mag_filter: Option<u32>,
+    min_filter: Option<u32>,
+    #[serde(default = "repeat")]
+    wrap_s: u32,
+    #[serde(default = "repeat")]
+    wrap_t: u32,
+}
+
+fn repeat() -> u32 {
+    REPEAT
 }
 
 /// Reads a `.gltf` file and the `.bin` files it names.
@@ -202,17 +285,36 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
         .map(|(i, buffer)| load_buffer(buffer, i, folder))
         .collect::<Result<Vec<_>, _>>()?;
 
+    warn_about_samplers(&doc.samplers);
+
     // Materials keep their glTF numbers: glTF material i becomes MaterialId(i).
-    let mut materials: Vec<Material> = doc
+    // Reading them decodes their images, which is nearly all of the time spent here.
+    let decode_start = Instant::now();
+    let mut images = ImageLoader {
+        ids: vec![None; doc.images.len()],
+        images: Vec::new(),
+    };
+    let mut materials = doc
         .materials
         .iter()
-        .map(|m| Material {
-            base_color: m
-                .pbr_metallic_roughness
-                .as_ref()
-                .map_or(WHITE, |pbr| pbr.base_color_factor),
-        })
-        .collect();
+        .enumerate()
+        .map(|(i, m)| read_material(&doc, m, i, folder, &mut images))
+        .collect::<Result<Vec<_>, _>>()?;
+    let images = images.images;
+    if !images.is_empty() {
+        // The GPU keeps every mip level: 4 bytes per pixel. MB here is 1,000,000 bytes.
+        let bytes: u64 = images
+            .iter()
+            .flat_map(|image| mip_sizes(image.width, image.height))
+            .map(|(w, h)| w as u64 * h as u64 * 4)
+            .sum();
+        println!(
+            "Images: {} decoded in {:.0} ms, {:.1} MB with mips",
+            images.len(),
+            decode_start.elapsed().as_secs_f64() * 1000.0,
+            bytes as f64 / 1e6
+        );
+    }
     // Added the first time a primitive has no material, then shared by all such primitives.
     let mut default_material: Option<MaterialId> = None;
 
@@ -229,7 +331,7 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
                 Some(i) => return Err(format!("mesh {m} primitive {p}: no material {i}")),
                 // `get_or_insert_with` runs the closure only when there is no default yet.
                 None => *default_material.get_or_insert_with(|| {
-                    materials.push(Material { base_color: WHITE });
+                    materials.push(Material::plain(WHITE));
                     MaterialId(materials.len() as u32 - 1)
                 }),
             };
@@ -249,6 +351,142 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
         meshes,
         materials,
         instances,
+        images,
+    })
+}
+
+/// Prints a warning for each sampler the renderer does not follow exactly.
+///
+/// The renderer has one sampler for every texture: repeat wrapping and trilinear
+/// filtering, which is what Sponza's only sampler asks for. A file that wants
+/// something else (clamping, or blocky "nearest" filtering) still draws, just
+/// filtered or wrapped differently from what its author meant.
+fn warn_about_samplers(samplers: &[SamplerDef]) {
+    for (i, s) in samplers.iter().enumerate() {
+        let mag_ok = s.mag_filter.is_none_or(|f| f == LINEAR);
+        let min_ok = s
+            .min_filter
+            .is_none_or(|f| f == LINEAR || f == LINEAR_MIPMAP_LINEAR);
+        let wrap_ok = s.wrap_s == REPEAT && s.wrap_t == REPEAT;
+        if !(mag_ok && min_ok && wrap_ok) {
+            eprintln!(
+                "warning: sampler {i} (magFilter {:?}, minFilter {:?}, wrapS {}, wrapT {}) \
+                 is drawn with repeat wrapping and trilinear filtering instead",
+                s.mag_filter, s.min_filter, s.wrap_s, s.wrap_t
+            );
+        }
+    }
+}
+
+/// Decodes each glTF image the first time a material uses it, and remembers the
+/// result, so an image shared by several materials is decoded and stored once.
+struct ImageLoader {
+    /// For each glTF image, its `ImageId` once it has been decoded.
+    ids: Vec<Option<ImageId>>,
+    /// The decoded images, in the order they were first used.
+    images: Vec<Image>,
+}
+
+/// Turns one glTF material into ours. Decodes its texture's image if it is the
+/// first material to use it.
+fn read_material(
+    doc: &Document,
+    def: &MaterialDef,
+    index: usize,
+    folder: &Path,
+    loader: &mut ImageLoader,
+) -> Result<Material, String> {
+    let err = |message: String| format!("material {index}: {message}");
+    let pbr = def.pbr_metallic_roughness.as_ref();
+    // `transpose` turns `Option<Result<..>>` into `Result<Option<..>>`, so `?` can
+    // return an error while "no texture" stays `None`.
+    let base_color_texture = pbr
+        .and_then(|pbr| pbr.base_color_texture.as_ref())
+        .map(|info| texture_image(doc, info, folder, loader))
+        .transpose()
+        .map_err(err)?;
+    let alpha = match def.alpha_mode.as_str() {
+        "OPAQUE" => AlphaMode::Opaque,
+        "MASK" => AlphaMode::Mask {
+            cutoff: def.alpha_cutoff,
+        },
+        // Half-transparent surfaces (glass, smoke) must be drawn after everything
+        // else and sorted back to front. That is not built yet, so draw them solid.
+        "BLEND" => {
+            eprintln!("warning: material {index} has alphaMode BLEND, drawn as OPAQUE");
+            AlphaMode::Opaque
+        }
+        other => return Err(err(format!("unknown alphaMode {other}"))),
+    };
+    Ok(Material {
+        base_color: pbr.map_or(WHITE, |pbr| pbr.base_color_factor),
+        base_color_texture,
+        alpha,
+    })
+}
+
+/// Follows a material's texture link to its image (`textures[i].source`) and returns
+/// the decoded image's id, decoding it if no material has used it yet.
+fn texture_image(
+    doc: &Document,
+    info: &TextureInfo,
+    folder: &Path,
+    loader: &mut ImageLoader,
+) -> Result<ImageId, String> {
+    if info.tex_coord != 0 {
+        return Err(format!(
+            "texture {} uses TEXCOORD_{}; only TEXCOORD_0 is supported",
+            info.index, info.tex_coord
+        ));
+    }
+    let texture = doc
+        .textures
+        .get(info.index)
+        .ok_or(format!("no texture {}", info.index))?;
+    let source = texture.source.ok_or(format!(
+        "texture {} has no source image; textures that only an extension gives are not supported",
+        info.index
+    ))?;
+    let slot = loader
+        .ids
+        .get(source)
+        .ok_or(format!("texture {}: no image {source}", info.index))?;
+    if let Some(id) = *slot {
+        return Ok(id);
+    }
+
+    let uri = doc.images[source].uri.as_deref().ok_or(format!(
+        "image {source} has no uri; images inside a buffer view are not supported"
+    ))?;
+    if uri.starts_with("data:") {
+        return Err(format!(
+            "image {source}: embedded data: URIs are not supported, only image files"
+        ));
+    }
+    let image = decode_image(&folder.join(uri))?;
+    let id = ImageId(loader.images.len() as u32);
+    loader.images.push(image);
+    loader.ids[source] = Some(id);
+    Ok(id)
+}
+
+/// Reads a PNG or JPEG file and turns it into 4 bytes per pixel (RGBA), whatever the
+/// file stores (grey, RGB without alpha, 16 bits per channel, ...). The `image`
+/// crate does the decoding. The bytes stay sRGB-encoded, as they are in the file.
+fn decode_image(path: &Path) -> Result<Image, String> {
+    let fail = |e: String| format!("can't decode image {}: {e}", path.display());
+    // `with_guessed_format` looks at the file's first bytes, so a JPEG named `.png`
+    // still decodes.
+    let decoded = image::ImageReader::open(path)
+        .and_then(|reader| reader.with_guessed_format())
+        .map_err(|e| fail(e.to_string()))?
+        .decode()
+        .map_err(|e| fail(e.to_string()))?;
+    let rgba = decoded.into_rgba8();
+    Ok(Image {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba8: rgba.into_raw(),
     })
 }
 
@@ -309,6 +547,19 @@ fn read_primitive(
             normals.len()
         ));
     }
+    // Without texture coordinates every corner reads the texture's top-left pixel,
+    // which is fine for a material with no texture.
+    let uvs = match primitive.attributes.get("TEXCOORD_0") {
+        Some(&accessor) => read_uvs(doc, buffers, accessor)?,
+        None => vec![[0.0, 0.0]; positions.len()],
+    };
+    if uvs.len() != positions.len() {
+        return Err(format!(
+            "has {} positions but {} texture coordinates",
+            positions.len(),
+            uvs.len()
+        ));
+    }
 
     let indices = match primitive.indices {
         Some(accessor) => read_indices(doc, buffers, accessor)?,
@@ -329,10 +580,12 @@ fn read_primitive(
         ));
     }
 
-    let vertices = positions
-        .iter()
-        .zip(&normals)
-        .map(|(&position, &normal)| Vertex { position, normal })
+    let vertices = (0..positions.len())
+        .map(|i| Vertex {
+            position: positions[i],
+            normal: normals[i],
+            uv: uvs[i],
+        })
         .collect();
     Ok(Mesh {
         vertices,
@@ -362,8 +615,8 @@ impl<'a> AccessorData<'a> {
     }
 }
 
-/// Finds accessor `index`, checks that it has the `kind` we expect ("VEC3" or
-/// "SCALAR"), and checks that every item it describes lies inside its buffer view,
+/// Finds accessor `index`, checks that it has the `kind` we expect ("SCALAR", "VEC2" or
+/// "VEC3"), and checks that every item it describes lies inside its buffer view,
 /// and the view inside its buffer.
 fn accessor_data<'a>(
     doc: &Document,
@@ -384,6 +637,7 @@ fn accessor_data<'a>(
     }
     let parts = match accessor.kind.as_str() {
         "SCALAR" => 1,
+        "VEC2" => 2,
         "VEC3" => 3,
         _ => return Err(err(format!("type {} is not supported", accessor.kind))),
     };
@@ -463,6 +717,33 @@ fn read_vec3s(doc: &Document, buffers: &[Vec<u8>], index: usize) -> Result<Vec<[
             [f32_at(item, 0), f32_at(item, 4), f32_at(item, 8)]
         })
         .collect())
+}
+
+/// Reads an accessor of texture coordinates (VEC2), like TEXCOORD_0.
+///
+/// glTF's texture coordinates have their origin at the top-left of the image, with v
+/// going down, the same as wgpu, Vulkan and DX12. So they are used as they are, with
+/// no flip (OpenGL, with its origin at the bottom-left, would need `1 - v`).
+///
+/// They are usually floats. glTF also allows bytes and shorts, "normalized": the
+/// largest value (255 or 65535) means 1.0, so a value is divided by that largest value.
+fn read_uvs(doc: &Document, buffers: &[Vec<u8>], index: usize) -> Result<Vec<[f32; 2]>, String> {
+    let data = accessor_data(doc, buffers, index, "VEC2")?;
+    let read: fn(&[u8]) -> [f32; 2] = match data.component_type {
+        FLOAT => |b| [f32_at(b, 0), f32_at(b, 4)],
+        UNSIGNED_BYTE => |b| [b[0] as f32 / 255.0, b[1] as f32 / 255.0],
+        UNSIGNED_SHORT => |b| {
+            let u = u16::from_le_bytes([b[0], b[1]]);
+            let v = u16::from_le_bytes([b[2], b[3]]);
+            [u as f32 / 65535.0, v as f32 / 65535.0]
+        },
+        other => {
+            return Err(format!(
+                "accessor {index}: componentType {other} can't be used for texture coordinates"
+            ));
+        }
+    };
+    Ok((0..data.count).map(|i| read(data.item(i))).collect())
 }
 
 /// Reads an accessor of indices (u8, u16 or u32) and widens them all to u32.
@@ -636,9 +917,7 @@ mod tests {
         assert_eq!(mesh.material, MaterialId(0));
         assert_eq!(
             scene.materials,
-            vec![Material {
-                base_color: [0.5, 0.25, 1.0, 1.0]
-            }]
+            vec![Material::plain([0.5, 0.25, 1.0, 1.0])]
         );
         // The node's translation (1, 2, 3) is the instance's transform.
         assert_eq!(
@@ -813,6 +1092,151 @@ mod tests {
             parse_primitive(json!({ "attributes": { "POSITION": 8, "NORMAL": 9 }, "indices": 2 }))
                 .unwrap_err();
         assert!(err.contains("index 3 is past the last vertex"), "{err}");
+    }
+
+    // `checker.png` in `tests/data` is 2x2 pixels, written once with PowerShell
+    // (`System.Drawing`): red, green on the top row, blue, and white with alpha 128
+    // on the bottom row. `broken.png` is a text file, not a picture.
+
+    /// The fixture with two materials that both use texture 0, which shows `image`.
+    /// Material 1 is masked with a cutoff of 0.3.
+    fn textured_fixture(image: &str) -> Value {
+        let mut doc = fixture();
+        doc["images"] = json!([{ "uri": "broken.png" }, { "uri": image }]);
+        doc["textures"] = json!([{ "source": 1, "sampler": 0 }]);
+        doc["samplers"] = json!([{ "magFilter": 9729, "minFilter": 9987 }]);
+        doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({ "index": 0 });
+        doc["materials"].as_array_mut().unwrap().push(json!({
+            "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } },
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.3
+        }));
+        doc
+    }
+
+    #[test]
+    fn a_texture_shared_by_two_materials_is_decoded_once() {
+        let scene = parse(&textured_fixture("checker.png").to_string(), &data_folder()).unwrap();
+        // Image 0 (`broken.png`) is used by no material, so it is never decoded.
+        assert_eq!(scene.images.len(), 1);
+        let image = &scene.images[0];
+        assert_eq!((image.width, image.height), (2, 2));
+        #[rustfmt::skip]
+        assert_eq!(image.rgba8, vec![
+            255, 0, 0, 255,    0, 255, 0, 255,
+            0, 0, 255, 255,    255, 255, 255, 128,
+        ]);
+        assert_eq!(
+            scene.materials,
+            vec![
+                Material {
+                    base_color: [0.5, 0.25, 1.0, 1.0],
+                    base_color_texture: Some(ImageId(0)),
+                    alpha: AlphaMode::Opaque,
+                },
+                Material {
+                    base_color: WHITE,
+                    base_color_texture: Some(ImageId(0)),
+                    alpha: AlphaMode::Mask { cutoff: 0.3 },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn alpha_modes_are_read() {
+        let alpha = |material: Value| {
+            let mut doc = fixture();
+            doc["materials"][0] = material;
+            parse(&doc.to_string(), &data_folder()).map(|scene| scene.materials[0].alpha)
+        };
+        assert_eq!(alpha(json!({})), Ok(AlphaMode::Opaque));
+        assert_eq!(
+            alpha(json!({ "alphaMode": "OPAQUE" })),
+            Ok(AlphaMode::Opaque)
+        );
+        // MASK without a cutoff uses glTF's default, 0.5.
+        assert_eq!(
+            alpha(json!({ "alphaMode": "MASK" })),
+            Ok(AlphaMode::Mask { cutoff: 0.5 })
+        );
+        // BLEND is not supported yet: it loads as opaque, with a warning.
+        assert_eq!(
+            alpha(json!({ "alphaMode": "BLEND" })),
+            Ok(AlphaMode::Opaque)
+        );
+        let err = alpha(json!({ "alphaMode": "GLASS" })).unwrap_err();
+        assert!(err.contains("material 0: unknown alphaMode GLASS"), "{err}");
+    }
+
+    #[test]
+    fn an_image_that_does_not_decode_is_an_error_naming_the_file() {
+        let err = parse(&textured_fixture("broken.png").to_string(), &data_folder()).unwrap_err();
+        assert!(err.contains("can't decode image"), "{err}");
+        assert!(err.contains("broken.png"), "{err}");
+    }
+
+    #[test]
+    fn a_second_set_of_texture_coordinates_is_an_error() {
+        let mut doc = textured_fixture("checker.png");
+        doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["texCoord"] = json!(1);
+        let err = parse(&doc.to_string(), &data_folder()).unwrap_err();
+        assert!(err.contains("TEXCOORD_1"), "{err}");
+    }
+
+    #[test]
+    fn texture_coordinates_are_read_as_floats_bytes_or_shorts() {
+        // Three vertices (accessors 8 and 9), with TEXCOORD_0 read from data that is
+        // already in the fixture's buffer, by adding accessors that view it as VEC2.
+        let uvs = |accessor: Value| {
+            let mut doc = fixture();
+            let accessors = doc["accessors"].as_array_mut().unwrap();
+            accessors.push(accessor);
+            let uv_accessor = accessors.len() - 1;
+            doc["meshes"] = json!([{ "primitives": [{
+                "attributes": { "POSITION": 8, "NORMAL": 9, "TEXCOORD_0": uv_accessor }
+            }] }]);
+            let scene = parse(&doc.to_string(), &data_folder()).unwrap();
+            scene.meshes[0]
+                .vertices
+                .iter()
+                .map(|v| v.uv)
+                .collect::<Vec<_>>()
+        };
+        // View 0 holds the floats 0 0 0, 1 0 0, 1 1 0: as pairs (0,0) (0,1) (0,0).
+        assert_eq!(
+            uvs(json!({ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC2" })),
+            vec![[0.0, 0.0], [0.0, 1.0], [0.0, 0.0]]
+        );
+        // View 5 holds the bytes 0 1 2 0 2 3. Bytes are divided by 255.
+        assert_eq!(
+            uvs(
+                json!({ "bufferView": 5, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC2" })
+            ),
+            vec![
+                [0.0, 1.0 / 255.0],
+                [2.0 / 255.0, 0.0],
+                [2.0 / 255.0, 3.0 / 255.0]
+            ]
+        );
+        // View 2 holds the shorts 0 1 2 0 2 3. Shorts are divided by 65535.
+        assert_eq!(
+            uvs(
+                json!({ "bufferView": 2, "componentType": 5123, "normalized": true, "count": 3, "type": "VEC2" })
+            ),
+            vec![
+                [0.0, 1.0 / 65535.0],
+                [2.0 / 65535.0, 0.0],
+                [2.0 / 65535.0, 3.0 / 65535.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn no_texture_coordinates_means_zeros() {
+        let scene = load(&data_folder().join("two_triangles.gltf")).unwrap();
+        assert!(scene.meshes[0].vertices.iter().all(|v| v.uv == [0.0, 0.0]));
+        assert!(scene.images.is_empty());
     }
 
     #[test]

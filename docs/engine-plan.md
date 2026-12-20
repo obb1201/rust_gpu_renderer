@@ -49,7 +49,7 @@ A PR is verified only when its unit, live and perf boxes are all checked. Passin
 
 - **Unit** means `cargo test`, `cargo clippy` and `cargo fmt --check` pass.
 - **Live** means the real app runs through the `verify-renderer` skill (`.claude/skills/verify-renderer/`), with the scenario and the pass rule that the PR lists. Run it on both `vulkan` and `dx12`.
-- **Perf** means the bench mode from P2, in a release build. First measure the parent branch 5 times and record the median and the spread, which is the highest minus the lowest median. Then measure the PR 5 times. A PR fails when its median GPU time is higher than the parent median plus the largest of three margins: the spread, 5% of the parent median, and 2 timestamp steps (0.0021 ms). The step margin exists because the RTX 3090's timestamps move in steps of 1.024 µs, measured in P2. The teapot frame is only about 10 steps long, so without that margin one extra step would fail a PR. As a result, the teapot can only catch regressions of at least 2 steps. Perf numbers start to mean something with Sponza in P5. P1 and P2 have no perf box, because the probe does not exist before P2 lands. Use `verify.ps1 bench` for every perf box.
+- **Perf** means the bench mode from P2, in a release build. First measure the parent branch 5 times and record the median and the spread, which is the highest minus the lowest median. Then measure the PR 5 times. From P7 on, alternate the runs, parent then PR, five times each, because the GPU clock drifts over minutes and a block of parent runs followed by a block of PR runs can measure that drift instead of the change. A PR fails when its median GPU time is higher than the parent median plus the largest of three margins: the spread, 5% of the parent median, and 2 timestamp steps (0.0021 ms). The step margin exists because the RTX 3090's timestamps move in steps of 1.024 µs, measured in P2. The teapot frame is only about 10 steps long, so without that margin one extra step would fail a PR. As a result, the teapot can only catch regressions of at least 2 steps. Perf numbers start to mean something with Sponza in P5. P1 and P2 have no perf box, because the probe does not exist before P2 lands. Use `verify.ps1 bench` for every perf box.
 - A **golden image** is a saved PNG of a known-good frame in `tests/golden/`. P1 adds `verify.ps1 compare`, which reports the fraction of pixels that differ by more than 24 in any channel. Each PR says which golden images must still match, and which ones it replaces on purpose.
 
 ## P1 `capture`: render one frame to a PNG without a window
@@ -148,14 +148,25 @@ Why: glTF is the standard format for real-time 3D scenes. Its data sits in binar
 
 Why: textures carry most of a scene's detail. Mipmaps are smaller copies of a texture. The GPU picks the copy that matches the on-screen size, which removes flicker on distant surfaces.
 
-- [ ] Depends on: P5.
-- [ ] Files: `src/vertex.rs` (add `uv`), `src/gltf.rs`, `src/scene.rs` (add `images`, a `base_color_texture`, and `alpha: AlphaMode`), `src/renderer.rs`, `src/shader.wgsl`, `Cargo.toml` (add the `jpeg` feature of `image`), `tests/golden/`.
-- [ ] Change: decode PNG and JPEG images, build the mip chain on the CPU, and upload base color textures as `Rgba8UnormSrgb`. Read the glTF sampler, using repeat wrapping, trilinear filtering and 16x anisotropic filtering. Give each material one bind group. Add `enum AlphaMode { Opaque, Mask { cutoff: f32 } }`. Masked materials discard pixels below the cutoff and use a second pipeline without back-face culling. Print the scene load time.
-- [ ] Result you see: Sponza with its stone, fabric and plant textures. The leaves are cut out, not drawn as squares.
-- [ ] Unit: tests check the mip count and size for a 1024x512 image, and `AlphaMode` parsing.
-- [ ] Live: a Sponza capture from the P5 camera pose. Look at it. Textures are not stretched or upside down, and the plants have holes between the leaves. Save it as `tests/golden/sponza-textured.png`, which replaces `sponza-geometry.png`.
+- [x] Depends on: P5.
+- [x] Files: `src/vertex.rs` (add `uv`), `src/gltf.rs`, `src/scene.rs` (add `images`, a `base_color_texture`, and `alpha: AlphaMode`), `src/renderer.rs`, `src/shader.wgsl`, `Cargo.toml` (add the `jpeg` feature of `image`), `tests/golden/`.
+- [x] Change: decode PNG and JPEG images, build the mip chain on the CPU, and upload base color textures as `Rgba8UnormSrgb`. Read the glTF sampler, using repeat wrapping, trilinear filtering and 16x anisotropic filtering. Give each material one bind group. Add `enum AlphaMode { Opaque, Mask { cutoff: f32 } }`. Masked materials discard pixels below the cutoff and use a second pipeline without back-face culling. Print the scene load time.
+- [x] Result you see: Sponza with its stone, fabric and plant textures. The leaves are cut out, not drawn as squares.
+- [x] Unit: tests check the mip count and size for a 1024x512 image, and `AlphaMode` parsing.
+- [x] Live: a Sponza capture from the P5 camera pose. Look at it. Textures are not stretched or upside down, and the plants have holes between the leaves. Save it as `tests/golden/sponza-textured.png`, which replaces `sponza-geometry.png`.
 - [ ] Live, motion: in window mode, fly to the far end of the atrium. The floor does not shimmer at a distance.
-- [ ] Perf: Sponza GPU time passes the rule against P5, with a 20% allowance, because texture sampling is new work. The load time in a release build is under 5 seconds. This 5-second figure is a guess, so replace it with the first measured value plus 20%.
+- [x] Perf: Sponza GPU time passes the rule against P5, with a 20% allowance, because texture sampling is new work. The load time in a release build is under 5 seconds. This 5-second figure is a guess, so replace it with the first measured value plus 20%.
+
+  Measured 2026-12-19 at 2560x1440, golden pose, 600 frames, 5 runs per batch, parent `a3e9536` benched in a worktree in the same session:
+
+  | Batch | P5 median (spread) | Limit | P6 median (spread) | Result |
+  |---|---|---|---|---|
+  | Vulkan, batch 1 | 0.0963 (0.0133) | 0.1156 | 0.1157 (0.0102) | over by 0.0001 ms |
+  | Vulkan, interleaved pair 1 | 0.1014 (0.0041) | 0.1217 | 0.1147 (0.0061) | pass |
+  | Vulkan, interleaved pair 2 | 0.1055 (0.0016) | 0.1266 | 0.1075 (0.0102) | pass |
+  | DX12 | 0.1004 (0.0010) | 0.1205 | 0.1178 (0.0052) | pass |
+
+  Verdict: pass. In batch 1 the parent's own runs drifted from 0.1055 to 0.0922 ms, a 13% slide, close to the 10 to 17% effect being measured. The interleaved pairs cancel that drift and both pass. Load time in a release build is about 0.2 s to the `Images:` line and about 1.0 s to the first saved frame, so the new load budget is 1.2 s to the first frame. The 25 base color textures take 134.2 MB with mips. DX12 and Vulkan Sponza captures differ in 0.07% of pixels by more than 24, which is texture filtering in the drivers.
 
 ## P7 `hdr-tonemap`: HDR rendering and tone mapping
 
