@@ -26,7 +26,7 @@ Features and their exact recipes are in [features/README.md](features/README.md)
    $run = pwsh -NoProfile -File $v launch -Backend vulkan | Select-Object -Last 1
    ```
 
-   `-Backend` is `default` (wgpu picks), `vulkan`, `dx12` or `gl`. `-RustLog warn` sets `RUST_LOG` to show more wgpu logging. `-TimeoutSec` defaults to 30. `-Camera x,y,z,yaw,pitch` starts the camera at that pose (passed as `--camera`).
+   `-Backend` is `default` (wgpu picks), `vulkan`, `dx12` or `gl`. `-RustLog warn` sets `RUST_LOG` to show more wgpu logging. `-TimeoutSec` defaults to 30. `-Camera x,y,z,yaw,pitch` starts the camera at that pose (passed as `--camera`). `-ExtraArgs` adds more flags, as for `capture`; for Sponza pass one string: `-ExtraArgs '--scene assets/external/sponza/Sponza.gltf'`. The title's GPU time is higher than `bench`'s. Measured at the atrium pose on 2026-12-19: about 2.5 ms in the debug window, 0.3 to 0.8 ms in a release window, and 0.2 ms in bench. The window waits for vsync, so the GPU lowers its clock, and debug builds add wgpu checks. Compare frame times with `bench` only.
 
 **Ready** means both: stdout has `Loaded ... triangles`, and the window title contains `FPS`. The title only shows FPS after a full second of frames was drawn and presented, so this proves real rendering, not just a live process. Launch exits 1 and prints `NOT READY` if this doesn't happen in time. Then read `stdout.txt` and `stderr.txt` in the run folder.
 

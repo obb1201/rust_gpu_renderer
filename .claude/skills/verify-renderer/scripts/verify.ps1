@@ -24,7 +24,7 @@
 
   # No window: time 600 frames, 5 times, in a release build. Prints JSON, then the run folder.
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
-  # The same with 10 x 10 teapots. -ExtraArgs adds flags for the exe (capture and bench).
+  # The same with 10 x 10 teapots. -ExtraArgs adds flags for the exe (launch, capture and bench).
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5 -ExtraArgs --grid,10
 #>
 param(
@@ -403,14 +403,17 @@ switch ($Command) {
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         if ($RustLog) { $env:RUST_LOG = $RustLog }
         [VR]::NoInheritStdHandles()
-        # Start-Process refuses an empty -ArgumentList, so pass it only with -Camera.
+        # Start-Process refuses an empty -ArgumentList, so pass it only when there are flags.
         $launchArgs = @{}
-        if ($Camera) { $launchArgs.ArgumentList = @('--camera', $Camera) }
+        $exeFlags = @()
+        if ($Camera) { $exeFlags += @('--camera', $Camera) }
+        $exeFlags += Split-ExtraArgs $ExtraArgs
+        if ($exeFlags.Count -gt 0) { $launchArgs.ArgumentList = $exeFlags }
         $p = Start-Process -FilePath $Exe -WorkingDirectory $Repo -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr @launchArgs
 
         $state = [ordered]@{ pid = $p.Id; startTicks = $p.StartTime.Ticks; backend = $Backend; exe = $Exe; hwnd = 0 }
         $state | ConvertTo-Json | Set-Content (Join-Path $runDir 'state.json')
-        Write-Step $runDir "launched pid=$($p.Id) backend=$Backend camera=$Camera"
+        Write-Step $runDir "launched pid=$($p.Id) backend=$Backend args=$($exeFlags -join ' ')"
 
         # Ready = the model loaded (stdout) AND the title shows a frame rate, which only
         # happens after a full second of frames was rendered and presented.
