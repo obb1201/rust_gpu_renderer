@@ -13,10 +13,19 @@
 //! - `BindGroup`: tells the shader which buffers and textures to use. Group 0 holds
 //!   the draw data buffer and never changes. Group 1 holds one material's texture and
 //!   the sampler, so there is one group 1 per material.
-//! - `Texture`: an image on the GPU. We use one as the depth buffer, and one for each
-//!   scene image, with all its mip levels.
+//! - `Texture`: an image on the GPU. We use one as the depth buffer, one as the HDR
+//!   colour target, and one for each scene image, with all its mip levels.
 //! - `Sampler`: how the shader reads a texture: blending between pixels and mip
 //!   levels, and what happens past the edge. One sampler serves every texture.
+//!
+//! A frame runs two render passes:
+//! 1. The main pass draws the scene into the HDR texture (`Rgba16Float`, 16-bit floats
+//!    per channel). "HDR" (high dynamic range) means a colour may be brighter than 1:
+//!    a sunlit wall can be 5, a dark corner 0.01. An 8-bit texture would cut every
+//!    value above 1 off, so the next pass could no longer tell 1 from 5.
+//! 2. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
+//!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
+//!    the result into the output texture (the window's surface or the capture image).
 //!
 //! The code is split by who owns what:
 //! - `Renderer` only draws. It is given a texture view to draw into, a time and a
@@ -38,6 +47,7 @@ use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::scene::{AlphaMode, Image, Scene};
 use crate::timing::{GpuFrameTimes, GpuTimer};
+use crate::tonemap::Tone;
 use crate::vertex::Vertex;
 
 const TITLE: &str = "Rust GPU Renderer";
@@ -45,10 +55,42 @@ const TITLE: &str = "Rust GPU Renderer";
 // 32-bit float depth: one number per pixel, from 0 (near) to 1 (far).
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+// The format of the HDR texture the main pass draws into: red, green, blue and alpha,
+// each a 16-bit float ("half"). A half holds values up to 65504 with about 3 decimal
+// digits of precision at any brightness, which is plenty for colours, at half the
+// memory and bandwidth of 32-bit floats. It is linear light, not sRGB: the sRGB
+// encoding happens only once, when the tone mapping pass writes the output.
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 // The names of the render passes we time, in the order a frame runs them.
-// Today there is one pass. Its index in this list is what `pass_writes` takes.
-const PASS_NAMES: &[&str] = &["main"];
+// A pass's index in this list is what `pass_writes` takes.
+const PASS_NAMES: &[&str] = &["main", "tonemap"];
 const MAIN_PASS: usize = 0;
+const TONEMAP_PASS: usize = 1;
+
+/// The tone mapping settings as the shader reads them from its uniform buffer.
+/// Must match `ToneParams` in tonemap.wgsl: 4 + 4 + 8 = 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ToneParams {
+    exposure_ev: f32,
+    /// The curve's number, from `ToneCurve::as_u32`.
+    curve: u32,
+    /// Unused. Uniform buffers are read in blocks of 16 bytes, so we fill the block.
+    pad: [u32; 2],
+}
+
+const _: () = assert!(size_of::<ToneParams>() == 16);
+
+impl ToneParams {
+    fn new(tone: Tone) -> ToneParams {
+        ToneParams {
+            exposure_ev: tone.exposure_ev,
+            curve: tone.curve.as_u32(),
+            pad: [0; 2],
+        }
+    }
+}
 
 /// What one draw (one instance) needs, as the shader reads it from the storage buffer.
 /// Must match `DrawData` in shader.wgsl: 64 + 64 + 16 + 16 = 160 bytes, with no gaps.
@@ -192,6 +234,17 @@ pub struct Renderer {
     draw_bind_group: wgpu::BindGroup,
     // We only keep the view. The view keeps its texture alive.
     depth_view: wgpu::TextureView,
+    // The HDR texture the main pass draws into and the tone mapping pass reads.
+    hdr_view: wgpu::TextureView,
+    // The tone mapping pass: its pipeline, the layout of its bind group (kept to make
+    // a new bind group when the HDR texture is made again on resize), the bind group
+    // itself (the HDR texture and the settings buffer), and the settings buffer.
+    tonemap_pipeline: wgpu::RenderPipeline,
+    tonemap_layout: wgpu::BindGroupLayout,
+    tonemap_bind_group: wgpu::BindGroup,
+    tone_buffer: wgpu::Buffer,
+    // The settings last written to `tone_buffer`.
+    tone: Tone,
     // The size of the image we draw. The aspect ratio comes from it.
     width: u32,
     height: u32,
@@ -205,8 +258,11 @@ impl Renderer {
     /// It takes the device and queue by value: the `Renderer` becomes their owner.
     /// The scene is only borrowed (`&Scene`): its data is copied into GPU buffers,
     /// so the renderer does not need to keep it.
-    /// `format` is the color format of the textures we will draw into. The pipeline
-    /// is built for it, so `draw` must always get a view with this format.
+    /// `format` is the color format of the output textures `draw` writes into (the
+    /// window's surface or the capture image). The tone mapping pipeline is built for
+    /// it, so `draw` must always get a view with this format. The scene itself is
+    /// drawn into the renderer's own HDR texture, whatever `format` is.
+    /// The tone mapping starts at `Tone::default()`. Change it with `set_tone`.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -416,9 +472,53 @@ impl Renderer {
             })
             .collect();
 
+        // The scene pipelines draw into the HDR texture, so they are built for its format.
         let (opaque_pipeline, masked_pipeline) =
-            create_pipelines(&device, format, &draw_layout, &material_layout);
+            create_pipelines(&device, HDR_FORMAT, &draw_layout, &material_layout);
         let depth_view = create_depth_view(&device, width, height);
+        let hdr_view = create_hdr_view(&device, width, height);
+
+        // The tone mapping settings live in a small uniform buffer. A uniform buffer
+        // suits a few values that every pixel reads. We only write it when the
+        // settings change (`set_tone`), not every frame.
+        let tone = Tone::default();
+        let tone_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tone settings buffer"),
+            contents: bytemuck::bytes_of(&ToneParams::new(tone)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        // Binding 0: the HDR texture. Binding 1: the settings. Only the fragment
+        // shader reads them.
+        let tonemap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tonemap layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        // The shader reads pixels with `textureLoad`, never through a
+                        // sampler, so it doesn't need a texture that can be filtered.
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let tonemap_bind_group =
+            create_tonemap_bind_group(&device, &tonemap_layout, &hdr_view, &tone_buffer);
+        let tonemap_pipeline = create_tonemap_pipeline(&device, format, &tonemap_layout);
 
         // `then` turns `true` into `Some(timer)` and `false` into `None`.
         let timer = device
@@ -442,10 +542,36 @@ impl Renderer {
             draw_buffer,
             draw_bind_group,
             depth_view,
+            hdr_view,
+            tonemap_pipeline,
+            tonemap_layout,
+            tonemap_bind_group,
+            tone_buffer,
+            tone,
             width,
             height,
             timer,
         })
+    }
+
+    /// The current tone mapping settings.
+    pub fn tone(&self) -> Tone {
+        self.tone
+    }
+
+    /// Changes the exposure and tone curve used from the next `draw` on.
+    pub fn set_tone(&mut self, tone: Tone) {
+        // Most calls change nothing, so skip the upload then.
+        if tone == self.tone {
+            return;
+        }
+        self.tone = tone;
+        // Queued like every `write_buffer`: it lands before the next frame's draws.
+        self.queue.write_buffer(
+            &self.tone_buffer,
+            0,
+            bytemuck::bytes_of(&ToneParams::new(tone)),
+        );
     }
 
     /// True when this renderer can time the GPU (the device has timestamp queries).
@@ -470,8 +596,17 @@ impl Renderer {
         }
         self.width = width;
         self.height = height;
-        // The depth buffer must be the same size as the image, so make a new one.
+        // The depth buffer and the HDR texture must be the same size as the image, so
+        // make new ones. The tone mapping bind group points at the old HDR texture,
+        // so it needs a new one too.
         self.depth_view = create_depth_view(&self.device, width, height);
+        self.hdr_view = create_hdr_view(&self.device, width, height);
+        self.tonemap_bind_group = create_tonemap_bind_group(
+            &self.device,
+            &self.tonemap_layout,
+            &self.hdr_view,
+            &self.tone_buffer,
+        );
     }
 
     /// Draws one frame into `view`, seen from `camera`, with the scene turned to where
@@ -479,6 +614,7 @@ impl Renderer {
     ///
     /// `view` must have the format and size this renderer was set up for.
     /// The caller decides what happens to the image afterwards (show it or save it).
+    /// The scene is drawn into the HDR texture first, then tone mapped into `view`.
     pub fn draw(&mut self, view: &wgpu::TextureView, time_seconds: f32, camera: &Camera) {
         // Work out this frame's matrices for every instance and copy them all into the
         // draw buffer with one write. `write_buffer` is queued, so it happens before
@@ -501,11 +637,13 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
+                    view: &self.hdr_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Fill the screen with dark grey first.
+                        // Fill the screen with dark grey first. Clear colours are
+                        // linear, so this is the same grey as when the main pass drew
+                        // straight into the sRGB output.
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.05,
                             g: 0.05,
@@ -567,6 +705,39 @@ impl Renderer {
                     );
                 }
             }
+        }
+
+        // The tone mapping pass: one full-screen triangle that reads the HDR texture
+        // and writes every pixel of `view`. wgpu sees that the main pass wrote the HDR
+        // texture and this pass reads it, and makes the GPU finish the first before
+        // the second starts reading.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tonemap pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // Every pixel gets written, so the old contents don't matter.
+                        // Clearing tells the GPU it need not load them first.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self
+                    .timer
+                    .as_ref()
+                    .and_then(|t| t.pass_writes(TONEMAP_PASS)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.tonemap_pipeline);
+            pass.set_bind_group(0, &self.tonemap_bind_group, &[]);
+            // 3 vertices, 1 instance, and no vertex buffer: the shader makes the
+            // corners from `vertex_index`.
+            pass.draw(0..3, 0..1);
         }
 
         if let Some(timer) = &self.timer {
@@ -717,6 +888,12 @@ impl WindowRenderer {
         self.window.set_cursor_visible(!on);
     }
 
+    /// Changes the exposure and tone curve. The title shows the new curve at its next
+    /// update, within a second.
+    pub fn set_tone(&mut self, tone: Tone) {
+        self.renderer.set_tone(tone);
+    }
+
     /// Draws and shows one frame, seen from `camera`.
     pub fn render(&mut self, camera: &Camera) {
         // Pick up the GPU time of an earlier frame, if it has arrived.
@@ -787,6 +964,7 @@ impl WindowRenderer {
                 let gpu_ms = self.gpu_ms_sum / self.gpu_ms_count as f64;
                 title.push_str(&format!(" | GPU {gpu_ms:.2} ms"));
             }
+            title.push_str(&format!(" | {}", self.renderer.tone().curve.name()));
             self.window.set_title(&title);
             self.frame_count = 0;
             self.fps_timer = Instant::now();
@@ -816,6 +994,94 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Makes the HDR colour texture of the given size, and returns a view of it.
+/// RENDER_ATTACHMENT: the main pass draws into it. TEXTURE_BINDING: the tone mapping
+/// pass reads it.
+fn create_hdr_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdr texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Fills the tone mapping layout: the HDR texture (binding 0) and the settings
+/// buffer (binding 1).
+fn create_tonemap_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    hdr_view: &wgpu::TextureView,
+    tone_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("tonemap bind group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: tone_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Creates the tone mapping pipeline, which writes into textures of `format`.
+fn create_tonemap_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    tonemap_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::include_wgsl!("tonemap.wgsl"));
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("tonemap layout"),
+        bind_group_layouts: &[Some(tonemap_layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("tonemap"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            // No vertex buffers: the shader makes its 3 corners from `vertex_index`.
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        // The defaults: a triangle list with no culling. Our one triangle faces the
+        // camera anyway.
+        primitive: wgpu::PrimitiveState::default(),
+        // No depth buffer: this pass only copies pixels, it draws nothing 3D.
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// Uploads `image` as a texture with its full mip chain, and returns a view of it.

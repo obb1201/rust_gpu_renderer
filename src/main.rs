@@ -7,6 +7,7 @@ mod obj;
 mod renderer;
 mod scene;
 mod timing;
+mod tonemap;
 mod vertex;
 
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use camera::{Camera, MoveInput};
 use math::Vec3;
 use renderer::WindowRenderer;
 use scene::Scene;
+use tonemap::{Tone, ToneCurve};
 use winit::application::ApplicationHandler;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
@@ -25,7 +27,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] [--time SECONDS] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure EV]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -49,6 +51,9 @@ struct Args {
     camera: Camera,
     /// `--scene <path>`: the model or scene to draw. The teapot when not given.
     scene: SceneFile,
+    /// `--tonemap` and `--exposure`: the tone curve and exposure to start with.
+    /// Work in every mode. In the window, the T key changes the curve.
+    tone: Tone,
 }
 
 /// A scene file to load, sorted by its file type when the arguments are read. So a
@@ -99,6 +104,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut grid: Option<u32> = None;
     let mut camera = Camera::default_view();
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
+    let mut tone = Tone::default();
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -118,6 +124,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--grid" => grid = Some(parse_grid(value()?)?),
             "--camera" => camera = parse_camera(value()?)?,
             "--scene" => scene = parse_scene(value()?)?,
+            "--tonemap" => tone.curve = parse_tonemap(value()?)?,
+            "--exposure" => tone.exposure_ev = parse_exposure(value()?)?,
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -148,7 +156,27 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         grid,
         camera,
         scene,
+        tone,
     })
+}
+
+/// Reads a tone curve name: none, reinhard, aces or agx.
+fn parse_tonemap(text: &str) -> Result<ToneCurve, String> {
+    ToneCurve::parse(text).ok_or(format!(
+        "bad --tonemap '{text}', expected none, reinhard, aces or agx"
+    ))
+}
+
+/// Reads an exposure in stops like "1.5" or "-2".
+fn parse_exposure(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        // `parse` also accepts "inf" and "NaN", which would turn every pixel white,
+        // black or NaN.
+        Ok(ev) if ev.is_finite() => Ok(ev),
+        _ => Err(format!(
+            "bad --exposure '{text}', expected stops like 1.5 or -2"
+        )),
+    }
 }
 
 /// Sorts a scene path by its extension: `.gltf` or `.obj`, in any case.
@@ -358,6 +386,8 @@ struct App {
     /// A move key or the look button was released: print the camera pose after the
     /// next update, so the user can copy it into `--camera`.
     print_pose: bool,
+    /// The tone curve and exposure. The T key changes the curve.
+    tone: Tone,
 }
 
 impl App {
@@ -408,7 +438,8 @@ impl ApplicationHandler for App {
         );
 
         // `block_on` runs the async setup and waits for it to finish.
-        let renderer = pollster::block_on(WindowRenderer::new(window.clone(), &self.scene));
+        let mut renderer = pollster::block_on(WindowRenderer::new(window.clone(), &self.scene));
+        renderer.set_tone(self.tone);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
         // doesn't count that time.
@@ -430,6 +461,13 @@ impl ApplicationHandler for App {
                 // Keys with no known position (`PhysicalKey::Unidentified`) are ignored.
                 if let PhysicalKey::Code(key) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
+                    // T picks the next tone curve. A held key sends repeated presses
+                    // (`repeat`), which we skip, so one press is one step.
+                    if key == KeyCode::KeyT && pressed && !event.repeat {
+                        self.tone.curve = self.tone.curve.next();
+                        println!("Tone curve: {}", self.tone.curve.name());
+                        renderer.set_tone(self.tone);
+                    }
                     if self.controls.set_key(key, pressed) && !pressed {
                         self.print_pose = true;
                     }
@@ -494,7 +532,7 @@ fn load_scene(file: &SceneFile, grid: Option<u32>) -> Result<Scene, String> {
     Ok(scene)
 }
 
-fn run_window(scene: Scene, camera: Camera) {
+fn run_window(scene: Scene, camera: Camera, tone: Tone) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
@@ -503,12 +541,21 @@ fn run_window(scene: Scene, camera: Camera) {
         controls: Controls::new(),
         last_frame: Instant::now(),
         print_pose: false,
+        tone,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 
-fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, time: f32, camera: &Camera) {
-    match capture::capture(scene, out, width, height, time, camera) {
+fn run_capture(
+    scene: &Scene,
+    out: &Path,
+    width: u32,
+    height: u32,
+    time: f32,
+    camera: &Camera,
+    tone: Tone,
+) {
+    match capture::capture(scene, out, width, height, time, camera, tone) {
         Ok(()) => println!("Saved {} ({width}x{height}, t={time})", out.display()),
         Err(e) => {
             eprintln!("capture failed: {e}");
@@ -517,8 +564,8 @@ fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, time: f32, ca
     }
 }
 
-fn run_bench(scene: &Scene, frames: u32, width: u32, height: u32, camera: &Camera) {
-    if let Err(e) = capture::bench(scene, frames, width, height, camera) {
+fn run_bench(scene: &Scene, frames: u32, width: u32, height: u32, camera: &Camera, tone: Tone) {
+    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -535,6 +582,7 @@ fn main() {
         grid,
         camera,
         scene,
+        tone,
     } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
@@ -553,18 +601,18 @@ fn main() {
     };
 
     match mode {
-        Mode::Window => run_window(scene, camera),
+        Mode::Window => run_window(scene, camera, tone),
         Mode::Capture {
             out,
             width,
             height,
             time,
-        } => run_capture(&scene, &out, width, height, time, &camera),
+        } => run_capture(&scene, &out, width, height, time, &camera, tone),
         Mode::Bench {
             frames,
             width,
             height,
-        } => run_bench(&scene, frames, width, height, &camera),
+        } => run_bench(&scene, frames, width, height, &camera, tone),
     }
 }
 
@@ -622,6 +670,7 @@ mod tests {
                 grid: None,
                 camera: Camera::default_view(),
                 scene: teapot(),
+                tone: Tone::default(),
             })
         );
     }
@@ -635,6 +684,7 @@ mod tests {
                 grid: Some(3),
                 camera: Camera::default_view(),
                 scene: teapot(),
+                tone: Tone::default(),
             })
         );
         assert_eq!(
@@ -649,6 +699,7 @@ mod tests {
                 grid: Some(1),
                 camera: Camera::default_view(),
                 scene: teapot(),
+                tone: Tone::default(),
             })
         );
         assert_eq!(
@@ -662,6 +713,7 @@ mod tests {
                 grid: Some(32),
                 camera: Camera::default_view(),
                 scene: teapot(),
+                tone: Tone::default(),
             })
         );
     }
@@ -796,5 +848,48 @@ mod tests {
         // Angles are printed with 2 decimals in degrees.
         assert!((back.yaw - camera.yaw).abs() < 0.01f32.to_radians());
         assert!((back.pitch - camera.pitch).abs() < 0.01f32.to_radians());
+    }
+
+    #[test]
+    fn tonemap_and_exposure_set_the_start_tone_in_every_mode() {
+        let tone = |args: &[&str]| parse_all(args).map(|a| a.tone);
+        assert_eq!(
+            tone(&["--tonemap", "aces", "--exposure", "1.5"]),
+            Ok(Tone {
+                curve: ToneCurve::AcesFitted,
+                exposure_ev: 1.5
+            })
+        );
+        assert_eq!(
+            tone(&["--capture", "a.png", "--exposure", "-2", "--tonemap", "agx"]),
+            Ok(Tone {
+                curve: ToneCurve::AgX,
+                exposure_ev: -2.0
+            })
+        );
+        assert_eq!(
+            tone(&["--bench", "10", "--tonemap", "reinhard"]),
+            Ok(Tone {
+                curve: ToneCurve::Reinhard,
+                exposure_ev: 0.0
+            })
+        );
+        assert_eq!(
+            tone(&["--tonemap", "none", "--exposure", "0"]),
+            Ok(Tone::default())
+        );
+    }
+
+    #[test]
+    fn bad_tonemap_and_exposure_args_are_errors() {
+        assert!(parse(&["--tonemap"]).is_err());
+        assert!(parse(&["--tonemap", "filmic"]).is_err());
+        assert!(parse(&["--tonemap", "ACES"]).is_err());
+        assert!(parse(&["--tonemap", "--exposure", "1"]).is_err());
+        assert!(parse(&["--exposure"]).is_err());
+        assert!(parse(&["--exposure", "bright"]).is_err());
+        assert!(parse(&["--exposure", "NaN"]).is_err());
+        assert!(parse(&["--exposure", "inf"]).is_err());
+        assert!(parse(&["--exposure", "--tonemap", "agx"]).is_err());
     }
 }

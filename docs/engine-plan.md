@@ -172,13 +172,28 @@ Why: textures carry most of a scene's detail. Mipmaps are smaller copies of a te
 
 Why: real light ranges from a dim corner to the bright sun, far beyond the 0 to 1 a screen can show. The scene is drawn into a 16-bit float target, and a tone-mapping pass compresses that range for the screen. Every later lighting feature needs this.
 
-- [ ] Depends on: P6.
-- [ ] Files: `src/renderer.rs`, new `src/tonemap.wgsl`, `src/main.rs`, `tests/golden/`.
-- [ ] Change: draw the scene into an `Rgba16Float` target, then run a full-screen pass that applies exposure and a tone curve and writes to the sRGB swapchain or the capture target. Add `--exposure <EV>`. The T key cycles the tone curve through `none`, Reinhard, ACES (fitted) and AgX, and the current curve shows in the title.
-- [ ] Result you see: the same scene, with bright areas that roll off smoothly instead of clipping to flat white.
-- [ ] Unit: `cargo test` passes.
-- [ ] Live: with tone curve `none` and exposure 0, the Sponza capture matches `sponza-textured.png` with at most 0.001 changed pixels. Capture once per curve and look at all four.
-- [ ] Perf: the tone-mapping pass, timed on its own by P2's timestamps, costs at most 0.2 ms at 2560x1440. This 0.2 ms figure is a guess, so record the measured value.
+- [x] Depends on: P6.
+- [x] Files: `src/renderer.rs`, new `src/tonemap.wgsl`, `src/main.rs`, `tests/golden/`.
+- [x] Change: draw the scene into an `Rgba16Float` target, then run a full-screen pass that applies exposure and a tone curve and writes to the sRGB swapchain or the capture target. Add `--exposure <EV>`. The T key cycles the tone curve through `none`, Reinhard, ACES (fitted) and AgX, and the current curve shows in the title.
+- [x] Result you see: the same scene, with bright areas that roll off smoothly instead of clipping to flat white.
+- [x] Unit: `cargo test` passes.
+- [x] Live: with tone curve `none` and exposure 0, the Sponza capture matches `sponza-textured.png` with at most 0.001 changed pixels. Capture once per curve and look at all four.
+- [x] Perf: the tone-mapping pass, timed on its own by P2's timestamps, costs at most 0.2 ms at 2560x1440. This 0.2 ms figure is a guess, so record the measured value.
+
+  Measured 2026-12-19 at 2560x1440, Sponza golden pose, 600 frames, five alternating parent and P7 runs per backend, parent `75be47a`:
+
+  | Backend | Pass | P6 | P7 |
+  |---|---|---|---|
+  | Vulkan | main | 0.1055 ms | 0.1505 ms |
+  | Vulkan | tonemap | none | 0.0266 ms |
+  | Vulkan | whole frame | 0.1055 ms | 0.1853 ms |
+  | DX12 | main | 0.1075 ms | 0.1464 ms |
+  | DX12 | tonemap | none | 0.0256 ms |
+  | DX12 | whole frame | 0.1075 ms | 0.1741 ms |
+
+  The tonemap pass passes its budget. The main pass got about 0.04 ms slower because `Rgba16Float` writes 8 bytes per pixel instead of 4. A test with an `Rgba8Unorm` target brought the main pass back to the P6 time, which confirms the cause. `Rg11b10Ufloat` writes 4 bytes but was still at the limit, changed 98% of teapot pixels by 1 or 2 levels, and has no alpha channel. Decision: keep `Rgba16Float` and accept the cost, which is 0.25% of a 60 FPS frame. The new main-pass baseline is the P7 number.
+
+  Curve check: the scene has no light brighter than 1 yet. The brightest Sponza pixel at EV 0 is about 0.45 in linear terms. So at EV +1.5, `none` clips almost nothing. At EV +3, `none` clips 99.2% of the sunlit floor patch, while Reinhard, ACES and AgX clip 0% and keep the tile pattern. The clipping difference becomes visible at normal exposure when phase 2 adds a sun brighter than 1. Window mode, the T key and the title, waits for a free desktop.
 - [ ] Review: you pick the default curve from the four captures before merge.
 
 ## Later phases
