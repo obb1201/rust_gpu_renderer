@@ -257,7 +257,7 @@ Why: this is the biggest visible gap. Surfaces get roughness, metalness and reli
   | DX12 | default | 0.0369 (0.0031), 0.0502 | 0.0696, 0.0840 | 0.0328, 0.0317 |
 
   The PR's five main-pass runs spread by at most 0.0082 ms (DX12, golden pose). The main pass is about half the 0.8 ms budget, and cheaper than the stand-in (0.661 ms), which did more per pixel (SH9 and two more samples). The CPU frame time rose by the same amount as the GPU time (Vulkan golden 0.41 to 0.64 ms), because bench's CPU time includes waiting for the GPU.
-- [ ] Review: you look at the new goldens and at the three test models before merge.
+- [x] Review: you look at the new goldens and at the three test models before merge. Approved by the operator on 2026-12-20 from the before and after captures.
 
 ## 2.4 `depth-prepass`: shade each pixel once
 
