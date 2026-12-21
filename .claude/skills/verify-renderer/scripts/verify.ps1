@@ -19,6 +19,8 @@
   # No window: draw one frame to a PNG, then compare two PNGs.
   $run = pwsh -File verify.ps1 capture -Out a.png -Backend vulkan -Size 800x600   # prints the run folder
   pwsh -File verify.ps1 compare -A a.png -B tests/golden/teapot.png -MaxFraction 0.001
+  # Also fail above a mean FLIP of 0.02, and save FLIP's error heatmap.
+  pwsh -File verify.ps1 compare -A tests/golden/teapot.png -B a.png -MaxFlip 0.02 -Heatmap flip.png
   # The same from a chosen camera pose (x,y,z,yaw,pitch; launch and bench take -Camera too).
   pwsh -File verify.ps1 capture -Out side.png -Backend vulkan -Camera 6,1,0,-90,-10
 
@@ -47,10 +49,13 @@ param(
     # Size is passed to the exe as text, and the exe checks it.
     [string]$Out,
     [string]$Size = '800x600',
-    # compare: the two PNGs, and the largest changedFraction that still passes.
+    # compare: the two PNGs (A is FLIP's reference), the largest changedFraction and
+    # mean FLIP that still pass (no FLIP limit by default), and where to save FLIP's heatmap.
     [string]$A,
     [string]$B,
     [double]$MaxFraction = 0,
+    [double]$MaxFlip = [double]::PositiveInfinity,
+    [string]$Heatmap,
     # bench: frames measured per run (after 60 warm-up frames), and how many runs.
     # Bench also uses -Size. Locals must not be called $frames or $runs: PowerShell
     # names ignore case, so those would be these parameters.
@@ -686,8 +691,24 @@ switch ($Command) {
             # A loaded Bitmap keeps its file locked until it is disposed.
             $bmpA.Dispose(); $bmpB.Dispose()
         }
+        if ($sameSize) {
+            # FLIP (0 = same, 1 = most different) sees brightness and colour changes that
+            # changedFraction misses, such as +0.5 EV.
+            $imgcheck = Join-Path $Repo 'target/debug/imgcheck.exe'
+            if (-not (Test-Path $imgcheck)) { throw "No binary at $imgcheck. Run: verify.ps1 build" }
+            $flipArgs = @('flip', $pathA, $pathB)
+            if ($Heatmap) {
+                $heatmapPath = [IO.Path]::GetFullPath($Heatmap, (Get-Location).Path)
+                $flipArgs += '--heatmap', $heatmapPath
+            }
+            $flip = & $imgcheck @flipArgs | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "imgcheck flip failed ($LASTEXITCODE)" }
+            $report.meanFlip = $flip.mean
+            $report.p99Flip = $flip.p99
+            if ($Heatmap) { $report.heatmap = $heatmapPath }
+        }
         $report | ConvertTo-Json
-        if (-not $sameSize -or $report.changedFraction -gt $MaxFraction) { exit 1 }
+        if (-not $sameSize -or $report.changedFraction -gt $MaxFraction -or $report.meanFlip -gt $MaxFlip) { exit 1 }
     }
 
     'bench' {

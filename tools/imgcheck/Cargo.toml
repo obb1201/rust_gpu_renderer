@@ -1,0 +1,9 @@
+[package]
+name = "imgcheck"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+nv-flip = "0.1.2"
