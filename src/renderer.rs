@@ -147,11 +147,18 @@ pub struct Gpu {
 
 /// Creates the wgpu instance.
 ///
-/// `_from_env` lets you choose the backend with the WGPU_BACKEND
+/// `with_env` lets you choose the backend with the WGPU_BACKEND
 /// environment variable, for example `vulkan` or `dx12`.
 /// With no variable set, wgpu picks the best one for this platform.
+///
+/// DX12 compiles shaders with the DXC built into the exe (`static-dxc`), not
+/// FXC or a `dxcompiler.dll` next to the exe: FXC took 16 to 25 s on a
+/// loop-heavy shader that DXC compiled in 0.8 s, and the exe must need nothing
+/// installed. `WGPU_DX12_COMPILER` can still override it, for comparisons.
 pub fn create_instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::StaticDxc;
+    wgpu::Instance::new(desc.with_env())
 }
 
 /// Picks a GPU and opens a device on it. Both window mode and capture mode use this.

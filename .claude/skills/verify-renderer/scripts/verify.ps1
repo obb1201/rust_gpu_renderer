@@ -26,10 +26,14 @@
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5
   # The same with 10 x 10 teapots. -ExtraArgs adds flags for the exe (launch, capture and bench).
   pwsh -File verify.ps1 bench -Backend vulkan -Size 2560x1440 -Frames 600 -Runs 5 -ExtraArgs --grid,10
+
+  # Build the release exe and fail if it imports a DLL that a clean Windows PC may not have.
+  pwsh -File verify.ps1 imports
+  pwsh -File verify.ps1 imports -ExePath other.exe   # check another exe, without building
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -67,7 +71,9 @@ param(
     # many steps. Locals must not be called $dx, $dy or $steps.
     [int]$Dx = 0,
     [int]$Dy = 0,
-    [int]$Steps = 20
+    [int]$Steps = 20,
+    # imports: the exe to check. Without it, imports builds and checks the release exe.
+    [string]$ExePath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -273,6 +279,43 @@ public static class VR {
             if (pa[i] != pb[i] || pa[i + 1] != pb[i + 1] || pa[i + 2] != pb[i + 2] || pa[i + 3] != pb[i + 3]) exact++;
         }
         return new[] { changed, exact };
+    }
+
+    // Names of the DLLs a 64-bit PE file (exe or dll) imports: the normal import table, then
+    // the delay-load table. Both must be present at run time, so both count.
+    public static string[] PeImports(string path) {
+        var f = System.IO.File.ReadAllBytes(path);
+        int pe = BitConverter.ToInt32(f, 0x3C);
+        if (BitConverter.ToUInt32(f, pe) != 0x4550) throw new Exception(path + " is not a PE file");
+        int sections = BitConverter.ToUInt16(f, pe + 6);
+        int optSize = BitConverter.ToUInt16(f, pe + 20);
+        int opt = pe + 24;
+        if (BitConverter.ToUInt16(f, opt) != 0x20B) throw new Exception(path + " is not a 64-bit PE file");
+        int dirs = opt + 112, secTable = opt + optSize;
+        Func<uint, int> fileOffset = rva => {
+            for (int s = 0; s < sections; s++) {
+                int h = secTable + 40 * s;
+                uint va = BitConverter.ToUInt32(f, h + 12), size = Math.Max(BitConverter.ToUInt32(f, h + 8), BitConverter.ToUInt32(f, h + 16));
+                if (rva >= va && rva < va + size) return (int)(rva - va + BitConverter.ToUInt32(f, h + 20));
+            }
+            throw new Exception("RVA 0x" + rva.ToString("X") + " is in no section");
+        };
+        Func<uint, string> cString = rva => {
+            int start = fileOffset(rva), end = start;
+            while (f[end] != 0) end++;
+            return Encoding.ASCII.GetString(f, start, end - start);
+        };
+        // A newline-separated list: the assembly list above leaves out System.Collections.
+        var names = new StringBuilder();
+        // Import directory (index 1): 20-byte descriptors, name RVA at +12, ends with zeros.
+        uint imports = BitConverter.ToUInt32(f, dirs + 8 * 1);
+        if (imports != 0)
+            for (int d = fileOffset(imports); BitConverter.ToUInt32(f, d + 12) != 0; d += 20) names.Append(cString(BitConverter.ToUInt32(f, d + 12))).Append('\n');
+        // Delay-load directory (index 13): 32-byte descriptors, name RVA at +4.
+        uint delay = BitConverter.ToUInt32(f, dirs + 8 * 13);
+        if (delay != 0)
+            for (int d = fileOffset(delay); BitConverter.ToUInt32(f, d + 4) != 0; d += 32) names.Append(cString(BitConverter.ToUInt32(f, d + 4))).Append('\n');
+        return names.ToString().Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
     }
 }
 '@
@@ -699,5 +742,38 @@ switch ($Command) {
         foreach ($f in $failures) { Write-Step $runDir "FAILED $f" }
         Write-Output $runDir
         if ($failures.Count -gt 0) { exit 1 }
+    }
+
+    'imports' {
+        # The exe must run on a clean Windows PC (CLAUDE.md, "Nothing to install"), so it may
+        # import only DLLs that ship with Windows or with the GPU driver. Read-only: no run folder.
+        if ($ExePath) {
+            $target = (Resolve-Path $ExePath).Path
+        } else {
+            Push-Location $Repo
+            try { cargo build --release | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" } } finally { Pop-Location }
+            $target = Join-Path $Repo 'target/release/rust_gpu_renderer.exe'
+        }
+        # Windows system DLLs, plus the driver's vulkan-1.dll and opengl32.dll. Not on the list,
+        # on purpose: vcruntime140.dll and msvcp140.dll (the Visual C++ Redistributable) and
+        # dxcompiler.dll (the DirectX SDK), which a clean PC may not have.
+        $allowed = @(
+            'kernel32.dll', 'kernelbase.dll', 'ntdll.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll',
+            'ole32.dll', 'oleaut32.dll', 'shell32.dll', 'shlwapi.dll', 'comctl32.dll', 'comdlg32.dll',
+            'imm32.dll', 'dwmapi.dll', 'uxtheme.dll', 'propsys.dll', 'userenv.dll', 'ws2_32.dll',
+            'bcrypt.dll', 'bcryptprimitives.dll', 'crypt32.dll', 'secur32.dll', 'version.dll',
+            'winmm.dll', 'setupapi.dll', 'cfgmgr32.dll', 'hid.dll', 'dbghelp.dll', 'combase.dll',
+            'd3d12.dll', 'dxgi.dll', 'dcomp.dll', 'd3dcompiler_47.dll',
+            'vulkan-1.dll', 'opengl32.dll'
+        )
+        $dlls = @([VR]::PeImports($target) | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique)
+        $bad = @($dlls | Where-Object { $_ -notlike 'api-ms-win-*' -and $allowed -notcontains $_ })
+        [ordered]@{
+            exe        = $target
+            sizeBytes  = (Get-Item $target).Length
+            imports    = $dlls
+            disallowed = $bad
+        } | ConvertTo-Json
+        if ($bad.Count -gt 0) { exit 1 }
     }
 }
