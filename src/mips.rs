@@ -9,12 +9,13 @@
 //! screen pixel, so each read already holds the average of everything under it.
 //! A full chain costs only a third more memory (1/4 + 1/16 + ... = 1/3).
 //!
-//! Averaging must happen in linear light. Image bytes are sRGB-encoded: 128 is not
-//! half as bright as 255, it is about a fifth. Averaging the bytes directly would
-//! make distant textures too dark. So each colour is turned into linear light,
-//! averaged, and turned back into sRGB. Alpha is not a colour: it is averaged as it is.
+//! Averaging must happen in linear light. The bytes of colour images are sRGB-encoded:
+//! 128 is not half as bright as 255, it is about a fifth. Averaging the bytes directly
+//! would make distant textures too dark. So each colour is turned into linear light,
+//! averaged, and turned back into sRGB. Linear images (roughness, normals) already
+//! hold plain values, so their bytes are averaged as they are, and so is alpha.
 
-use crate::scene::Image;
+use crate::scene::{Encoding, Image};
 
 /// The size of every mip level of a `width` x `height` image, from the full size
 /// down to 1x1. Each level is half the size of the one before, rounded down, but
@@ -38,19 +39,32 @@ pub fn mip_sizes(width: u32, height: u32) -> Vec<(u32, u32)> {
 pub fn mip_chain(image: &Image) -> Vec<Image> {
     // Turning a byte into linear light needs a slow `powf`, and there are only 256
     // possible bytes, so work all of them out once.
-    let to_linear: [f32; 256] = std::array::from_fn(|byte| srgb_to_linear(byte as f32 / 255.0));
+    let (to_linear, from_linear): ([f32; 256], fn(f32) -> f32) = match image.encoding {
+        Encoding::Srgb => (
+            std::array::from_fn(|byte| srgb_to_linear(byte as f32 / 255.0)),
+            linear_to_srgb,
+        ),
+        Encoding::Linear => (std::array::from_fn(|byte| byte as f32 / 255.0), |v| v),
+    };
 
     let mut levels = vec![image.clone()];
     for (width, height) in mip_sizes(image.width, image.height).into_iter().skip(1) {
         // `levels` is never empty here, so `last` always finds a level.
         let above = levels.last().unwrap();
-        levels.push(half_size(above, width, height, &to_linear));
+        levels.push(half_size(above, width, height, &to_linear, from_linear));
     }
     levels
 }
 
-/// Makes the `width` x `height` level below `above` by averaging 2x2 blocks.
-fn half_size(above: &Image, width: u32, height: u32, to_linear: &[f32; 256]) -> Image {
+/// Makes the `width` x `height` level below `above` by averaging 2x2 blocks of
+/// colour in linear light (`to_linear` turns a byte into it, `from_linear` back).
+fn half_size(
+    above: &Image,
+    width: u32,
+    height: u32,
+    to_linear: &[f32; 256],
+    from_linear: fn(f32) -> f32,
+) -> Image {
     let mut rgba8 = Vec::with_capacity((width * height * 4) as usize);
     // The byte of channel `c` of pixel (x, y) of `above`, reusing the edge pixel
     // when x or y is past the edge.
@@ -73,7 +87,7 @@ fn half_size(above: &Image, width: u32, height: u32, to_linear: &[f32; 256]) -> 
                     .iter()
                     .map(|&(bx, by)| to_linear[byte(bx, by, c) as usize])
                     .sum();
-                rgba8.push(to_byte(linear_to_srgb(sum / 4.0)));
+                rgba8.push(to_byte(from_linear(sum / 4.0)));
             }
             // Alpha: average the values as they are.
             let sum: f32 = block.iter().map(|&(bx, by)| byte(bx, by, 3) as f32).sum();
@@ -84,6 +98,7 @@ fn half_size(above: &Image, width: u32, height: u32, to_linear: &[f32; 256]) -> 
         width,
         height,
         rgba8,
+        encoding: above.encoding,
     }
 }
 
@@ -121,6 +136,7 @@ mod tests {
             width,
             height,
             rgba8: rgba.repeat((width * height) as usize),
+            encoding: Encoding::Srgb,
         }
     }
 
@@ -176,10 +192,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn black_and_white_average_to_188_not_128() {
-        // Left column black, right column white, alpha 0 on the left and 255 on the right.
-        let image = Image {
+    /// A 2x2 image: left column black, right column white, alpha 0 on the left and
+    /// 255 on the right.
+    fn black_and_white(encoding: Encoding) -> Image {
+        Image {
             width: 2,
             height: 2,
             rgba8: [
@@ -189,8 +205,13 @@ mod tests {
                 [255, 255, 255, 255],
             ]
             .concat(),
-        };
-        let levels = mip_chain(&image);
+            encoding,
+        }
+    }
+
+    #[test]
+    fn black_and_white_average_to_188_not_128() {
+        let levels = mip_chain(&black_and_white(Encoding::Srgb));
         // sRGB 0 is no light and sRGB 255 is full light, so the average is half the
         // light: linear 0.5. sRGB bytes are not proportional to light, and half the
         // light is encoded as 1.055 * 0.5^(1/2.4) - 0.055 = 0.7354, times 255 = 187.5,
@@ -203,6 +224,15 @@ mod tests {
     }
 
     #[test]
+    fn linear_images_average_their_bytes() {
+        // A roughness or normal map holds values, not light: black and white average
+        // to the middle value, 127.5, which rounds to 128, in every channel.
+        let levels = mip_chain(&black_and_white(Encoding::Linear));
+        assert_eq!(levels[1].rgba8, vec![128, 128, 128, 128]);
+        assert_eq!(levels[1].encoding, Encoding::Linear);
+    }
+
+    #[test]
     fn an_odd_edge_reuses_the_edge_pixel() {
         // A 1x2 image: the 2x2 block of the 1x1 level reaches past the right edge,
         // so it uses the two pixels twice each. Their linear average is the result.
@@ -210,6 +240,7 @@ mod tests {
             width: 1,
             height: 2,
             rgba8: [[0, 0, 0, 255], [255, 255, 255, 255]].concat(),
+            encoding: Encoding::Srgb,
         };
         assert_eq!(mip_chain(&image)[1].rgba8, vec![188, 188, 188, 255]);
     }

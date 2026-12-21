@@ -97,6 +97,7 @@ pub fn parse(text: &str) -> Result<Scene, String> {
             // OBJ texture coordinates (`vt`) are not read, and there is no texture to
             // read with them, so every corner gets (0, 0).
             uv: [0.0, 0.0],
+            tangent: Vertex::NO_TANGENT,
         })
         .collect();
 

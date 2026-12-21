@@ -21,19 +21,28 @@ pub struct Vertex {
     /// every pixel knows where to read the texture. Values past 1 repeat the texture,
     /// which is how one small brick picture covers a whole wall.
     pub uv: [f32; 2],
+    /// The glTF tangent: xyz is the surface direction in which u grows, and w (1 or
+    /// -1) gives the bitangent as `cross(normal, xyz) * w`. A normal map needs both to
+    /// turn its directions into the mesh's space. `NO_TANGENT` when the mesh has none.
+    pub tangent: [f32; 4],
 }
 
 impl Vertex {
+    /// The tangent of meshes that have no normal map, which never read it. A unit
+    /// vector rather than zeros, so a shader that normalises it gets no NaN.
+    pub const NO_TANGENT: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
     // Tells the shader which field goes to which `@location`, and its type.
-    // Location 0 is `position` (3 floats), 1 is `normal` (3 floats), 2 is `uv` (2 floats).
-    // The macro works out each field's byte offset for us.
-    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+    // Location 0 is `position` (3 floats), 1 is `normal` (3 floats), 2 is `uv` (2 floats),
+    // 3 is `tangent` (4 floats). The macro works out each field's byte offset for us.
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x4
+    ];
 
     /// Describes how the bytes in the vertex buffer split into vertices.
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
-            // How many bytes to step forward to reach the next vertex: 8 floats = 32 bytes.
+            // How many bytes to step forward to reach the next vertex: 12 floats = 48 bytes.
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
             // Move to the next vertex for each vertex (not for each instance).
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -41,3 +50,5 @@ impl Vertex {
         }
     }
 }
+
+const _: () = assert!(size_of::<Vertex>() == 48);

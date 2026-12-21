@@ -23,7 +23,9 @@
     { "bufferView": 5, "componentType": 5121, "count": 6, "type": "SCALAR" },
     { "bufferView": 0, "componentType": 5126, "count": 5, "type": "VEC3" },
     { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
-    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" }
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 6, "componentType": 5126, "count": 4, "type": "VEC2" },
+    { "bufferView": 7, "componentType": 5126, "count": 4, "type": "VEC2" }
   ],
   "bufferViews": [
     { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
@@ -31,7 +33,9 @@
     { "buffer": 0, "byteOffset": 96, "byteLength": 12 },
     { "buffer": 0, "byteOffset": 108, "byteLength": 24 },
     { "buffer": 0, "byteOffset": 132, "byteLength": 96, "byteStride": 24 },
-    { "buffer": 0, "byteOffset": 228, "byteLength": 6 }
+    { "buffer": 0, "byteOffset": 228, "byteLength": 6 },
+    { "buffer": 0, "byteOffset": 236, "byteLength": 32 },
+    { "buffer": 0, "byteOffset": 268, "byteLength": 32 }
   ],
-  "buffers": [{ "uri": "two_triangles.bin", "byteLength": 234 }]
+  "buffers": [{ "uri": "two_triangles.bin", "byteLength": 300 }]
 }

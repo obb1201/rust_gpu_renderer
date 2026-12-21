@@ -22,8 +22,9 @@
 //! ```
 //!
 //! We read only what the renderer uses: POSITION and NORMAL (floats), TEXCOORD_0 (the
-//! texture coordinates), indices (u8, u16 or u32), triangle lists, the node tree, and
-//! each material's base colour, base colour texture and alpha mode. Anything else that
+//! texture coordinates), TANGENT, indices (u8, u16 or u32), triangle lists, the node
+//! tree, and each material's metallic-roughness factors and textures (base colour,
+//! metallic-roughness, normal, occlusion, emissive) and alpha mode. Anything else that
 //! would change the result (sparse accessors, other primitive modes, GLB files,
 //! embedded `data:` buffers or images, a second set of texture coordinates) gives a
 //! clear error instead of a wrong picture. Every read from a buffer is checked first,
@@ -34,15 +35,17 @@
 //! the file has but our structs don't are skipped.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Deserialize;
 
 use crate::math::{Mat4, Vec3};
 use crate::mips::mip_sizes;
+use crate::parallel;
 use crate::scene::{
-    AlphaMode, Image, ImageId, Instance, Material, MaterialId, Mesh, MeshId, Scene,
+    AlphaMode, Encoding, Image, ImageId, Instance, Material, MaterialId, Mesh, MeshId,
+    NormalTexture, OcclusionTexture, Scene,
 };
 use crate::vertex::Vertex;
 
@@ -195,6 +198,11 @@ struct MaterialDef {
     /// Used only with "MASK": pixels with less alpha than this are not drawn.
     #[serde(default = "half")]
     alpha_cutoff: f32,
+    normal_texture: Option<TextureInfo>,
+    occlusion_texture: Option<TextureInfo>,
+    emissive_texture: Option<TextureInfo>,
+    #[serde(default)]
+    emissive_factor: [f32; 3],
 }
 
 fn opaque() -> String {
@@ -211,10 +219,19 @@ struct PbrMetallicRoughness {
     #[serde(default = "white")]
     base_color_factor: [f32; 4],
     base_color_texture: Option<TextureInfo>,
+    #[serde(default = "one")]
+    metallic_factor: f32,
+    #[serde(default = "one")]
+    roughness_factor: f32,
+    metallic_roughness_texture: Option<TextureInfo>,
 }
 
 fn white() -> [f32; 4] {
     WHITE
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 /// A material's link to a texture.
@@ -226,6 +243,12 @@ struct TextureInfo {
     /// Which set of texture coordinates to use: 0 means TEXCOORD_0.
     #[serde(default)]
     tex_coord: u32,
+    /// Only in a `normalTexture`: scales X and Y of the sampled normal.
+    #[serde(default = "one")]
+    scale: f32,
+    /// Only in an `occlusionTexture`: how much of the occlusion to apply.
+    #[serde(default = "one")]
+    strength: f32,
 }
 
 #[derive(Deserialize)]
@@ -288,19 +311,17 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
     warn_about_samplers(&doc.samplers);
 
     // Materials keep their glTF numbers: glTF material i becomes MaterialId(i).
-    // Reading them decodes their images, which is nearly all of the time spent here.
+    // Reading them only gives each texture they use an `ImageId`; the files are
+    // decoded afterwards, all together, which is nearly all of the time spent here.
     let decode_start = Instant::now();
-    let mut images = ImageLoader {
-        ids: vec![None; doc.images.len()],
-        images: Vec::new(),
-    };
+    let mut requests = ImageRequests::default();
     let mut materials = doc
         .materials
         .iter()
         .enumerate()
-        .map(|(i, m)| read_material(&doc, m, i, folder, &mut images))
+        .map(|(i, m)| read_material(&doc, m, i, &mut requests))
         .collect::<Result<Vec<_>, _>>()?;
-    let images = images.images;
+    let images = decode_images(&doc, folder, &requests.list)?;
     if !images.is_empty() {
         // The GPU keeps every mip level: 4 bytes per pixel. MB here is 1,000,000 bytes.
         let bytes: u64 = images
@@ -317,6 +338,8 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
     }
     // Added the first time a primitive has no material, then shared by all such primitives.
     let mut default_material: Option<MaterialId> = None;
+    // How many primitives took their tangents from the file, and for how many we made them.
+    let (mut tangents_from_file, mut tangents_generated) = (0, 0);
 
     // Each glTF primitive becomes one of our meshes. `mesh_ids[m]` lists the meshes
     // made from glTF mesh `m`, so a node that uses mesh `m` can draw all of them.
@@ -335,13 +358,30 @@ fn parse(json: &str, folder: &Path) -> Result<Scene, String> {
                     MaterialId(materials.len() as u32 - 1)
                 }),
             };
-            let mesh = read_primitive(&doc, &buffers, primitive, material)
-                .map_err(|e| format!("mesh {m} primitive {p}: {e}"))?;
+            let has_normal_map = materials[material.0 as usize].normal_texture.is_some();
+            let (mesh, tangents) =
+                read_primitive(&doc, &buffers, primitive, material, has_normal_map)
+                    .map_err(|e| format!("mesh {m} primitive {p}: {e}"))?;
+            match tangents {
+                Tangents::FromFile => tangents_from_file += 1,
+                Tangents::Generated => tangents_generated += 1,
+                Tangents::None => {}
+            }
             ids.push(MeshId(meshes.len() as u32));
             meshes.push(mesh);
         }
         mesh_ids.push(ids);
     }
+    let count = |has: fn(&Material) -> bool| materials.iter().filter(|m| has(m)).count();
+    println!(
+        "Materials: {} ({} with normal maps, {} with metallic-roughness, {} with occlusion, \
+         {} emissive), tangents: {tangents_from_file} from file, {tangents_generated} generated",
+        materials.len(),
+        count(|m| m.normal_texture.is_some()),
+        count(|m| m.metallic_roughness_texture.is_some()),
+        count(|m| m.occlusion_texture.is_some()),
+        count(Material::is_emissive),
+    );
 
     let instances = place_nodes(&doc, &mesh_ids)?;
     if instances.is_empty() {
@@ -378,33 +418,56 @@ fn warn_about_samplers(samplers: &[SamplerDef]) {
     }
 }
 
-/// Decodes each glTF image the first time a material uses it, and remembers the
-/// result, so an image shared by several materials is decoded and stored once.
-struct ImageLoader {
-    /// For each glTF image, its `ImageId` once it has been decoded.
-    ids: Vec<Option<ImageId>>,
-    /// The decoded images, in the order they were first used.
-    images: Vec<Image>,
+/// The images the materials use, each one an `ImageId`. A glTF image used in both
+/// encodings (an sRGB colour and linear data) becomes two of our images.
+#[derive(Default)]
+struct ImageRequests {
+    ids: HashMap<(usize, Encoding), ImageId>,
+    /// (glTF image, encoding) for each `ImageId`, in the order materials first used them.
+    list: Vec<(usize, Encoding)>,
 }
 
-/// Turns one glTF material into ours. Decodes its texture's image if it is the
-/// first material to use it.
+/// Turns one glTF material into ours, and gives each texture it uses an `ImageId`.
 fn read_material(
     doc: &Document,
     def: &MaterialDef,
     index: usize,
-    folder: &Path,
-    loader: &mut ImageLoader,
+    requests: &mut ImageRequests,
 ) -> Result<Material, String> {
     let err = |message: String| format!("material {index}: {message}");
     let pbr = def.pbr_metallic_roughness.as_ref();
+    let mut image =
+        |info: &TextureInfo, encoding| texture_image(doc, info, encoding, requests).map_err(err);
+    // glTF says which textures hold colours (sRGB) and which hold data (linear).
     // `transpose` turns `Option<Result<..>>` into `Result<Option<..>>`, so `?` can
     // return an error while "no texture" stays `None`.
     let base_color_texture = pbr
         .and_then(|pbr| pbr.base_color_texture.as_ref())
-        .map(|info| texture_image(doc, info, folder, loader))
-        .transpose()
-        .map_err(err)?;
+        .map(|info| image(info, Encoding::Srgb))
+        .transpose()?;
+    let metallic_roughness_texture = pbr
+        .and_then(|pbr| pbr.metallic_roughness_texture.as_ref())
+        .map(|info| image(info, Encoding::Linear))
+        .transpose()?;
+    let normal_texture = match &def.normal_texture {
+        Some(info) => Some(NormalTexture {
+            image: image(info, Encoding::Linear)?,
+            scale: info.scale,
+        }),
+        None => None,
+    };
+    let occlusion_texture = match &def.occlusion_texture {
+        Some(info) => Some(OcclusionTexture {
+            image: image(info, Encoding::Linear)?,
+            strength: info.strength,
+        }),
+        None => None,
+    };
+    let emissive_texture = def
+        .emissive_texture
+        .as_ref()
+        .map(|info| image(info, Encoding::Srgb))
+        .transpose()?;
     let alpha = match def.alpha_mode.as_str() {
         "OPAQUE" => AlphaMode::Opaque,
         "MASK" => AlphaMode::Mask {
@@ -421,17 +484,24 @@ fn read_material(
     Ok(Material {
         base_color: pbr.map_or(WHITE, |pbr| pbr.base_color_factor),
         base_color_texture,
+        metallic_factor: pbr.map_or(1.0, |pbr| pbr.metallic_factor),
+        roughness_factor: pbr.map_or(1.0, |pbr| pbr.roughness_factor),
+        metallic_roughness_texture,
+        normal_texture,
+        occlusion_texture,
+        emissive_texture,
+        emissive_factor: def.emissive_factor,
         alpha,
     })
 }
 
-/// Follows a material's texture link to its image (`textures[i].source`) and returns
-/// the decoded image's id, decoding it if no material has used it yet.
+/// Follows a material's texture link to its image (`textures[i].source`), checks that
+/// the image is a file we can read, and returns its id in `encoding`.
 fn texture_image(
     doc: &Document,
     info: &TextureInfo,
-    folder: &Path,
-    loader: &mut ImageLoader,
+    encoding: Encoding,
+    requests: &mut ImageRequests,
 ) -> Result<ImageId, String> {
     if info.tex_coord != 0 {
         return Err(format!(
@@ -447,15 +517,11 @@ fn texture_image(
         "texture {} has no source image; textures that only an extension gives are not supported",
         info.index
     ))?;
-    let slot = loader
-        .ids
+    let image = doc
+        .images
         .get(source)
         .ok_or(format!("texture {}: no image {source}", info.index))?;
-    if let Some(id) = *slot {
-        return Ok(id);
-    }
-
-    let uri = doc.images[source].uri.as_deref().ok_or(format!(
+    let uri = image.uri.as_deref().ok_or(format!(
         "image {source} has no uri; images inside a buffer view are not supported"
     ))?;
     if uri.starts_with("data:") {
@@ -463,17 +529,67 @@ fn texture_image(
             "image {source}: embedded data: URIs are not supported, only image files"
         ));
     }
-    let image = decode_image(&folder.join(uri))?;
-    let id = ImageId(loader.images.len() as u32);
-    loader.images.push(image);
-    loader.ids[source] = Some(id);
+    let next = ImageId(requests.list.len() as u32);
+    let id = *requests.ids.entry((source, encoding)).or_insert(next);
+    if id == next {
+        requests.list.push((source, encoding));
+    }
     Ok(id)
+}
+
+/// Decodes the image files that `list` names, each file once, on all CPU cores, and
+/// returns one `Image` per item of `list`.
+fn decode_images(
+    doc: &Document,
+    folder: &Path,
+    list: &[(usize, Encoding)],
+) -> Result<Vec<Image>, String> {
+    // Each glTF image once, in the order of first use. `texture_image` checked the uris.
+    let mut sources: Vec<usize> = Vec::new();
+    for &(source, _) in list {
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+    }
+    let paths: Vec<PathBuf> = sources
+        .iter()
+        .map(|&s| folder.join(doc.images[s].uri.as_deref().unwrap_or_default()))
+        .collect();
+
+    // Decoding is nearly all of the load time, and each file is independent.
+    let decoded = parallel::map(&paths, |path| decode_image(path));
+    // The first file that failed, in file order, so the error is the same every run.
+    let mut decoded = decoded
+        .into_iter()
+        .map(|result| result.map(Some))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(list
+        .iter()
+        .enumerate()
+        .map(|(k, &(source, encoding))| {
+            let i = sources.iter().position(|&s| s == source).unwrap();
+            // A file used in both encodings is copied for its first use, moved for its last.
+            let used_again = list[k + 1..].iter().any(|&(s, _)| s == source);
+            let rgba = if used_again {
+                decoded[i].clone()
+            } else {
+                decoded[i].take()
+            }
+            .unwrap();
+            Image {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba8: rgba.into_raw(),
+                encoding,
+            }
+        })
+        .collect())
 }
 
 /// Reads a PNG or JPEG file and turns it into 4 bytes per pixel (RGBA), whatever the
 /// file stores (grey, RGB without alpha, 16 bits per channel, ...). The `image`
-/// crate does the decoding. The bytes stay sRGB-encoded, as they are in the file.
-fn decode_image(path: &Path) -> Result<Image, String> {
+/// crate does the decoding. The bytes stay as they are in the file.
+fn decode_image(path: &Path) -> Result<image::RgbaImage, String> {
     let fail = |e: String| format!("can't decode image {}: {e}", path.display());
     // `with_guessed_format` looks at the file's first bytes, so a JPEG named `.png`
     // still decodes.
@@ -482,12 +598,7 @@ fn decode_image(path: &Path) -> Result<Image, String> {
         .map_err(|e| fail(e.to_string()))?
         .decode()
         .map_err(|e| fail(e.to_string()))?;
-    let rgba = decoded.into_rgba8();
-    Ok(Image {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba8: rgba.into_raw(),
-    })
+    Ok(decoded.into_rgba8())
 }
 
 /// Reads one buffer's file. Only plain relative file names are supported.
@@ -516,13 +627,25 @@ fn load_buffer(buffer: &Buffer, index: usize, folder: &Path) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
-/// Turns one glTF primitive into a mesh: reads its positions, normals and indices.
+/// Where a mesh's tangents came from.
+enum Tangents {
+    FromFile,
+    /// Made with MikkTSpace, because the material has a normal map and the file has no tangents.
+    Generated,
+    /// Neither: every vertex has `Vertex::NO_TANGENT`.
+    None,
+}
+
+/// Turns one glTF primitive into a mesh: reads its positions, normals, texture
+/// coordinates, tangents and indices. `has_normal_map` says whether its material has
+/// one, which needs tangents: without TANGENT in the file they are generated.
 fn read_primitive(
     doc: &Document,
     buffers: &[Vec<u8>],
     primitive: &Primitive,
     material: MaterialId,
-) -> Result<Mesh, String> {
+    has_normal_map: bool,
+) -> Result<(Mesh, Tangents), String> {
     if primitive.mode != TRIANGLES {
         return Err(format!(
             "mode {} is not supported, only 4 (triangles)",
@@ -536,10 +659,10 @@ fn read_primitive(
             .copied()
             .ok_or(format!("has no {name} attribute"))
     };
-    let positions = read_vec3s(doc, buffers, attribute("POSITION")?)?;
+    let positions = read_floats::<3>(doc, buffers, attribute("POSITION")?)?;
     // We could work out normals ourselves, as `obj.rs` does, but glTF exporters
     // nearly always write them. Asking for them keeps this reader small.
-    let normals = read_vec3s(doc, buffers, attribute("NORMAL")?)?;
+    let normals = read_floats::<3>(doc, buffers, attribute("NORMAL")?)?;
     if normals.len() != positions.len() {
         return Err(format!(
             "has {} positions but {} normals",
@@ -558,6 +681,19 @@ fn read_primitive(
             "has {} positions but {} texture coordinates",
             positions.len(),
             uvs.len()
+        ));
+    }
+    let file_tangents = match primitive.attributes.get("TANGENT") {
+        Some(&accessor) => Some(read_floats::<4>(doc, buffers, accessor)?),
+        None => None,
+    };
+    if let Some(tangents) = &file_tangents
+        && tangents.len() != positions.len()
+    {
+        return Err(format!(
+            "has {} positions but {} tangents",
+            positions.len(),
+            tangents.len()
         ));
     }
 
@@ -580,18 +716,83 @@ fn read_primitive(
         ));
     }
 
-    let vertices = (0..positions.len())
+    let vertices: Vec<Vertex> = (0..positions.len())
         .map(|i| Vertex {
             position: positions[i],
             normal: normals[i],
             uv: uvs[i],
+            tangent: file_tangents.as_ref().map_or(Vertex::NO_TANGENT, |t| t[i]),
         })
         .collect();
-    Ok(Mesh {
+    let (vertices, indices, tangents) = if file_tangents.is_some() {
+        (vertices, indices, Tangents::FromFile)
+    } else if !has_normal_map {
+        (vertices, indices, Tangents::None)
+    } else if let Some((vertices, indices)) = generate_tangents(&vertices, &indices) {
+        (vertices, indices, Tangents::Generated)
+    } else {
+        eprintln!("warning: MikkTSpace could not make tangents; the normal map will be wrong");
+        (vertices, indices, Tangents::None)
+    };
+    let mesh = Mesh {
         vertices,
         indices,
         material,
-    })
+    };
+    Ok((mesh, tangents))
+}
+
+/// Makes MikkTSpace tangents, the ones glTF asks for when a file has none, so a
+/// normal map baked against them looks right.
+///
+/// MikkTSpace gives every triangle corner its own tangent, and corners that share a
+/// vertex can need different ones (at a UV seam or where a texture is mirrored). So
+/// the mesh is first split into one vertex per corner, and corners that came out
+/// exactly the same are merged again afterwards. Returns `None` if MikkTSpace fails.
+fn generate_tangents(vertices: &[Vertex], indices: &[u32]) -> Option<(Vec<Vertex>, Vec<u32>)> {
+    struct Corners(Vec<Vertex>);
+    impl mikktspace::Geometry for Corners {
+        fn num_faces(&self) -> usize {
+            self.0.len() / 3
+        }
+        fn num_vertices_of_face(&self, _face: usize) -> usize {
+            3
+        }
+        fn position(&self, face: usize, vert: usize) -> [f32; 3] {
+            self.0[face * 3 + vert].position
+        }
+        fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
+            self.0[face * 3 + vert].normal
+        }
+        // MikkTSpace puts the UV origin at the bottom-left, glTF at the top-left. With
+        // v as it is, every w would come out with the wrong sign.
+        fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
+            let [u, v] = self.0[face * 3 + vert].uv;
+            [u, 1.0 - v]
+        }
+        fn set_tangent_encoded(&mut self, tangent: [f32; 4], face: usize, vert: usize) {
+            self.0[face * 3 + vert].tangent = tangent;
+        }
+    }
+
+    let mut corners = Corners(indices.iter().map(|&i| vertices[i as usize]).collect());
+    if !mikktspace::generate_tangents(&mut corners) {
+        return None;
+    }
+    // Merge corners whose bytes are identical. The triangles keep their corner order.
+    let mut merged: Vec<Vertex> = Vec::new();
+    let mut ids: HashMap<[u32; 12], u32> = HashMap::new();
+    let indices = corners
+        .0
+        .iter()
+        .map(|corner| {
+            *ids.entry(bytemuck::cast(*corner)).or_insert_with(|| {
+                merged.push(*corner);
+                merged.len() as u32 - 1
+            })
+        })
+        .collect();
+    Some((merged, indices))
 }
 
 /// Where an accessor's items sit, after `accessor_data` checked that all of them are
@@ -615,8 +816,8 @@ impl<'a> AccessorData<'a> {
     }
 }
 
-/// Finds accessor `index`, checks that it has the `kind` we expect ("SCALAR", "VEC2" or
-/// "VEC3"), and checks that every item it describes lies inside its buffer view,
+/// Finds accessor `index`, checks that it has the `kind` we expect ("SCALAR", "VEC2",
+/// "VEC3" or "VEC4"), and checks that every item it describes lies inside its buffer view,
 /// and the view inside its buffer.
 fn accessor_data<'a>(
     doc: &Document,
@@ -639,6 +840,7 @@ fn accessor_data<'a>(
         "SCALAR" => 1,
         "VEC2" => 2,
         "VEC3" => 3,
+        "VEC4" => 4,
         _ => return Err(err(format!("type {} is not supported", accessor.kind))),
     };
     let component_size = match accessor.component_type {
@@ -702,9 +904,15 @@ fn accessor_data<'a>(
     })
 }
 
-/// Reads an accessor of float VEC3 items, like POSITION or NORMAL.
-fn read_vec3s(doc: &Document, buffers: &[Vec<u8>], index: usize) -> Result<Vec<[f32; 3]>, String> {
-    let data = accessor_data(doc, buffers, index, "VEC3")?;
+/// Reads an accessor of float vectors with `N` parts: VEC3 for POSITION and NORMAL,
+/// VEC4 for TANGENT.
+fn read_floats<const N: usize>(
+    doc: &Document,
+    buffers: &[Vec<u8>],
+    index: usize,
+) -> Result<Vec<[f32; N]>, String> {
+    let kind = ["SCALAR", "VEC2", "VEC3", "VEC4"][N - 1];
+    let data = accessor_data(doc, buffers, index, kind)?;
     if data.component_type != FLOAT {
         return Err(format!(
             "accessor {index}: componentType {} is not supported, only floats ({FLOAT})",
@@ -714,7 +922,7 @@ fn read_vec3s(doc: &Document, buffers: &[Vec<u8>], index: usize) -> Result<Vec<[
     Ok((0..data.count)
         .map(|i| {
             let item = data.item(i);
-            [f32_at(item, 0), f32_at(item, 4), f32_at(item, 8)]
+            std::array::from_fn(|c| f32_at(item, 4 * c))
         })
         .collect())
 }
@@ -848,8 +1056,9 @@ mod tests {
     use serde_json::{Value, json};
     use std::path::PathBuf;
 
-    // The fixture `tests/data/two_triangles.gltf` uses `two_triangles.bin` (234 bytes,
-    // little-endian), written once with a few lines of PowerShell (`BinaryWriter`).
+    // The fixture `tests/data/two_triangles.gltf` uses `two_triangles.bin` (300 bytes,
+    // little-endian), written with a few lines of PowerShell (`BinaryWriter`), and views
+    // 6 and 7 appended later with Perl (`pack`).
     // Its buffer views:
     //   0: bytes   0..48   4 positions, VEC3 float: (0,0,0) (1,0,0) (1,1,0) (0,1,0)
     //   1: bytes  48..96   4 normals, all (0,0,1)
@@ -858,10 +1067,15 @@ mod tests {
     //   4: bytes 132..228  4 interleaved vertices, byteStride 24: a position
     //                      (0,0,0) (2,0,0) (2,2,0) (0,2,0), then the normal (0,0,1)
     //   5: bytes 228..234  6 u8 indices: 0 1 2 0 2 3
+    //      bytes 234..236  padding, so the floats below start at a multiple of 4
+    //   6: bytes 236..268  4 UVs, VEC2 float: (0,1) (1,1) (1,0) (0,0), the usual mapping:
+    //                      u grows along +x, and the image's top row is at y = 1
+    //   7: bytes 268..300  4 UVs: (0,0) (1,0) (1,1) (0,1), the image upside down
     // Accessors: 0 positions, 1 normals, 2 u16 indices, 3 u32 indices,
     // 4 interleaved positions, 5 interleaved normals, 6 u8 indices,
     // 7 a broken one: 5 positions in view 0, which only holds 4,
     // 8 and 9: the first 3 positions and the first 3 normals (one triangle, no indices).
+    // 10 and 11: the UVs of views 6 and 7.
     // The two triangles make a unit square facing +z, counter-clockwise seen from +z.
 
     fn data_folder() -> PathBuf {
@@ -917,7 +1131,10 @@ mod tests {
         assert_eq!(mesh.material, MaterialId(0));
         assert_eq!(
             scene.materials,
-            vec![Material::plain([0.5, 0.25, 1.0, 1.0])]
+            vec![Material {
+                metallic_factor: 0.0,
+                ..Material::plain([0.5, 0.25, 1.0, 1.0])
+            }]
         );
         // The node's translation (1, 2, 3) is the instance's transform.
         assert_eq!(
@@ -1121,6 +1338,7 @@ mod tests {
         assert_eq!(scene.images.len(), 1);
         let image = &scene.images[0];
         assert_eq!((image.width, image.height), (2, 2));
+        assert_eq!(image.encoding, Encoding::Srgb);
         #[rustfmt::skip]
         assert_eq!(image.rgba8, vec![
             255, 0, 0, 255,    0, 255, 0, 255,
@@ -1130,14 +1348,14 @@ mod tests {
             scene.materials,
             vec![
                 Material {
-                    base_color: [0.5, 0.25, 1.0, 1.0],
                     base_color_texture: Some(ImageId(0)),
-                    alpha: AlphaMode::Opaque,
+                    metallic_factor: 0.0,
+                    ..Material::plain([0.5, 0.25, 1.0, 1.0])
                 },
                 Material {
-                    base_color: WHITE,
                     base_color_texture: Some(ImageId(0)),
                     alpha: AlphaMode::Mask { cutoff: 0.3 },
+                    ..Material::plain(WHITE)
                 },
             ]
         );
@@ -1248,5 +1466,182 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("appears twice"), "{err}");
+    }
+
+    // `metal_rough.png` in `tests/data` is 2x2 pixels, written once with PowerShell
+    // (`System.Drawing`). Red is 0 everywhere. Green (roughness) is 64, 128 on the top
+    // row and 192, 255 on the bottom row; blue (metalness) is 0, 255, then 0, 255.
+
+    #[test]
+    fn green_is_roughness_and_blue_is_metalness() {
+        let mut doc = fixture();
+        doc["images"] = json!([{ "uri": "metal_rough.png" }]);
+        doc["textures"] = json!([{ "source": 0 }]);
+        doc["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] =
+            json!({ "index": 0 });
+        doc["materials"][0]["pbrMetallicRoughness"]["roughnessFactor"] = json!(0.5);
+        let scene = parse(&doc.to_string(), &data_folder()).unwrap();
+        let material = &scene.materials[0];
+        assert_eq!(material.metallic_roughness_texture, Some(ImageId(0)));
+        // The fixture sets metallicFactor to 0; roughnessFactor is the 0.5 set above.
+        assert_eq!(
+            (material.metallic_factor, material.roughness_factor),
+            (0.0, 0.5)
+        );
+        // Data, not colour: the bytes are the values, read without the sRGB curve.
+        let image = &scene.images[0];
+        assert_eq!(image.encoding, Encoding::Linear);
+        let channel = |c: usize| image.rgba8.chunks(4).map(|p| p[c]).collect::<Vec<_>>();
+        assert_eq!(channel(1), vec![64, 128, 192, 255], "roughness");
+        assert_eq!(channel(2), vec![0, 255, 0, 255], "metalness");
+    }
+
+    #[test]
+    fn every_material_texture_is_read_with_its_encoding() {
+        // One file for all five textures: as colour (base colour, emissive) it is sRGB,
+        // as data (metallic-roughness, normal, occlusion) linear, so it becomes two images.
+        let mut doc = textured_fixture("checker.png");
+        let material = &mut doc["materials"][0];
+        material["pbrMetallicRoughness"]["metallicRoughnessTexture"] = json!({ "index": 0 });
+        material["normalTexture"] = json!({ "index": 0, "scale": 0.8 });
+        material["occlusionTexture"] = json!({ "index": 0, "strength": 0.6 });
+        material["emissiveTexture"] = json!({ "index": 0 });
+        material["emissiveFactor"] = json!([1.0, 0.5, 0.0]);
+        let scene = parse(&doc.to_string(), &data_folder()).unwrap();
+        assert_eq!(
+            scene.materials[0],
+            Material {
+                base_color: [0.5, 0.25, 1.0, 1.0],
+                base_color_texture: Some(ImageId(0)),
+                metallic_factor: 0.0,
+                roughness_factor: 1.0,
+                metallic_roughness_texture: Some(ImageId(1)),
+                normal_texture: Some(NormalTexture {
+                    image: ImageId(1),
+                    scale: 0.8
+                }),
+                occlusion_texture: Some(OcclusionTexture {
+                    image: ImageId(1),
+                    strength: 0.6
+                }),
+                emissive_texture: Some(ImageId(0)),
+                emissive_factor: [1.0, 0.5, 0.0],
+                alpha: AlphaMode::Opaque,
+            }
+        );
+        assert!(scene.materials[0].is_emissive());
+        assert_eq!(scene.images.len(), 2);
+        assert_eq!(scene.images[0].encoding, Encoding::Srgb);
+        assert_eq!(scene.images[1].encoding, Encoding::Linear);
+        assert_eq!(scene.images[0].rgba8, scene.images[1].rgba8);
+    }
+
+    #[test]
+    fn missing_factors_take_gltf_defaults() {
+        let mut doc = fixture();
+        doc["materials"][0] = json!({});
+        let material = parse(&doc.to_string(), &data_folder()).unwrap().materials[0];
+        assert_eq!(material, Material::plain(WHITE));
+        assert_eq!(
+            (material.metallic_factor, material.roughness_factor),
+            (1.0, 1.0)
+        );
+        assert!(!material.is_emissive());
+    }
+
+    /// The fixture's square, textured with TEXCOORD_0 from `uv_accessor`, with a
+    /// material that has a normal map, and no tangents in the file.
+    fn square_with_normal_map(uv_accessor: usize) -> Mesh {
+        let mut doc = textured_fixture("checker.png");
+        doc["materials"][0]["normalTexture"] = json!({ "index": 0 });
+        doc["meshes"] = json!([{ "primitives": [{
+            "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": uv_accessor },
+            "indices": 2,
+            "material": 0
+        }] }]);
+        let mut scene = parse(&doc.to_string(), &data_folder()).unwrap();
+        scene.meshes.remove(0)
+    }
+
+    /// The position of every triangle corner, in order.
+    fn corner_positions(mesh: &Mesh) -> Vec<[f32; 3]> {
+        let positions = positions(mesh);
+        mesh.indices
+            .iter()
+            .map(|&i| positions[i as usize])
+            .collect()
+    }
+
+    fn assert_tangents(mesh: &Mesh, expected: [f32; 4]) {
+        for v in &mesh.vertices {
+            let off = (0..4)
+                .map(|c| (v.tangent[c] - expected[c]).abs())
+                .fold(0.0, f32::max);
+            assert!(off < 1e-5, "tangent {:?}, expected {expected:?}", v.tangent);
+        }
+    }
+
+    #[test]
+    fn generated_tangents_point_along_u_with_w_1() {
+        let mesh = square_with_normal_map(10);
+        // u grows along +x. The image's up (decreasing v) is +y, which is
+        // cross(normal, tangent) = cross(+z, +x), so w is 1.
+        assert_tangents(&mesh, [1.0, 0.0, 0.0, 1.0]);
+        // Splitting into corners and merging again gives back the same square.
+        assert_eq!(mesh.vertices.len(), 4);
+        assert_eq!(
+            corner_positions(&mesh),
+            corner_positions(
+                &parse_primitive(json!({
+                    "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2
+                }))
+                .unwrap()
+                .meshes[0]
+            )
+        );
+    }
+
+    #[test]
+    fn generated_tangents_of_a_flipped_v_axis_have_w_minus_1() {
+        // The image is upside down on the square: its up is -y, so w is -1.
+        assert_tangents(&square_with_normal_map(11), [1.0, 0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn tangents_in_the_file_are_used_as_they_are() {
+        // Three vertices (accessors 8 and 9) and, as tangents, view 1's 12 floats read
+        // as 3 VEC4s: (0,0,1,0) (0,1,0,0) (1,0,0,1). Odd tangents, but they are the
+        // file's, so they are kept even though the material has a normal map.
+        let mut doc = textured_fixture("checker.png");
+        doc["materials"][0]["normalTexture"] = json!({ "index": 0 });
+        let accessors = doc["accessors"].as_array_mut().unwrap();
+        accessors
+            .push(json!({ "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC4" }));
+        let tangent_accessor = accessors.len() - 1;
+        doc["meshes"] = json!([{ "primitives": [{
+            "attributes": { "POSITION": 8, "NORMAL": 9, "TANGENT": tangent_accessor },
+            "material": 0
+        }] }]);
+        let scene = parse(&doc.to_string(), &data_folder()).unwrap();
+        let tangents: Vec<[f32; 4]> = scene.meshes[0].vertices.iter().map(|v| v.tangent).collect();
+        assert_eq!(
+            tangents,
+            vec![
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_normal_map_no_tangents_are_made() {
+        let scene = load(&data_folder().join("two_triangles.gltf")).unwrap();
+        assert!(
+            scene.meshes[0]
+                .vertices
+                .iter()
+                .all(|v| v.tangent == Vertex::NO_TANGENT)
+        );
     }
 }
