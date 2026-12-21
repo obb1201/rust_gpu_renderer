@@ -4,6 +4,7 @@ mod gltf;
 mod math;
 mod mips;
 mod obj;
+mod parallel;
 mod renderer;
 mod scene;
 mod timing;

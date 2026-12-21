@@ -2,12 +2,13 @@
 //!
 //! A scene has four lists:
 //! - `meshes`: shapes (corners and triangles). Each one is stored once.
-//! - `materials`: how a surface looks: a colour, an optional texture, and whether
-//!   it has see-through holes (alpha masking).
+//! - `materials`: how a surface looks, in glTF's metallic-roughness model: base
+//!   colour, metalness, roughness, normal map, occlusion, emission, each a factor
+//!   and an optional texture, and whether it has see-through holes (alpha masking).
 //! - `instances`: "draw this mesh here". Many instances can share one mesh, so a
 //!   hundred copies of a teapot cost one copy of its vertices.
 //! - `images`: decoded pictures that materials use as textures. Several materials
-//!   can share one image, so each is stored (and later uploaded) once.
+//!   can share one image, so each is stored (and later uploaded) once per encoding.
 //!
 //! Meshes, materials and images are referred to by their position in their list,
 //! wrapped in `MeshId`, `MaterialId` and `ImageId`. A plain `u32` would work too,
@@ -41,12 +42,8 @@ pub struct Scene {
 }
 
 /// A decoded picture: `width` x `height` pixels, row by row from the top-left corner,
-/// 4 bytes per pixel (red, green, blue, alpha).
-///
-/// The colour bytes are sRGB-encoded, as they were in the PNG or JPEG file: the
-/// numbers follow how bright things look to us, not how much light there is. The
-/// renderer uploads them in an sRGB texture format, so the GPU turns them back into
-/// linear light when the shader reads them. Alpha is always linear.
+/// 4 bytes per pixel (red, green, blue, alpha), as they were in the PNG or JPEG file.
+/// `encoding` says what the bytes mean.
 ///
 /// Only the full-size picture is stored. Its smaller copies (mipmaps) are made from
 /// it when it is uploaded, see `mips.rs`.
@@ -55,13 +52,32 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba8: Vec<u8>,
+    pub encoding: Encoding,
+}
+
+/// What the red, green and blue bytes of an image mean. Alpha is always linear.
+///
+/// glTF fixes it by the texture's use, not by the file: base colour and emissive
+/// textures are sRGB, all others linear. A file used both ways becomes two `Image`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// Colours: the numbers follow how bright things look to us, not how much light
+    /// there is. The renderer uploads them in an sRGB texture format, so the GPU turns
+    /// them back into linear light when the shader reads them.
+    Srgb,
+    /// Data, such as roughness or a normal direction: byte / 255 is the value.
+    Linear,
 }
 
 // A hand-written `Debug`, because the derived one would print every byte of the
 // pixels: millions of numbers for one Sponza texture.
 impl std::fmt::Debug for Image {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Image({}x{})", self.width, self.height)
+        write!(
+            f,
+            "Image({}x{} {:?})",
+            self.width, self.height, self.encoding
+        )
     }
 }
 
@@ -82,9 +98,39 @@ pub struct Material {
     /// With a texture, each texture pixel is multiplied by this colour.
     pub base_color: [f32; 4],
     /// The picture painted on the surface, if any. Without one, the surface has the
-    /// plain `base_color`.
+    /// plain `base_color`. An sRGB image.
     pub base_color_texture: Option<ImageId>,
+    /// From 0 (not metal) to 1 (metal). Multiplies the texture's blue channel.
+    pub metallic_factor: f32,
+    /// From 0 (mirror-smooth) to 1 (fully rough). Multiplies the texture's green channel.
+    pub roughness_factor: f32,
+    /// Green is roughness and blue is metalness; red is unused. A linear image.
+    pub metallic_roughness_texture: Option<ImageId>,
+    pub normal_texture: Option<NormalTexture>,
+    pub occlusion_texture: Option<OcclusionTexture>,
+    /// Light the surface gives off, in linear colour. An sRGB image, multiplied by
+    /// `emissive_factor`.
+    pub emissive_texture: Option<ImageId>,
+    pub emissive_factor: [f32; 3],
     pub alpha: AlphaMode,
+}
+
+/// A tangent-space normal map: red, green and blue hold X, Y (up in the image) and Z
+/// of the surface direction, each mapped from -1..1 to 0..1. A linear image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NormalTexture {
+    pub image: ImageId,
+    /// Scales X and Y of the sampled normal, which deepens or flattens the relief.
+    pub scale: f32,
+}
+
+/// How much ambient light reaches each point, in the red channel (0 none, 1 all).
+/// A linear image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OcclusionTexture {
+    pub image: ImageId,
+    /// Blends from no occlusion (0) to the full texture value (1).
+    pub strength: f32,
 }
 
 /// Whether a material can have see-through holes.
@@ -103,13 +149,27 @@ pub enum AlphaMode {
 }
 
 impl Material {
-    /// A solid material of one colour, with no texture.
+    /// A solid material of one colour, with no texture, and glTF's defaults for the
+    /// rest: fully metal and fully rough (both factors 1), no emission.
     pub fn plain(base_color: [f32; 4]) -> Material {
         Material {
             base_color,
             base_color_texture: None,
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+            emissive_factor: [0.0; 3],
             alpha: AlphaMode::Opaque,
         }
+    }
+
+    /// Whether the surface gives off light: glTF's emission is the factor times the
+    /// texture, so a zero factor means none, with or without a texture.
+    pub fn is_emissive(&self) -> bool {
+        self.emissive_factor != [0.0; 3]
     }
 }
 
@@ -196,6 +256,7 @@ mod tests {
             position: [x, y, z],
             normal: [0.0, 0.0, 1.0],
             uv: [0.0, 0.0],
+            tangent: Vertex::NO_TANGENT,
         };
         Scene {
             meshes: vec![Mesh {

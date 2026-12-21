@@ -45,7 +45,8 @@ use winit::window::{CursorGrabMode, Window};
 use crate::camera::Camera;
 use crate::math::Mat4;
 use crate::mips::mip_chain;
-use crate::scene::{AlphaMode, Image, Scene};
+use crate::parallel;
+use crate::scene::{AlphaMode, Encoding, Image, Scene};
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::tonemap::Tone;
 use crate::vertex::Vertex;
@@ -234,6 +235,9 @@ pub struct Renderer {
     masked_order: Vec<usize>,
     // Bind group 1 for each scene material: its base colour texture and the sampler.
     material_bind_groups: Vec<wgpu::BindGroup>,
+    // Every scene texture, in `Scene::images` order. The bind groups above keep the
+    // base colour ones alive; this keeps the rest until the shader reads them.
+    _image_views: Vec<wgpu::TextureView>,
     // Moves and scales the whole scene so it sits at the origin and fits the view.
     fit_model: Mat4,
     // One `DrawData` per item, rewritten every frame.
@@ -394,18 +398,20 @@ impl Renderer {
         });
 
         // Upload every scene image as a texture with all its mip levels, and keep a
-        // view of each. Materials without a texture use a 1x1 white texture: the
-        // shader multiplies the texture by the material colour, and white (1.0)
-        // leaves the colour as it is. That way one shader serves both kinds.
-        let image_views: Vec<wgpu::TextureView> = scene
-            .images
-            .iter()
-            .map(|image| upload_image(&device, &queue, image))
-            .collect();
+        // view of each. Only base colour textures are read so far; the others (normal,
+        // metallic-roughness, occlusion, emissive) are uploaded for the coming
+        // physically based shader. Making Sponza's mipmaps takes about 1 s on one core,
+        // so every core makes and uploads its share (wgpu's device and queue can be
+        // used from several threads). Materials without a texture use a 1x1 white
+        // texture: the shader multiplies the texture by the material colour, and white
+        // (1.0) leaves the colour as it is. That way one shader serves both kinds.
+        let image_views: Vec<wgpu::TextureView> =
+            parallel::map(&scene.images, |image| upload_image(&device, &queue, image));
         let white = Image {
             width: 1,
             height: 1,
             rgba8: vec![255; 4],
+            encoding: Encoding::Srgb,
         };
         let white_view = upload_image(&device, &queue, &white);
 
@@ -545,6 +551,7 @@ impl Renderer {
             opaque_order,
             masked_order,
             material_bind_groups,
+            _image_views: image_views,
             fit_model,
             draw_buffer,
             draw_bind_group,
@@ -1086,7 +1093,7 @@ fn create_tonemap_pipeline(
 fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wgpu::TextureView {
     let levels = mip_chain(image);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("base colour texture"),
+        label: Some("scene texture"),
         size: wgpu::Extent3d {
             width: image.width,
             height: image.height,
@@ -1095,11 +1102,15 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wg
         mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        // The image bytes are sRGB-encoded. "Srgb" tells the GPU so: when the shader
+        // "Srgb" tells the GPU that the bytes are sRGB-encoded colours: when the shader
         // reads a pixel, the GPU turns it into linear light first, and blends pixels
-        // after that. Lighting maths only works on linear values. With plain
-        // `Rgba8Unorm`, colours would come out too dark and too saturated.
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        // after that. Lighting maths only works on linear values. Data such as
+        // roughness or normals is stored as plain values, which `Rgba8Unorm` reads as
+        // byte / 255.
+        format: match image.encoding {
+            Encoding::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            Encoding::Linear => wgpu::TextureFormat::Rgba8Unorm,
+        },
         // TEXTURE_BINDING: shaders may read it. COPY_DST: we may copy pixels into it.
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
