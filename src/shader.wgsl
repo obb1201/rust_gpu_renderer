@@ -1,8 +1,9 @@
 // A shader is a small program that runs on the GPU.
-// This file has three of them:
+// This file has four of them:
 // - the vertex shader runs once per corner (vertex) and says where it goes on screen.
-// - two fragment shaders, which run once per pixel inside a triangle and say its
-//   colour: `fs_opaque` for solid materials and `fs_masked` for materials with holes.
+// - three fragment shaders, which run once per pixel inside a triangle: `fs_depth`
+//   for the depth prepass, which writes no colour, and `fs_opaque` for solid
+//   materials and `fs_masked` for materials with holes, which say its colour.
 //
 // Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun and a
 // constant ambient sky. Light values arrive pre-exposed (see brdf.rs), so the
@@ -95,7 +96,11 @@ struct VertexInput {
 // Data passed from the vertex shader to the fragment shader. The GPU blends every
 // field smoothly between the corners.
 struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
+    // `@invariant`: the prepass and the shading draw run this shader in different
+    // pipelines, and the shading draw keeps only pixels whose depth equals the
+    // prepass depth. Without it, the compiler may compute the position a little
+    // differently in each pipeline, and some pixels would fail that test.
+    @builtin(position) @invariant position: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     // xyz: the tangent in world space. w: the bitangent's sign, 1 or -1.
@@ -232,6 +237,11 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
 fn base_color(in: VertexOutput) -> vec4<f32> {
     return textureSample(base_color_texture, material_sampler, in.uv) * material.base_color;
 }
+
+// For the depth prepass of solid materials: only the depth test and write matter,
+// and the pipeline writes no colour.
+@fragment
+fn fs_depth() {}
 
 // For solid materials. It has no `discard`, so the GPU can test depth before running
 // it and skip pixels that are hidden (see `create_pipelines` in renderer.rs).

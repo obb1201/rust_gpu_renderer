@@ -24,7 +24,9 @@
 //! 1. The main pass draws the scene into the HDR texture (`Rgba16Float`, 16-bit floats
 //!    per channel). "HDR" (high dynamic range) means a colour may be brighter than 1:
 //!    a sunlit wall can be 5, a dark corner 0.01. An 8-bit texture would cut every
-//!    value above 1 off, so the next pass could no longer tell 1 from 5.
+//!    value above 1 off, so the next pass could no longer tell 1 from 5. It first
+//!    draws the solid items into the depth buffer only (the depth prepass), then
+//!    shades them only where they are the nearest surface, then draws masked items.
 //! 2. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
@@ -268,8 +270,10 @@ pub struct Renderer {
     // for example to configure the surface or to copy the image back.
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    // Two pipelines from the same shaders: one for solid materials, and one for
-    // masked materials, which cut holes and are drawn from both sides.
+    // Three pipelines from the same shaders, see `create_pipelines`: the depth
+    // prepass of solid materials, their shading, and masked materials, which cut
+    // holes and are drawn from both sides.
+    prepass_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
     masked_pipeline: wgpu::RenderPipeline,
     // The vertices and indices of every mesh, one mesh after the other.
@@ -585,7 +589,7 @@ impl Renderer {
             .collect();
 
         // The scene pipelines draw into the HDR texture, so they are built for its format.
-        let (opaque_pipeline, masked_pipeline) =
+        let (prepass_pipeline, opaque_pipeline, masked_pipeline) =
             create_pipelines(&device, HDR_FORMAT, &draw_layout, &material_layout);
         let depth_view = create_depth_view(&device, width, height);
         let hdr_view = create_hdr_view(&device, width, height);
@@ -641,6 +645,7 @@ impl Renderer {
         Ok(Renderer {
             device,
             queue,
+            prepass_pipeline,
             opaque_pipeline,
             masked_pipeline,
             vertex_buffer,
@@ -799,6 +804,16 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             // Uint32 must match the `u32` type of `Mesh::indices`.
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            // The depth prepass: the solid items write only depth, which leaves the
+            // nearest depth of every pixel in the buffer before anything is shaded.
+            // Sponza hides many surfaces behind others, and without it the costly
+            // shader ran for each of them. Its pipeline has no material group.
+            if !self.opaque_order.is_empty() {
+                pass.set_pipeline(&self.prepass_pipeline);
+                for &i in &self.opaque_order {
+                    self.draw_item(&mut pass, i);
+                }
+            }
             for (pipeline, order) in [
                 (&self.opaque_pipeline, &self.opaque_order),
                 (&self.masked_pipeline, &self.masked_order),
@@ -809,23 +824,13 @@ impl Renderer {
                 pass.set_pipeline(pipeline);
                 // The material whose bind group is set. `None` before the first draw.
                 let mut bound_material = None;
-                // One draw per instance: the mesh's part of the index buffer, its first
-                // vertex, and the instance range `i..i + 1`. The shader's
-                // `instance_index` is then `i`, which is where this instance's
-                // `DrawData` sits, whatever order the items are drawn in.
                 for &i in order {
-                    let item = &self.items[i];
-                    if bound_material != Some(item.material) {
-                        pass.set_bind_group(1, &self.material_bind_groups[item.material], &[]);
-                        bound_material = Some(item.material);
+                    let material = self.items[i].material;
+                    if bound_material != Some(material) {
+                        pass.set_bind_group(1, &self.material_bind_groups[material], &[]);
+                        bound_material = Some(material);
                     }
-                    let mesh = &self.meshes[item.mesh];
-                    let i = i as u32;
-                    pass.draw_indexed(
-                        mesh.first_index..mesh.first_index + mesh.index_count,
-                        mesh.base_vertex,
-                        i..i + 1,
-                    );
+                    self.draw_item(&mut pass, i);
                 }
             }
         }
@@ -870,6 +875,19 @@ impl Renderer {
         if let Some(timer) = &mut self.timer {
             timer.after_submit();
         }
+    }
+
+    /// Draws item `i`: the mesh's part of the index buffer, its first vertex, and the
+    /// instance range `i..i + 1`. The shader's `instance_index` is then `i`, which is
+    /// where this item's `DrawData` sits, whatever order the items are drawn in.
+    fn draw_item(&self, pass: &mut wgpu::RenderPass, i: usize) {
+        let mesh = &self.meshes[self.items[i].mesh];
+        let i = i as u32;
+        pass.draw_indexed(
+            mesh.first_index..mesh.first_index + mesh.index_count,
+            mesh.base_vertex,
+            i..i + 1,
+        );
     }
 
     /// Builds each instance's data, seen from `camera`: its model matrix and
@@ -1287,46 +1305,73 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wg
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Creates the two pipelines: (opaque, masked).
+/// The three ways the main pass draws scene items. Each gets its own pipeline.
+#[derive(Clone, Copy)]
+enum ItemPipeline {
+    /// Solid items, depth only: the prepass.
+    Prepass,
+    /// Solid items, shaded, after the prepass.
+    Opaque,
+    /// Masked items, shaded. They are not in the prepass.
+    Masked,
+}
+
+/// Creates the three pipelines: (prepass, opaque, masked).
 ///
-/// They share the shader module and the layout and differ in two settings:
-/// - The fragment shader. `fs_masked` throws away pixels below the alpha cutoff
-///   (`discard`). `fs_opaque` never does. That matters for speed: when a shader can
-///   discard, the GPU can't do the depth test and write depth before running it (the
-///   "early depth test"), because it doesn't know yet whether the pixel survives. So
-///   the GPU would run the shader for pixels that end up hidden. Keeping `discard`
-///   out of the opaque shader keeps the early test for nearly everything.
+/// They share the shader module and differ in these settings:
+/// - The fragment shader. `fs_depth` writes no colour, and the prepass pipeline's
+///   colour write mask is empty, so the prepass only fills the depth buffer.
+///   `fs_masked` throws away pixels below the alpha cutoff (`discard`). `fs_opaque`
+///   never does. That matters for speed: when a shader can discard, the GPU can't
+///   do the depth test and write depth before running it (the "early depth test"),
+///   because it doesn't know yet whether the pixel survives. So the GPU would run
+///   the shader for pixels that end up hidden. Keeping `discard` out of the opaque
+///   shader keeps the early test for nearly everything.
+/// - The depth test. After the prepass the depth buffer already holds the nearest
+///   solid surface of each pixel, so the opaque pipeline draws where its depth is
+///   equal to it (`LessEqual`) and writes no depth. Every hidden fragment then
+///   fails the early test, and each pixel is shaded once. This needs the vertex
+///   shader to compute exactly the same depth in both draws, which `@invariant` on
+///   its position output guarantees. Masked items stay out of the prepass: their
+///   depth depends on the alpha texture, so a depth-only draw of them would need
+///   the texture and `discard` too. They test and write depth as before.
 /// - Culling. Leaves are flat cards seen from both sides, so the masked pipeline
 ///   draws back faces too.
+/// - The layout. The prepass reads no material, so its layout has only group 0.
 fn create_pipelines(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     draw_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
-) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+    wgpu::RenderPipeline,
+) {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
     let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
 
     // The layout lists the bind groups the shaders use. Entry 0 is `@group(0)`, entry
     // 1 is `@group(1)`. Each entry is an `Option` because wgpu 30 allows empty groups.
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    // Both layouts start with the same group 0, so group 0 stays set when the pass
+    // moves from the prepass pipeline to the others.
+    let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("main layout"),
         bind_group_layouts: &[Some(draw_layout), Some(material_layout)],
         immediate_size: 0,
     });
+    let prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("prepass layout"),
+        bind_group_layouts: &[Some(draw_layout)],
+        immediate_size: 0,
+    });
 
-    let opaque = create_pipeline(
-        device,
-        format,
-        &layout,
-        &shader,
-        "fs_opaque",
-        // Skip triangles that face away from the camera (the back of the model).
-        // We can't see them anyway, so this saves the GPU work.
-        Some(wgpu::Face::Back),
-    );
-    let masked = create_pipeline(device, format, &layout, &shader, "fs_masked", None);
-    (opaque, masked)
+    let create = |kind, layout| create_pipeline(device, format, layout, &shader, kind);
+    (
+        create(ItemPipeline::Prepass, &prepass_layout),
+        create(ItemPipeline::Opaque, &main_layout),
+        create(ItemPipeline::Masked, &main_layout),
+    )
 }
 
 fn create_pipeline(
@@ -1334,9 +1379,18 @@ fn create_pipeline(
     format: wgpu::TextureFormat,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    fragment_entry: &str,
-    cull_mode: Option<wgpu::Face>,
+    kind: ItemPipeline,
 ) -> wgpu::RenderPipeline {
+    // Settings of each kind: fragment shader, colour writes, culling, depth writes
+    // and depth test. Solid items skip triangles that face away from the camera:
+    // we can't see them anyway, so this saves the GPU work.
+    use wgpu::CompareFunction::{Less, LessEqual};
+    let back = Some(wgpu::Face::Back);
+    let (fragment_entry, write_mask, cull_mode, depth_write, depth_compare) = match kind {
+        ItemPipeline::Prepass => ("fs_depth", wgpu::ColorWrites::empty(), back, true, Less),
+        ItemPipeline::Opaque => ("fs_opaque", wgpu::ColorWrites::ALL, back, false, LessEqual),
+        ItemPipeline::Masked => ("fs_masked", wgpu::ColorWrites::ALL, None, true, Less),
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment_entry),
         layout: Some(layout),
@@ -1348,6 +1402,8 @@ fn create_pipeline(
             // Each slot is an `Option` because wgpu 30 allows empty slots.
             buffers: &[Some(Vertex::layout())],
         },
+        // The prepass needs a fragment stage too: a pipeline used in a pass must
+        // list the pass's colour target, even one it never writes.
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),
@@ -1355,7 +1411,7 @@ fn create_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask,
             })],
         }),
         primitive: wgpu::PrimitiveState {
@@ -1366,9 +1422,8 @@ fn create_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            // Draw a pixel only if it is closer than what is already there.
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
