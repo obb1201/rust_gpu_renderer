@@ -5,6 +5,11 @@
 //! the mean, p95, p99 and max of the per-pixel error as one JSON line. The heatmap
 //! shows the error per pixel with the magma colour map (black is no error).
 //!
+//! `imgcheck furnace <png>` reads a white furnace capture of `tests/data/spheres.gltf`
+//! (see `furnace`) and prints, as one JSON line, the background's linear luminance and
+//! each sphere's mean luminance divided by it: 1 means the sphere reflects exactly
+//! the light it gets.
+//!
 //! Only this binary uses `nv-flip`, which compiles FLIP's C++ code, so the renderer
 //! exe links none of it.
 
@@ -13,7 +18,21 @@ use std::process::ExitCode;
 
 use image::RgbImage;
 
-const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>]";
+const USAGE: &str =
+    "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png>";
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Flip(FlipArgs),
+    Furnace(FurnaceArgs),
+}
+
+#[derive(Debug, PartialEq)]
+struct FurnaceArgs {
+    image: PathBuf,
+    /// Where to save a copy of the image with the measured pixels marked.
+    marked: Option<PathBuf>,
+}
 
 #[derive(Debug, PartialEq)]
 struct FlipArgs {
@@ -32,19 +51,25 @@ struct FlipStats {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&args) {
-        Ok(args) => args,
+    let command = match parse_args(&args) {
+        Ok(command) => command,
         Err(message) => {
             eprintln!("error: {message}. {USAGE}");
             return ExitCode::from(2);
         }
     };
-    match run(&args) {
-        Ok(stats) => {
-            println!(
+    let line = match &command {
+        Command::Flip(args) => run_flip(args).map(|stats| {
+            format!(
                 "{{\"mean\": {:.6}, \"p95\": {:.6}, \"p99\": {:.6}, \"max\": {:.6}}}",
                 stats.mean, stats.p95, stats.p99, stats.max
-            );
+            )
+        }),
+        Command::Furnace(args) => run_furnace(args).map(|result| result.to_json()),
+    };
+    match line {
+        Ok(line) => {
+            println!("{line}");
             ExitCode::SUCCESS
         }
         Err(message) => {
@@ -54,34 +79,45 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<FlipArgs, String> {
+fn parse_args(args: &[String]) -> Result<Command, String> {
     let (command, rest) = args.split_first().ok_or("no command")?;
-    if command != "flip" {
-        return Err(format!("unknown command '{command}'"));
-    }
+    // Each command takes images and one optional flag with a path.
+    let flag_name = match command.as_str() {
+        "flip" => "--heatmap",
+        "furnace" => "--marked",
+        _ => return Err(format!("unknown command '{command}'")),
+    };
     let mut paths = Vec::new();
-    let mut heatmap = None;
+    let mut flag = None;
     let mut items = rest.iter();
     while let Some(item) = items.next() {
-        if item == "--heatmap" {
-            let path = items.next().ok_or("--heatmap needs a path")?;
-            heatmap = Some(PathBuf::from(path));
+        if item == flag_name {
+            let path = items.next().ok_or(format!("{flag_name} needs a path"))?;
+            flag = Some(PathBuf::from(path));
         } else if item.starts_with("--") {
             return Err(format!("unknown flag '{item}'"));
         } else {
             paths.push(PathBuf::from(item));
         }
     }
+    if command == "furnace" {
+        let [image] = <[PathBuf; 1]>::try_from(paths)
+            .map_err(|paths| format!("expected 1 image, got {}", paths.len()))?;
+        return Ok(Command::Furnace(FurnaceArgs {
+            image,
+            marked: flag,
+        }));
+    }
     let [reference, test] = <[PathBuf; 2]>::try_from(paths)
         .map_err(|paths| format!("expected 2 images, got {}", paths.len()))?;
-    Ok(FlipArgs {
+    Ok(Command::Flip(FlipArgs {
         reference,
         test,
-        heatmap,
-    })
+        heatmap: flag,
+    }))
 }
 
-fn run(args: &FlipArgs) -> Result<FlipStats, String> {
+fn run_flip(args: &FlipArgs) -> Result<FlipStats, String> {
     let reference = load_rgb(&args.reference)?;
     let test = load_rgb(&args.test)?;
     let error = flip_error(&reference, &test)?;
@@ -135,6 +171,160 @@ fn summarize(mut errors: Vec<f32>) -> FlipStats {
     }
 }
 
+// --- The white furnace check.
+
+// The furnace scene's layout. Must match examples/make_spheres.rs (6 x 2 spheres of
+// radius 1, centres 2.5 apart, metal on top) and the camera of verify.ps1's
+// `furnace` command (`--camera 0,0,2.3,0,0`: head-on, 2.3 units from the grid's
+// plane). The renderer scales every scene so its longest side is 3 units, and its
+// vertical field of view is 45 degrees.
+const FURNACE_COLUMNS: usize = 6;
+const FURNACE_ROWS: usize = 2;
+const SPHERE_SPACING: f64 = 2.5;
+const SPHERE_RADIUS: f64 = 1.0;
+const CAMERA_DISTANCE: f64 = 2.3;
+const FOV_Y_DEGREES: f64 = 45.0;
+/// Only this share of each sphere's radius is measured, so no pixel near its
+/// outline (where perspective stretches it a little) counts.
+const MEASURED_RADIUS: f64 = 0.8;
+/// The background is measured in the top and bottom rows of the image, this share
+/// of its height each, where no sphere reaches.
+const BACKGROUND_BAND: f64 = 0.15;
+
+/// Each sphere's mean luminance divided by the background's, row by row.
+#[derive(Debug)]
+struct Furnace {
+    /// The background's mean linear luminance, 0 to 1.
+    background: f64,
+    metal: Vec<f64>,
+    dielectric: Vec<f64>,
+}
+
+impl Furnace {
+    fn to_json(&self) -> String {
+        let list = |v: &[f64]| {
+            let items: Vec<String> = v.iter().map(|x| format!("{x:.4}")).collect();
+            format!("[{}]", items.join(", "))
+        };
+        let worst = |v: &[f64]| v.iter().map(|x| (x - 1.0).abs()).fold(0.0, f64::max);
+        format!(
+            "{{\"background\": {:.5}, \"metal\": {}, \"dielectric\": {}, \"worstMetal\": {:.4}, \"worstDielectric\": {:.4}}}",
+            self.background,
+            list(&self.metal),
+            list(&self.dielectric),
+            worst(&self.metal),
+            worst(&self.dielectric)
+        )
+    }
+}
+
+/// The centre and measured radius, in pixels, of each sphere in a `width` x `height`
+/// capture, row by row.
+fn sphere_discs(width: u32, height: u32) -> Vec<(f64, f64, f64)> {
+    let grid_width = (FURNACE_COLUMNS - 1) as f64 * SPHERE_SPACING + 2.0 * SPHERE_RADIUS;
+    let fit = 3.0 / grid_width;
+    // Half the height the camera sees in the spheres' plane, in fitted units.
+    let half_height = CAMERA_DISTANCE * (FOV_Y_DEGREES.to_radians() / 2.0).tan();
+    let aspect = width as f64 / height as f64;
+    let pixels_per_unit = height as f64 / 2.0 / half_height;
+    let mut discs = Vec::new();
+    for row in 0..FURNACE_ROWS {
+        for column in 0..FURNACE_COLUMNS {
+            let x = (column as f64 - (FURNACE_COLUMNS - 1) as f64 / 2.0) * SPHERE_SPACING * fit;
+            let y = ((FURNACE_ROWS - 1) as f64 / 2.0 - row as f64) * SPHERE_SPACING * fit;
+            discs.push((
+                (x / (half_height * aspect) + 1.0) / 2.0 * width as f64,
+                (1.0 - y / half_height) / 2.0 * height as f64,
+                SPHERE_RADIUS * fit * pixels_per_unit * MEASURED_RADIUS,
+            ));
+        }
+    }
+    discs
+}
+
+/// sRGB-encoded 0..255 to linear 0..1.
+fn srgb_to_linear(value: u8) -> f64 {
+    let s = f64::from(value) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_luminance(pixel: &image::Rgb<u8>) -> f64 {
+    let [r, g, b] = pixel.0.map(srgb_to_linear);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Is pixel (`x`, `y`)'s centre inside `disc`?
+fn in_disc(x: u32, y: u32, (cx, cy, r): (f64, f64, f64)) -> bool {
+    let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+    dx * dx + dy * dy <= r * r
+}
+
+/// Measures the furnace in `image`. With `marked`, paints the measured pixels of
+/// each sphere red and of the background green in it.
+fn furnace(image: &RgbImage, mut marked: Option<&mut RgbImage>) -> Result<Furnace, String> {
+    let (width, height) = image.dimensions();
+    let band = (height as f64 * BACKGROUND_BAND) as u32;
+    if band == 0 {
+        return Err(format!("the image is too small: {width}x{height}"));
+    }
+    let (mut sum, mut count) = (0.0, 0u32);
+    for y in (0..band).chain(height - band..height) {
+        for x in 0..width {
+            sum += linear_luminance(image.get_pixel(x, y));
+            count += 1;
+            if let Some(m) = marked.as_deref_mut() {
+                m.put_pixel(x, y, image::Rgb([0, 160, 0]));
+            }
+        }
+    }
+    let background = sum / f64::from(count);
+    let mut ratios = Vec::new();
+    for disc in sphere_discs(width, height) {
+        let (cx, cy, r) = disc;
+        let (mut sum, mut count) = (0.0, 0u32);
+        let y_range = (cy - r).max(0.0) as u32..((cy + r).ceil() as u32).min(height);
+        for y in y_range {
+            for x in (cx - r).max(0.0) as u32..((cx + r).ceil() as u32).min(width) {
+                if in_disc(x, y, disc) {
+                    sum += linear_luminance(image.get_pixel(x, y));
+                    count += 1;
+                    if let Some(m) = marked.as_deref_mut() {
+                        m.put_pixel(x, y, image::Rgb([200, 0, 0]));
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            return Err(format!(
+                "a sphere at ({cx:.0}, {cy:.0}) is outside the image"
+            ));
+        }
+        ratios.push(sum / f64::from(count) / background);
+    }
+    let dielectric = ratios.split_off(FURNACE_COLUMNS);
+    Ok(Furnace {
+        background,
+        metal: ratios,
+        dielectric,
+    })
+}
+
+fn run_furnace(args: &FurnaceArgs) -> Result<Furnace, String> {
+    let image = load_rgb(&args.image)?;
+    let mut marked = args.marked.as_ref().map(|_| image.clone());
+    let result = furnace(&image, marked.as_mut())?;
+    if let (Some(path), Some(marked)) = (&args.marked, marked) {
+        marked
+            .save(path)
+            .map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,17 +376,87 @@ mod tests {
             |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(
             args(&["flip", "a.png", "b.png", "--heatmap", "h.png"]),
-            Ok(FlipArgs {
+            Ok(Command::Flip(FlipArgs {
                 reference: "a.png".into(),
                 test: "b.png".into(),
                 heatmap: Some("h.png".into()),
-            })
+            }))
         );
-        assert_eq!(args(&["flip", "a.png", "b.png"]).unwrap().heatmap, None);
+        assert_eq!(
+            args(&["flip", "a.png", "b.png"]),
+            Ok(Command::Flip(FlipArgs {
+                reference: "a.png".into(),
+                test: "b.png".into(),
+                heatmap: None,
+            }))
+        );
         assert!(args(&[]).is_err());
         assert!(args(&["diff", "a.png", "b.png"]).is_err());
         assert!(args(&["flip", "a.png"]).is_err());
         assert!(args(&["flip", "a.png", "b.png", "--heatmap"]).is_err());
         assert!(args(&["flip", "a.png", "b.png", "--size", "1"]).is_err());
+        assert!(args(&["flip", "a.png", "b.png", "--marked", "m.png"]).is_err());
+    }
+
+    #[test]
+    fn parses_furnace_with_and_without_marked() {
+        let args =
+            |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            args(&["furnace", "f.png", "--marked", "m.png"]),
+            Ok(Command::Furnace(FurnaceArgs {
+                image: "f.png".into(),
+                marked: Some("m.png".into()),
+            }))
+        );
+        assert_eq!(
+            args(&["furnace", "f.png"]),
+            Ok(Command::Furnace(FurnaceArgs {
+                image: "f.png".into(),
+                marked: None,
+            }))
+        );
+        assert!(args(&["furnace"]).is_err());
+        assert!(args(&["furnace", "a.png", "b.png"]).is_err());
+        assert!(args(&["furnace", "f.png", "--heatmap", "h.png"]).is_err());
+    }
+
+    #[test]
+    fn a_flat_image_is_a_perfect_furnace() {
+        let image = RgbImage::from_pixel(1280, 720, image::Rgb([188, 188, 188]));
+        let result = furnace(&image, None).unwrap();
+        assert!((result.background - srgb_to_linear(188)).abs() < 1e-9);
+        assert!(result.metal.iter().all(|&r| (r - 1.0).abs() < 1e-9));
+        assert!(result.dielectric.iter().all(|&r| (r - 1.0).abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_brighter_sphere_shows_in_its_own_place_only() {
+        // Brighten everything inside the fourth dielectric sphere's measured disc.
+        let mut image = RgbImage::from_pixel(1280, 720, image::Rgb([188, 188, 188]));
+        let disc = sphere_discs(1280, 720)[6 + 3];
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            if in_disc(x, y, disc) {
+                *pixel = image::Rgb([190, 190, 190]);
+            }
+        }
+        let result = furnace(&image, None).unwrap();
+        let expected = srgb_to_linear(190) / srgb_to_linear(188);
+        assert!((result.dielectric[3] - expected).abs() < 1e-9);
+        assert!(result.metal.iter().all(|&r| (r - 1.0).abs() < 1e-9));
+        for (i, &r) in result.dielectric.iter().enumerate() {
+            assert!(i == 3 || (r - 1.0).abs() < 1e-9, "dielectric {i}: {r}");
+        }
+    }
+
+    #[test]
+    fn sphere_discs_follow_the_layout() {
+        // Six columns, symmetric about the image centre, top row metal.
+        let discs = sphere_discs(1280, 720);
+        assert_eq!(discs.len(), 12);
+        assert!((discs[0].0 + discs[5].0 - 1280.0).abs() < 1e-9);
+        assert!((discs[0].1 + discs[6].1 - 720.0).abs() < 1e-9);
+        assert!(discs[0].1 < 360.0 && discs[0].1 > 720.0 * BACKGROUND_BAND);
+        assert!(discs.iter().all(|d| d.0 - d.2 > 0.0 && d.0 + d.2 < 1280.0));
     }
 }

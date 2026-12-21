@@ -34,4 +34,5 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - [Capture](./capture.md): `--capture` draws one frame to a PNG without a window, the same on every run and on Vulkan and DX12, and it matches the golden image `tests/golden/teapot.png`.
 - [Camera](./camera.md): the fly camera (WASD, QE, Shift, right-drag look, wheel speed), driven with real input by `key` and `drag`, plus `--camera` for a start pose in every mode.
 - [Single exe](./single-exe.md): the release exe imports only Windows and GPU-driver DLLs (`imports`), runs alone in an empty folder, and compiles DX12 shaders with its built-in DXC.
+- [White furnace](./furnace.md): white spheres under a uniform sky look like the sky (`furnace`), so sky light neither gains nor loses energy.
 - [Bench and GPU timing](./bench.md): `--bench` times frames offscreen with GPU timestamps and prints median, p95 and max; the window title shows the GPU frame time.

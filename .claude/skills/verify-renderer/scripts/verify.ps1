@@ -32,10 +32,14 @@
   # Build the release exe and fail if it imports a DLL that a clean Windows PC may not have.
   pwsh -File verify.ps1 imports
   pwsh -File verify.ps1 imports -ExePath other.exe   # check another exe, without building
+
+  # No window: the white furnace. Captures tests/data/spheres.gltf under a uniform sky and fails
+  # when a dielectric sphere differs from the sky by more than 1% or a metal one by more than 3%.
+  pwsh -File verify.ps1 furnace -Backend vulkan
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -78,7 +82,10 @@ param(
     [int]$Dy = 0,
     [int]$Steps = 20,
     # imports: the exe to check. Without it, imports builds and checks the release exe.
-    [string]$ExePath
+    [string]$ExePath,
+    # furnace: the largest share by which a dielectric and a metal sphere may differ from the sky.
+    [double]$MaxDielectric = 0.01,
+    [double]$MaxMetal = 0.03
 )
 
 $ErrorActionPreference = 'Stop'
@@ -769,6 +776,44 @@ switch ($Command) {
         foreach ($f in $failures) { Write-Step $runDir "FAILED $f" }
         Write-Output $runDir
         if ($failures.Count -gt 0) { exit 1 }
+    }
+
+    'furnace' {
+        # The white furnace (docs/phase-2-plan.md, 2.6): every sphere of tests/data/spheres.gltf is white
+        # and lit only by a uniform sky, so a surface that keeps and loses no energy looks exactly like
+        # the sky behind it. Build first, like capture, so the exe matches the source.
+        Push-Location $Repo
+        try { cargo build 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-furnace-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        $stdout = Join-Path $runDir 'stdout.txt'; $stderr = Join-Path $runDir 'stderr.txt'
+        $png = Join-Path $runDir 'furnace.png'
+
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        # EV100 -0.263 makes the exposure 1, and --tonemap none writes the HDR value as it is. A sky of
+        # 0.5029 nits then lands on the centre of 8-bit sRGB code 188. One code step is 1.2% of the light
+        # here; with the sky at 0.5, on the edge between codes 187 and 188, a sphere 0.01% brighter read
+        # as 1.2% brighter. The camera and the 1280x720 size (wide enough for all 6 columns) must match
+        # `imgcheck furnace`, which works out where each sphere is.
+        $scene = Join-Path $Repo 'tests/data/spheres.gltf'
+        $exeArgs = @('--capture', "`"$png`"", '--size', '1280x720', '--scene', "`"$scene`"", '--env', 'uniform:0.5029',
+            '--tonemap', 'none', '--ev100', '-0.263', '--camera', '0,0,2.3,0,0')
+        Write-Step $runDir "furnace backend=$Backend args=$($exeArgs -join ' ')"
+        $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        if ($p.ExitCode -ne 0 -or -not (Test-Path $png)) { Get-Content $stderr; throw "furnace capture failed ($($p.ExitCode))" }
+
+        # The measured pixels, marked in measured.png: red inside each sphere, green for the sky.
+        $imgcheck = Join-Path $Repo 'target/debug/imgcheck.exe'
+        $line = & $imgcheck furnace $png --marked (Join-Path $runDir 'measured.png')
+        if ($LASTEXITCODE -ne 0) { throw "imgcheck furnace failed ($LASTEXITCODE)" }
+        $result = $line | ConvertFrom-Json
+        $pass = $result.worstDielectric -le $MaxDielectric -and $result.worstMetal -le $MaxMetal
+        Write-Step $runDir "furnace: $line pass=$pass"
+        $line
+        Write-Output $runDir
+        if (-not $pass) { exit 1 }
     }
 
     'imports' {
