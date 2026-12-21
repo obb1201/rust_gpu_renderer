@@ -1,6 +1,7 @@
 mod brdf;
 mod camera;
 mod capture;
+mod environment;
 mod gltf;
 mod math;
 mod mips;
@@ -18,6 +19,7 @@ use std::time::Instant;
 
 use brdf::Sun;
 use camera::{Camera, MoveInput};
+use environment::{EnvSource, Environment};
 use math::Vec3;
 use renderer::WindowRenderer;
 use scene::Scene;
@@ -30,7 +32,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -58,8 +60,34 @@ struct Args {
     /// exposure and the compensation to start with. Work in every mode. In the
     /// window, the T key changes the curve.
     tone: Tone,
-    /// `--sun azimuth,elevation,lux`: the sun. Works in every mode.
-    sun: Sun,
+    /// The sky and the sun. Work in every mode.
+    sky: SkyArgs,
+}
+
+/// The flags that choose the sky and the sun.
+#[derive(Debug, PartialEq)]
+struct SkyArgs {
+    /// `--env <file.hdr>` or `--env uniform:<nits>`. `None`: the default sky,
+    /// `environment::DEFAULT_SKY_PATH`.
+    source: Option<EnvSource>,
+    /// `--env-rotate <degrees>`: turns the sky. `None`: turned so its sun stands at
+    /// `Sun::DEFAULT_AZIMUTH`.
+    rotate: Option<f32>,
+    /// `--sun-lux <lux>`: the sun's illuminance the sky photo is calibrated to.
+    sun_lux: f32,
+    /// `--sun azimuth,elevation,lux`: replaces the sun found in the sky.
+    sun: Option<Sun>,
+}
+
+impl Default for SkyArgs {
+    fn default() -> SkyArgs {
+        SkyArgs {
+            source: None,
+            rotate: None,
+            sun_lux: Sun::DEFAULT_LUX,
+            sun: None,
+        }
+    }
 }
 
 /// A scene file to load, sorted by its file type when the arguments are read. So a
@@ -109,7 +137,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut camera = Camera::default_view();
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
     let mut tone = Tone::default();
-    let mut sun = Sun::default();
+    let mut sky = SkyArgs::default();
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -131,7 +159,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--tonemap" => tone.curve = parse_tonemap(value()?)?,
             "--exposure" => tone.exposure_ev = parse_exposure(value()?)?,
             "--ev100" => tone.ev100 = parse_ev100(value()?)?,
-            "--sun" => sun = parse_sun(value()?)?,
+            "--sun" => sky.sun = Some(parse_sun(value()?)?),
+            "--env" => sky.source = Some(parse_env(value()?)?),
+            "--env-rotate" => sky.rotate = Some(parse_env_rotate(value()?)?),
+            "--sun-lux" => sky.sun_lux = parse_sun_lux(value()?)?,
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -157,7 +188,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         camera,
         scene,
         tone,
-        sun,
+        sky,
     })
 }
 
@@ -199,6 +230,44 @@ fn parse_sun(text: &str) -> Result<Sun, String> {
         return Err(bad());
     }
     Ok(Sun::new(azimuth, elevation, lux))
+}
+
+/// Reads a sky: a path to a `.hdr` file (in any case), or `uniform:<nits>` with 0
+/// or more nits.
+fn parse_env(text: &str) -> Result<EnvSource, String> {
+    let bad =
+        || format!("bad --env '{text}', expected a .hdr file or uniform:<nits> like uniform:5000");
+    if let Some(nits) = text.strip_prefix("uniform:") {
+        return match nits.parse::<f32>() {
+            Ok(n) if n.is_finite() && n >= 0.0 => Ok(EnvSource::Uniform(n)),
+            _ => Err(bad()),
+        };
+    }
+    let path = PathBuf::from(text);
+    match path.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+        Some(e) if e == "hdr" => Ok(EnvSource::Hdr(path)),
+        _ => Err(bad()),
+    }
+}
+
+/// Reads a sky rotation in degrees, any finite number.
+fn parse_env_rotate(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(d) if d.is_finite() => Ok(d),
+        _ => Err(format!(
+            "bad --env-rotate '{text}', expected degrees like 90 or -45.5"
+        )),
+    }
+}
+
+/// Reads the illuminance the sky's sun is calibrated to, more than 0 lux.
+fn parse_sun_lux(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(lux) if lux.is_finite() && lux > 0.0 => Ok(lux),
+        _ => Err(format!(
+            "bad --sun-lux '{text}', expected lux above 0 like 100000"
+        )),
+    }
 }
 
 /// Reads a tone curve name: none, reinhard, aces or agx.
@@ -418,8 +487,8 @@ struct App {
     print_pose: bool,
     /// The tone curve and exposure. The T key changes the curve.
     tone: Tone,
-    /// The sun, from `--sun`.
-    sun: Sun,
+    /// The sky and its sun, uploaded when the window opens.
+    env: Environment,
 }
 
 impl App {
@@ -470,9 +539,9 @@ impl ApplicationHandler for App {
         );
 
         // `block_on` runs the async setup and waits for it to finish.
-        let mut renderer = pollster::block_on(WindowRenderer::new(window.clone(), &self.scene));
+        let mut renderer =
+            pollster::block_on(WindowRenderer::new(window.clone(), &self.scene, &self.env));
         renderer.set_tone(self.tone);
-        renderer.set_sun(self.sun);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
         // doesn't count that time.
@@ -565,7 +634,36 @@ fn load_scene(file: &SceneFile, grid: Option<u32>) -> Result<Scene, String> {
     Ok(scene)
 }
 
-fn run_window(scene: Scene, camera: Camera, tone: Tone, sun: Sun) {
+/// Loads the sky that `sky` asks for, and puts `--sun` in place of its own sun. When
+/// the default sky file is missing (not fetched yet), a uniform sky of
+/// `brdf::AMBIENT_NITS` and the default sun stand in, with a warning.
+fn load_environment(sky: &SkyArgs) -> Result<Environment, String> {
+    let source = match &sky.source {
+        Some(source) => source.clone(),
+        None if Path::new(environment::DEFAULT_SKY_PATH).exists() => {
+            EnvSource::Hdr(PathBuf::from(environment::DEFAULT_SKY_PATH))
+        }
+        None => {
+            eprintln!(
+                "warning: the default sky {} is missing (run scripts/fetch-assets.ps1); using a uniform {} nit sky and the default sun",
+                environment::DEFAULT_SKY_PATH,
+                brdf::AMBIENT_NITS
+            );
+            return Ok(Environment {
+                sun: Some(Sun::default()),
+                ..Environment::uniform(brdf::AMBIENT_NITS)
+            });
+        }
+    };
+    let mut env = environment::load(&source, sky.sun_lux, sky.rotate)?;
+    if let Some(sun) = sky.sun {
+        println!("Sun: replaced by --sun");
+        env.sun = Some(sun);
+    }
+    Ok(env)
+}
+
+fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
@@ -575,21 +673,21 @@ fn run_window(scene: Scene, camera: Camera, tone: Tone, sun: Sun) {
         last_frame: Instant::now(),
         print_pose: false,
         tone,
-        sun,
+        env,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 
 fn run_capture(
     scene: &Scene,
+    env: &Environment,
     out: &Path,
     width: u32,
     height: u32,
     camera: &Camera,
     tone: Tone,
-    sun: Sun,
 ) {
-    match capture::capture(scene, out, width, height, camera, tone, sun) {
+    match capture::capture(scene, out, width, height, camera, tone, env) {
         Ok(()) => println!("Saved {} ({width}x{height})", out.display()),
         Err(e) => {
             eprintln!("capture failed: {e}");
@@ -600,14 +698,14 @@ fn run_capture(
 
 fn run_bench(
     scene: &Scene,
+    env: &Environment,
     frames: u32,
     width: u32,
     height: u32,
     camera: &Camera,
     tone: Tone,
-    sun: Sun,
 ) {
-    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone, sun) {
+    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone, env) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -625,7 +723,7 @@ fn main() {
         camera,
         scene,
         tone,
-        sun,
+        sky,
     } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
@@ -642,17 +740,24 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let env = match load_environment(&sky) {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("failed to load the sky: {e}");
+            std::process::exit(1);
+        }
+    };
 
     match mode {
-        Mode::Window => run_window(scene, camera, tone, sun),
+        Mode::Window => run_window(scene, env, camera, tone),
         Mode::Capture { out, width, height } => {
-            run_capture(&scene, &out, width, height, &camera, tone, sun)
+            run_capture(&scene, &env, &out, width, height, &camera, tone)
         }
         Mode::Bench {
             frames,
             width,
             height,
-        } => run_bench(&scene, frames, width, height, &camera, tone, sun),
+        } => run_bench(&scene, &env, frames, width, height, &camera, tone),
     }
 }
 
@@ -711,7 +816,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
-                sun: Sun::default(),
+                sky: SkyArgs::default(),
             })
         );
     }
@@ -726,7 +831,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
-                sun: Sun::default(),
+                sky: SkyArgs::default(),
             })
         );
         assert_eq!(
@@ -741,7 +846,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
-                sun: Sun::default(),
+                sky: SkyArgs::default(),
             })
         );
         assert_eq!(
@@ -756,7 +861,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
-                sun: Sun::default(),
+                sky: SkyArgs::default(),
             })
         );
     }
@@ -980,19 +1085,20 @@ mod tests {
 
     #[test]
     fn sun_sets_the_sun_in_every_mode() {
-        let sun = |args: &[&str]| parse_all(args).map(|a| a.sun);
-        assert_eq!(sun(&[]), Ok(Sun::default()));
+        let sun = |args: &[&str]| parse_all(args).map(|a| a.sky.sun);
+        // No --sun: the sun comes from the sky.
+        assert_eq!(sun(&[]), Ok(None));
         assert_eq!(
             sun(&["--sun", "90,30,50000"]),
-            Ok(Sun::new(90.0, 30.0, 50000.0))
+            Ok(Some(Sun::new(90.0, 30.0, 50000.0)))
         );
         assert_eq!(
             sun(&["--capture", "a.png", "--sun", "-45, 90, 0"]),
-            Ok(Sun::new(-45.0, 90.0, 0.0))
+            Ok(Some(Sun::new(-45.0, 90.0, 0.0)))
         );
         assert_eq!(
             sun(&["--sun", "0,-10,1", "--bench", "10"]),
-            Ok(Sun::new(0.0, -10.0, 1.0))
+            Ok(Some(Sun::new(0.0, -10.0, 1.0)))
         );
     }
 
@@ -1007,5 +1113,57 @@ mod tests {
         assert!(parse(&["--sun", "90,91,1000"]).is_err());
         assert!(parse(&["--sun", "90,30,-1"]).is_err());
         assert!(parse(&["--sun", "--ev100", "15"]).is_err());
+    }
+
+    #[test]
+    fn env_env_rotate_and_sun_lux_set_the_sky_in_every_mode() {
+        let sky = |args: &[&str]| parse_all(args).map(|a| a.sky);
+        assert_eq!(sky(&[]), Ok(SkyArgs::default()));
+        assert_eq!(
+            sky(&[
+                "--env",
+                "skies/a.HDR",
+                "--env-rotate",
+                "-45.5",
+                "--sun-lux",
+                "80000"
+            ]),
+            Ok(SkyArgs {
+                source: Some(EnvSource::Hdr(PathBuf::from("skies/a.HDR"))),
+                rotate: Some(-45.5),
+                sun_lux: 80000.0,
+                sun: None,
+            })
+        );
+        assert_eq!(
+            sky(&["--capture", "a.png", "--env", "uniform:0.5"]).map(|s| s.source),
+            Ok(Some(EnvSource::Uniform(0.5)))
+        );
+        assert_eq!(
+            sky(&["--env", "uniform:0", "--bench", "10"]).map(|s| s.source),
+            Ok(Some(EnvSource::Uniform(0.0)))
+        );
+    }
+
+    #[test]
+    fn bad_env_env_rotate_and_sun_lux_args_are_errors() {
+        for args in [
+            &["--env"][..],
+            &["--env", "sky.exr"],
+            &["--env", "sky"],
+            &["--env", "uniform:"],
+            &["--env", "uniform:-1"],
+            &["--env", "uniform:NaN"],
+            &["--env", "uniform:bright"],
+            &["--env-rotate"],
+            &["--env-rotate", "inf"],
+            &["--env-rotate", "east"],
+            &["--sun-lux"],
+            &["--sun-lux", "0"],
+            &["--sun-lux", "-5"],
+            &["--sun-lux", "inf"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 }

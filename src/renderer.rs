@@ -26,7 +26,8 @@
 //!    a sunlit wall can be 5, a dark corner 0.01. An 8-bit texture would cut every
 //!    value above 1 off, so the next pass could no longer tell 1 from 5. It first
 //!    draws the solid items into the depth buffer only (the depth prepass), then
-//!    shades them only where they are the nearest surface, then draws masked items.
+//!    shades them only where they are the nearest surface, then draws masked items,
+//!    and last the sky (`environment.rs`) wherever no surface was drawn.
 //! 2. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
@@ -48,6 +49,7 @@ use winit::window::{CursorGrabMode, Window};
 
 use crate::brdf::{self, Sun};
 use crate::camera::Camera;
+use crate::environment::{Environment, SkyPass};
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
@@ -67,6 +69,9 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // memory and bandwidth of 32-bit floats. It is linear light, not sRGB: the sRGB
 // encoding happens only once, when the tone mapping pass writes the output.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+// The camera's vertical field of view, in degrees.
+const FOV_Y_DEGREES: f32 = 45.0;
 
 // The names of the render passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes.
@@ -296,8 +301,10 @@ pub struct Renderer {
     // The camera and lights (`FrameParams`), rewritten every frame.
     frame_buffer: wgpu::Buffer,
     draw_bind_group: wgpu::BindGroup,
-    // The sun, set with `set_sun`.
+    // The sun, from `env`: the one cut out of the sky photo, or `--sun`.
     sun: Sun,
+    // Draws the sky behind the scene, last in the main pass.
+    sky: SkyPass,
     // We only keep the view. The view keeps its texture alive.
     depth_view: wgpu::TextureView,
     // The HDR texture the main pass draws into and the tone mapping pass reads.
@@ -329,6 +336,8 @@ impl Renderer {
     /// it, so `draw` must always get a view with this format. The scene itself is
     /// drawn into the renderer's own HDR texture, whatever `format` is.
     /// The tone mapping starts at `Tone::default()`. Change it with `set_tone`.
+    /// `env` is the sky drawn behind the scene, and its sun lights the scene. A sky
+    /// without a sun (`--env uniform:<nits>`) gives no sunlight.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
@@ -336,10 +345,15 @@ impl Renderer {
         width: u32,
         height: u32,
         scene: &Scene,
+        env: &Environment,
     ) -> Result<Renderer, String> {
         if scene.instances.is_empty() {
             return Err("the scene has nothing to draw (no instances)".to_string());
         }
+
+        // The sky first: building its cube waits for the GPU, and before the scene's
+        // textures are queued that wait (and the time it prints) covers only the sky.
+        let sky = SkyPass::new(&device, &queue, env, HDR_FORMAT, DEPTH_FORMAT)?;
 
         // Scenes come in any size and position. Move the centre of the scene's box to
         // the origin, then scale it so its longest side is 3 units.
@@ -659,7 +673,11 @@ impl Renderer {
             draw_buffer,
             frame_buffer,
             draw_bind_group,
-            sun: Sun::default(),
+            sun: env.sun.unwrap_or(Sun {
+                illuminance: 0.0,
+                ..Sun::default()
+            }),
+            sky,
             depth_view,
             hdr_view,
             tonemap_pipeline,
@@ -691,11 +709,6 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&ToneParams::new(tone)),
         );
-    }
-
-    /// Changes the sun used from the next `draw` on.
-    pub fn set_sun(&mut self, sun: Sun) {
-        self.sun = sun;
     }
 
     /// True when this renderer can time the GPU (the device has timestamp queries).
@@ -750,6 +763,14 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&self.frame_params(camera)),
         );
+        self.sky.write(
+            &self.queue,
+            camera,
+            FOV_Y_DEGREES.to_radians(),
+            self.width as f32 / self.height as f32,
+            &self.sun,
+            brdf::exposure(self.tone.ev100),
+        );
 
         // We record GPU commands into an encoder. Nothing runs until we submit.
         let mut encoder = self
@@ -769,9 +790,9 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Fill the screen with dark grey first. Clear colours are
-                        // linear, so this is the same grey as when the main pass drew
-                        // straight into the sRGB output.
+                        // The sky covers every pixel no surface covers, so this grey
+                        // never shows. Clearing still tells the GPU it need not load
+                        // the old contents.
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: 0.05,
                             g: 0.05,
@@ -833,6 +854,8 @@ impl Renderer {
                     self.draw_item(&mut pass, i);
                 }
             }
+            // The sky fills every pixel that no surface covers.
+            self.sky.draw(&mut pass);
         }
 
         // The tone mapping pass: one full-screen triangle that reads the HDR texture
@@ -899,7 +922,7 @@ impl Renderer {
         // Anything closer than the near plane (0.01) is cut away. The scene is scaled
         // to a 3-unit box, so in Sponza 0.01 is about 10 cm. With 0.1 (about 1 m),
         // a wall the camera walked up to vanished and showed what was behind it.
-        let proj = Mat4::perspective(45f32.to_radians(), aspect, 0.01, 100.0);
+        let proj = Mat4::perspective(FOV_Y_DEGREES.to_radians(), aspect, 0.01, 100.0);
 
         // The same for every instance, so work it out once. `proj * view * model`
         // is read as `(proj * view) * model`, so this gives exactly the same numbers.
@@ -961,7 +984,7 @@ pub struct WindowRenderer {
 impl WindowRenderer {
     /// Sets up the GPU for this window and uploads `scene`. Panics if that fails:
     /// without a GPU there is nothing a window app can do.
-    pub async fn new(window: Arc<Window>, scene: &Scene) -> WindowRenderer {
+    pub async fn new(window: Arc<Window>, scene: &Scene, env: &Environment) -> WindowRenderer {
         let instance = create_instance();
 
         // `window.clone()` copies the `Arc` pointer, not the window itself.
@@ -994,6 +1017,7 @@ impl WindowRenderer {
             config.width,
             config.height,
             scene,
+            env,
         )
         .unwrap_or_else(|e| panic!("{e}"));
 
@@ -1042,10 +1066,6 @@ impl WindowRenderer {
     /// update, within a second.
     pub fn set_tone(&mut self, tone: Tone) {
         self.renderer.set_tone(tone);
-    }
-
-    pub fn set_sun(&mut self, sun: Sun) {
-        self.renderer.set_sun(sun);
     }
 
     /// Draws and shows one frame, seen from `camera`.

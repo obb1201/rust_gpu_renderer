@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use crate::brdf::Sun;
 use crate::camera::Camera;
+use crate::environment::Environment;
 use crate::renderer::{self, Renderer};
 use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
@@ -38,14 +38,14 @@ struct Offscreen {
 }
 
 /// Opens a GPU and sets up a renderer that draws into an offscreen texture of
-/// `width` x `height` pixels, with `scene` uploaded, the exposure and tone mapping set
-/// to `tone` and the sun to `sun`.
+/// `width` x `height` pixels, with `scene` and the sky `env` uploaded, and the
+/// exposure and tone mapping set to `tone`.
 fn open_offscreen(
     scene: &Scene,
     width: u32,
     height: u32,
     tone: Tone,
-    sun: Sun,
+    env: &Environment,
 ) -> Result<Offscreen, String> {
     // No window, so no surface: any GPU will do.
     let instance = renderer::create_instance();
@@ -71,9 +71,8 @@ fn open_offscreen(
 
     // The renderer takes ownership of the device and queue. We reach them
     // through `renderer.device` and `renderer.queue` from now on.
-    let mut renderer = Renderer::new(gpu.device, gpu.queue, FORMAT, width, height, scene)?;
+    let mut renderer = Renderer::new(gpu.device, gpu.queue, FORMAT, width, height, scene, env)?;
     renderer.set_tone(tone);
-    renderer.set_sun(sun);
     Ok(Offscreen {
         renderer,
         texture,
@@ -83,7 +82,7 @@ fn open_offscreen(
 }
 
 /// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
-/// mapped with `tone` and lit by `sun`, and saves it to `path` as a PNG.
+/// mapped with `tone` and lit by the sky `env` and its sun, and saves it to `path` as a PNG.
 pub fn capture(
     scene: &Scene,
     path: &Path,
@@ -91,14 +90,14 @@ pub fn capture(
     height: u32,
     camera: &Camera,
     tone: Tone,
-    sun: Sun,
+    env: &Environment,
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         texture,
         view,
         ..
-    } = open_offscreen(scene, width, height, tone, sun)?;
+    } = open_offscreen(scene, width, height, tone, env)?;
 
     // When the GPU copies a texture into a buffer, each row in the buffer must start
     // at a multiple of 256 bytes (COPY_BYTES_PER_ROW_ALIGNMENT). So we pad each row
@@ -185,8 +184,7 @@ pub fn capture(
 }
 
 /// Draws `frames` frames of `scene`, `width` x `height` pixels, seen from `camera` and
-/// tone mapped with `tone` and lit by `sun`, after
-/// some warm-up frames, and
+/// tone mapped with `tone` and lit by the sky `env`, after some warm-up frames, and
 /// prints the median, p95 and max time per frame: on the GPU (whole frame and each
 /// pass) and on the CPU.
 ///
@@ -200,14 +198,14 @@ pub fn bench(
     height: u32,
     camera: &Camera,
     tone: Tone,
-    sun: Sun,
+    env: &Environment,
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         view,
         gpu_label,
         ..
-    } = open_offscreen(scene, width, height, tone, sun)?;
+    } = open_offscreen(scene, width, height, tone, env)?;
 
     let mut cpu_ms = Vec::with_capacity(frames as usize);
     let mut gpu_times: Vec<GpuFrameTimes> = Vec::with_capacity(frames as usize);

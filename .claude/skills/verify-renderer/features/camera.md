@@ -26,7 +26,7 @@ Preconditions:
 
 Recipe, on `vulkan` and then `dx12`:
 
-- **Start.** `$run = pwsh -NoProfile -File $v launch -Backend vulkan | Select-Object -Last 1`, then `doctor`. Take `screenshot -Name before`.
+- **Start.** `$run = pwsh -NoProfile -File $v launch -Backend vulkan -ExtraArgs --env,uniform:2000 | Select-Object -Last 1` (a flat grey sky, so `bbox` works), then `doctor`. Take `screenshot -Name before`.
 - **Move.** `pwsh -NoProfile -File $v key -Run $run -Key W -Ms 1000`. `focus` is set and `foregroundAfter` is true. `pose` is about `0,1.03,3.08,0,-18.43`: about 3 units along the view direction from `0,2,6`. `screenshot -Name after-w`: the `bbox` height is about twice the `before` height. Then `key -Key S -Ms 1000` brings `pose` back to about `0,2,6` and the height back to about the `before` height.
 - **Look sideways.** `drag -Run $run -Dx 200 -Dy 0`. `pose` yaw is exactly `34.38`. `screenshot`: the `bbox` centre x moves left, from about 400 to about 50, with most of the teapot past the left edge. `drag -Dx -200 -Dy 0` brings yaw back to `0`.
 - **Look up.** `drag -Run $run -Dx 0 -Dy -100`. `pose` pitch goes from `-18.43` to `-1.25` (+17.19 degrees). `screenshot`: the `bbox` centre y moves down, from about 315 to about 515: looking up moves the scene down on screen. `drag -Dy 100` brings pitch back.

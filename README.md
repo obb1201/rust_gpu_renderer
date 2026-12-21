@@ -30,7 +30,7 @@ The full plan, with every step's checks and measured numbers, is in [docs/engine
 You need [Rust](https://rustup.rs) (stable, edition 2024) and PowerShell 7 for the scripts.
 
 ```powershell
-pwsh -File scripts/fetch-assets.ps1                                   # download Sponza (52.7 MB, once)
+pwsh -File scripts/fetch-assets.ps1                                   # download Sponza and the sky (73.4 MB, once)
 cargo run --release -- --scene assets/external/sponza/Sponza.gltf     # open Sponza
 cargo run --release                                                    # open the teapot
 cargo test                                                             # unit tests
@@ -63,6 +63,7 @@ All flags are listed in `CLAUDE.md` under "Commands".
 | `src/capture.rs` | Offscreen capture to PNG and the bench mode. |
 | `src/scene.rs` | The scene data: meshes, materials, instances and images. |
 | `src/gltf.rs`, `src/obj.rs` | Scene readers. |
+| `src/environment.rs`, `src/environment.wgsl` | The HDR sky: loading, cutting out and calibrating its sun, the cubemap, and the sky pass. |
 | `src/camera.rs` | The fly camera. |
 | `src/mips.rs` | Mipmap generation. |
 | `src/timing.rs` | GPU timestamps and timing statistics. |
@@ -70,6 +71,6 @@ All flags are listed in `CLAUDE.md` under "Commands".
 | `src/shader.wgsl` | The scene shaders. |
 | `src/math.rs`, `src/vertex.rs` | Vectors, matrices and the vertex layout. |
 | `tests/golden/` | Known-good images that captures are compared with. |
-| `scripts/fetch-assets.ps1` | Downloads Sponza at a pinned version. |
+| `scripts/fetch-assets.ps1` | Downloads Sponza at a pinned version and the default HDR sky, and checks both. |
 | `docs/engine-plan.md` | The plan. |
 | `docs/CHANGELOG.md` | What changed, and when. |

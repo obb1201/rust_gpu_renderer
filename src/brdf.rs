@@ -34,7 +34,8 @@ pub fn exposure(ev100: f32) -> f32 {
 pub struct Sun {
     /// From the surface toward the sun, in world space, length 1.
     pub direction: Vec3,
-    /// Linear red, green and blue, each from 0 to 1.
+    /// Linear red, green and blue: white (1, 1, 1) for `--sun`, the photo's sun
+    /// colour with luminance 1 for a sun cut out of the sky (each channel near 1).
     pub color: [f32; 3],
     /// The illuminance on a surface facing the sun, in lux.
     pub illuminance: f32,
@@ -47,10 +48,12 @@ impl Sun {
     /// sun stands above the far end, 10 degrees to the right. A ray cast against
     /// Sponza showed that only a sun along the atrium's long axis reaches its floor
     /// through the roof opening; 10 degrees off the axis keeps most of that floor
-    /// patch and also lights the left arcade.
+    /// patch and also lights the left arcade. The sky photo is turned so its sun
+    /// stands here too, unless `--env-rotate` says otherwise.
     pub const DEFAULT_AZIMUTH: f32 = 280.0;
-    /// The default sun's height above the horizon, in degrees: the sun in the sky
-    /// photo planned for PR 2.5 (Poly Haven's `kloofendal_48d_partly_cloudy`).
+    /// The default sun's height above the horizon, in degrees: the sun in the
+    /// default sky photo (Poly Haven's `kloofendal_48d_partly_cloudy`, measured
+    /// at 47.9). Used when that photo is missing.
     pub const DEFAULT_ELEVATION: f32 = 48.0;
     /// The default illuminance: a clear-day sun.
     pub const DEFAULT_LUX: f32 = 100_000.0;
@@ -59,10 +62,8 @@ impl Sun {
     /// The azimuth follows the camera's yaw, so a camera with yaw `azimuth` and
     /// pitch `elevation` looks straight at the sun.
     pub fn new(azimuth: f32, elevation: f32, lux: f32) -> Sun {
-        let (sin_az, cos_az) = azimuth.to_radians().sin_cos();
-        let (sin_el, cos_el) = elevation.to_radians().sin_cos();
         Sun {
-            direction: Vec3::new(cos_el * sin_az, sin_el, -cos_el * cos_az),
+            direction: direction(azimuth, elevation),
             color: [1.0; 3],
             illuminance: lux,
         }
@@ -72,6 +73,23 @@ impl Sun {
     pub fn pre_exposed(&self, exposure: f32) -> [f32; 3] {
         self.color.map(|c| c * self.illuminance * exposure)
     }
+}
+
+/// The direction (length 1) at `azimuth` and `elevation` degrees, in the camera's
+/// yaw and pitch convention: azimuth 0 is along -z, 90 along +x, and elevation 90
+/// straight up.
+pub fn direction(azimuth: f32, elevation: f32) -> Vec3 {
+    let (sin_az, cos_az) = azimuth.to_radians().sin_cos();
+    let (sin_el, cos_el) = elevation.to_radians().sin_cos();
+    Vec3::new(cos_el * sin_az, sin_el, -cos_el * cos_az)
+}
+
+/// The azimuth (0 to 360) and elevation of a direction of length 1, in degrees:
+/// the inverse of `direction`.
+pub fn azimuth_elevation(d: Vec3) -> (f32, f32) {
+    let azimuth = d.x.atan2(-d.z).to_degrees().rem_euclid(360.0);
+    let elevation = d.y.clamp(-1.0, 1.0).asin().to_degrees();
+    (azimuth, elevation)
 }
 
 impl Default for Sun {

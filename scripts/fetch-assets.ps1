@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Downloads the Khronos Sponza scene (glTF) into assets/external/sponza/.
+Downloads the Khronos Sponza scene (glTF) into assets/external/sponza/ and the
+default sky (an HDR photo) into assets/external/sky/.
 
 .DESCRIPTION
 Sponza is too big to keep in this repo (71 files, about 53 MB), so this script
@@ -15,6 +16,9 @@ How it works:
    check its blob hash, and only then give it its real name.
 3. Check the SHA-256 of Sponza.gltf and Sponza.bin against the hashes below.
    These are written here, not taken from the API, so a changed listing is caught.
+4. Download the sky, Poly Haven's kloofendal_48d_partly_cloudy_puresky at 4K
+   (20.7 MB, CC0), unless a copy with the right SHA-256 is already there, and
+   check its SHA-256 before giving it its real name.
 
 Running it again with good files downloads nothing and exits 0.
 A git blob hash is SHA-1 of "blob <size>", a zero byte, then the file's bytes.
@@ -36,6 +40,11 @@ $Sha256 = @{
     'Sponza.gltf' = '646C10CBC8FAB990CA29F363E90E2D65155F3A3569506852EB1434A9465B9501'
     'Sponza.bin'  = 'FDBDBFB6A76EDEB6626F28A1401BC1536BB1C864131A64E90FBC3DF2D2D191BD'
 }
+
+# The sky: Poly Haven's kloofendal_48d_partly_cloudy_puresky, 4K (CC0).
+$SkyFile = 'kloofendal_48d_partly_cloudy_puresky_4k.hdr'
+$SkyUrl = "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/$SkyFile"
+$SkySha256 = '3061C00A16ECAE748E84FD6C44C04804F539C118BB66325DB858BAD87B11BF88'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $repoRoot 'assets/external/sponza'
@@ -96,3 +105,24 @@ $seconds = [math]::Round($timer.Elapsed.TotalSeconds, 1)
 Write-Host "Downloaded $downloadedFiles of $($files.Count) files ($mb MB) in $seconds s."
 Write-Host "Verified: all $($files.Count) git blob hashes, SHA-256 of $($Sha256.Keys -join ' and ')."
 Write-Host "Sponza is in $target"
+
+# The default sky: one file from Poly Haven, checked against the SHA-256 below.
+$skyDir = Join-Path $repoRoot 'assets/external/sky'
+$skyPath = Join-Path $skyDir $SkyFile
+New-Item -ItemType Directory -Force $skyDir | Out-Null
+if ((Test-Path $skyPath) -and (Get-FileHash $skyPath -Algorithm SHA256).Hash -eq $SkySha256) {
+    Write-Host "Sky: $SkyFile is already there and verified."
+} else {
+    $partial = "$skyPath.partial"
+    Write-Host "Downloading $SkyFile (20.7 MB)"
+    $skyTimer = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-WebRequest -Uri $SkyUrl -Headers @{ 'User-Agent' = 'fetch-assets' } -OutFile $partial
+    $got = (Get-FileHash $partial -Algorithm SHA256).Hash
+    if ($got -ne $SkySha256) {
+        Remove-Item $partial
+        throw "${SkyFile}: SHA-256 $got, expected $SkySha256"
+    }
+    Move-Item -Force $partial $skyPath
+    Write-Host "Sky: downloaded and verified $SkyFile in $([math]::Round($skyTimer.Elapsed.TotalSeconds, 1)) s."
+}
+Write-Host "The sky is in $skyDir"

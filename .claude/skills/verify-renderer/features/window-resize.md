@@ -18,7 +18,7 @@ When the user resizes the window, the image fills the new size and keeps its pro
 
 Preconditions:
 
-- An instance launched by this run, with a passing `doctor`.
+- An instance launched by this run with `-ExtraArgs --env,uniform:2000` (a flat grey sky, so `bbox` and `coveredFraction` work; see SKILL.md), with a passing `doctor`.
 
 - **Before.** Run `pwsh -NoProfile -File $v screenshot -Run $run -Name before-resize`. The size is `800x600`.
 - **Wide resize.** Run `pwsh -NoProfile -File $v resize -Run $run -Width 1200 -Height 500`. `clientAfter` is about `1184x461`.

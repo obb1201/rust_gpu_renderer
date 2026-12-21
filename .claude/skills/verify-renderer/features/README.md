@@ -8,6 +8,8 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - `pwsh -NoProfile -File $v build` succeeded after your last source change.
 - No renderer from an earlier run of yours is still running. If one is, `close` it first (see Gotchas).
 - Model: `assets/teapot.obj`, the Utah teapot, 3644 vertices and 6320 triangles.
+- The sky photo is in `assets/external/sky/` (run `pwsh -File scripts/fetch-assets.ps1` once; a second run downloads nothing). Without it the renderer falls back to a flat sky and the golden images do not match.
+- For screenshot checks, launch with `-ExtraArgs --env,uniform:2000` (a flat grey sky), so `coveredFraction` and `bbox` measure the teapot, not the sky photo.
 
 ## Driving conventions
 
