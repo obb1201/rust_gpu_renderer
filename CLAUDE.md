@@ -50,6 +50,7 @@ Decided:
 - **wgpu is the only backend.** It runs on top of Vulkan, DX12 and Metal, so one codebase works everywhere, and the backend can be picked at startup (for example Vulkan or DX12 on Windows).
 - A raw backend (`ash` for Vulkan, the `windows` crate for DX12) is added only when wgpu can't do something the plan needs, shown by a measurement or a missing feature, not to learn the API. Measured on 2026-12-18: wgpu 30 exposes ray query, ray tracing pipelines and mesh shaders on Vulkan (experimental), but not on DX12. No shared backend trait until a second backend exists.
 - Windowing: `winit` 0.30, using the `ApplicationHandler` trait. Shaders: WGSL.
+- **Nothing to install** (operator, 2026-12-20). The shipped program is one `.exe` that runs on a clean Windows PC without installing anything: no DLLs next to it, no runtime installers, no tools. Crates compiled into the exe are fine. It may load only DLLs that come with Windows (for example `d3d12.dll`, `dxgi.dll`, the `api-ms-win-crt-*` UCRT) or with the GPU driver (`vulkan-1.dll`). So DXC is built in (`static-dxc`, never a separate `dxcompiler.dll`), the MSVC C runtime is linked statically (`+crt-static`), and assets are loaded from files the app ships or downloads, never from another program.
 
 Code layout:
 

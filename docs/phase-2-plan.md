@@ -20,7 +20,7 @@ At the end of phase 2:
 
 | PR | Depends on | Files it may touch | Waits for your review |
 |---|---|---|---|
-| 2.0 `dxc` | trunk | `Cargo.toml`, `src/renderer.rs` (`create_instance` only) | no |
+| 2.0 `single-exe` | trunk | `Cargo.toml`, new `.cargo/config.toml`, `src/renderer.rs` (`create_instance` only), `.claude/skills/verify-renderer/` | no |
 | 2.1 `flip-compare` | trunk | new `src/bin/imgcheck.rs`, `Cargo.toml`, `.claude/skills/verify-renderer/` | no |
 | 2.2 `gltf-materials` | trunk | `src/gltf.rs`, `src/scene.rs`, `src/vertex.rs`, `src/mips.rs`, `src/renderer.rs` (vertex layout and texture upload only), `Cargo.toml`, `tests/data/` | no |
 | 2.3 `pbr-direct` | 2.0, 2.1, 2.2 | `src/renderer.rs`, `src/shader.wgsl`, `src/tonemap.rs`, `src/tonemap.wgsl`, new `src/brdf.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/` | **yes**, the look changes |
@@ -30,7 +30,7 @@ At the end of phase 2:
 | 2.7 `sun-shadow` | 2.6 | `src/renderer.rs`, `src/shader.wgsl`, new `src/shadow.rs`, `tests/golden/` | **yes**, the look changes |
 
 ```text
-2.0 dxc ------------\
+2.0 single-exe -----\
 2.1 flip-compare ----+--> 2.3 pbr-direct -> 2.4 depth-prepass -> 2.5 environment -> 2.6 ibl -> 2.7 sun-shadow
 2.2 gltf-materials --/
 ```
@@ -188,15 +188,15 @@ The current metric misses a half-stop brightness change completely. FLIP sees it
 - Phase 2 renderer against the prototype's brute-force spheres: 0.05 counts as a match (split-sum scored 0.043).
 - The Khronos screenshots have other cameras and skies. They are a check by eye, not a score.
 
-## 2.0 `dxc`: compile DX12 shaders with DXC
+## 2.0 `single-exe`: DXC built in, C runtime linked statically
 
-Why: the operator chose DXC (decision 7). wgpu's default DX12 compiler, FXC, took 16.5 s and 24.6 s on a loop-heavy prototype shader, against 0.82 s with DXC, and DXC supports newer shader models that later phases (ray tracing) need.
+Why: the operator chose DXC (decision 7) and a program that needs nothing installed (decision 8). Today the release exe imports `vcruntime140.dll`, which a clean Windows PC may not have. wgpu's default DX12 compiler, FXC, took 16.5 s and 24.6 s on a loop-heavy prototype shader, against 0.82 s with DXC, and DXC supports newer shader models that later phases (ray tracing) need.
 
 - [ ] Depends on: trunk.
-- [ ] Files: `Cargo.toml` (wgpu feature `static-dxc`), `src/renderer.rs` (`create_instance` only).
-- [ ] Change: turn on `static-dxc` and set the DX12 shader compiler to static DXC in the instance's backend options. Check the exact field names in the wgpu 30 source under `~/.cargo/registry/src`. Vulkan is unchanged.
+- [ ] Files: `Cargo.toml` (wgpu feature `static-dxc`), new `.cargo/config.toml` (`[target.x86_64-pc-windows-msvc] rustflags = ["-C", "target-feature=+crt-static"]`), `src/renderer.rs` (`create_instance` only), `.claude/skills/verify-renderer/`.
+- [ ] Change: turn on `static-dxc` and set the DX12 shader compiler to static DXC in the instance's backend options. Check the exact field names in the wgpu 30 source under `~/.cargo/registry/src`. Vulkan is unchanged. Link the MSVC C runtime statically through `.cargo/config.toml`. Add a `verify.ps1 imports` command that lists the DLLs the release exe imports and fails on any DLL outside an allowed list (Windows system DLLs, the `api-ms-win-*` sets, `vulkan-1.dll`, `opengl32.dll`).
 - [ ] Result you see: the same pictures. The release exe grows by about 22.6 MB (7.9 MB to 30.5 MB measured in the prototype).
-- [ ] Unit: `cargo test` passes.
+- [ ] Unit: `cargo test` passes. `verify.ps1 imports` passes and shows no `vcruntime140.dll`, `msvcp140.dll` or `dxcompiler.dll`. Copy the release exe alone into an empty folder and run `--capture` there with the Sponza path given in full: it saves the PNG.
 - [ ] Live: on DX12, both goldens match with mean FLIP at most 0.02 (record whether they are byte-identical). A `RUST_LOG=info` run on DX12 shows DXC in use, or another check proves it, for example a shader that FXC rejects. On Vulkan both goldens are byte-identical.
 - [ ] Perf: DX12 bench at both poses passes the phase 1 rule against trunk. Record the release exe size and the DX12 time from start to the first saved frame, before and after.
 
@@ -301,6 +301,7 @@ Why: after 2.5 the sun gives 65% of the light, and without a shadow it reaches t
 5. **Shadow: yes**, one sun shadow map in phase 2 (PR 2.7).
 6. **Energy compensation: yes**, as UE5 and Filament do. Rough metals come out brighter than the glTF Sample Viewer draws them.
 7. **DX12 shader compiler: DXC** (wgpu's `static-dxc` feature) from PR 2.0 on, for fast compiles and a modern shader model, at +22.6 MB of exe size.
+8. **Nothing to install.** The program ships as one `.exe` that runs on a clean Windows PC. Crates compiled into it are fine; DLLs next to it, runtime installers and other tools are not. PR 2.0 links the C runtime statically and checks the exe's DLL imports.
 
 ## What this plan does not prove yet
 
