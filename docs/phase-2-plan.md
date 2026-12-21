@@ -21,12 +21,12 @@ At the end of phase 2:
 | PR | Depends on | Files it may touch | Waits for your review |
 |---|---|---|---|
 | 2.0 `single-exe` | trunk | `Cargo.toml`, new `.cargo/config.toml`, `src/renderer.rs` (`create_instance` only), `.claude/skills/verify-renderer/` | no |
-| 2.1 `flip-compare` | trunk | new `src/bin/imgcheck.rs`, `Cargo.toml`, `.claude/skills/verify-renderer/` | no |
+| 2.1 `flip-compare` | trunk | new `tools/imgcheck/` (its own crate), `Cargo.toml` (workspace), `.claude/skills/verify-renderer/` | no |
 | 2.2 `gltf-materials` | trunk | `src/gltf.rs`, `src/scene.rs`, `src/vertex.rs`, `src/mips.rs`, `src/renderer.rs` (vertex layout and texture upload only), `Cargo.toml`, `tests/data/` | no |
 | 2.3 `pbr-direct` | 2.0, 2.1, 2.2 | `src/renderer.rs`, `src/shader.wgsl`, `src/tonemap.rs`, `src/tonemap.wgsl`, new `src/brdf.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/` | **yes**, the look changes |
 | 2.4 `depth-prepass` | 2.3 | `src/renderer.rs`, `src/shader.wgsl` | no |
 | 2.5 `environment` | 2.4 | new `src/environment.rs`, new `src/environment.wgsl`, `src/renderer.rs`, `src/main.rs`, `src/capture.rs`, `Cargo.toml`, `scripts/fetch-assets.ps1`, `tests/golden/` | **yes**, the sky appears |
-| 2.6 `ibl` | 2.5 | `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `src/bin/imgcheck.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/` | **yes**, the look changes |
+| 2.6 `ibl` | 2.5 | `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `tools/imgcheck/src/main.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/` | **yes**, the look changes |
 | 2.7 `sun-shadow` | 2.6 | `src/renderer.rs`, `src/shader.wgsl`, new `src/shadow.rs`, `tests/golden/` | **yes**, the look changes |
 
 ```text
@@ -204,13 +204,13 @@ Why: the operator chose DXC (decision 7) and a program that needs nothing instal
 
 Why: every later PR changes how things look. The current metric (`changedFraction`) reports 0 for a +0.5 EV brightness change, so it cannot judge shading changes.
 
-- [ ] Depends on: trunk.
-- [ ] Files: new `src/bin/imgcheck.rs`, `Cargo.toml` (add `nv-flip`), `.claude/skills/verify-renderer/scripts/verify.ps1`, `.claude/skills/verify-renderer/features/capture.md`.
-- [ ] Change: add a second binary, `imgcheck flip <a.png> <b.png> [--heatmap out.png]`, which prints mean, p95, p99 and max FLIP. `verify.ps1 compare` calls it and adds `meanFlip` and `p99Flip` to its JSON, and takes `-MaxFlip F` (default: no limit, so old calls behave as before).
-- [ ] Result you see: `compare` prints the FLIP fields next to `changedFraction`.
-- [ ] Unit: a test in `imgcheck.rs` scores an image against itself as 0, and against a copy with one channel shifted by 64 as above 0.1.
-- [ ] Live: rerun the calibration table above with `compare`. The same-build pair gives 0, Vulkan against DX12 gives 0.0086 plus or minus 0.002, and +0.25 EV gives 0.133 plus or minus 0.01.
-- [ ] Perf: no file the renderer exe is built from changes. Prove it with `git diff --stat` and one bench run at the golden pose that passes the phase 1 rule.
+- [x] Depends on: trunk (branched from `engine/phase2-plan`).
+- [x] Files: new `tools/imgcheck/Cargo.toml` and `tools/imgcheck/src/main.rs`, `Cargo.toml` (workspace, `default-run`, `opt-level = 3` for `imgcheck` in debug builds), `Cargo.lock`, `.claude/skills/verify-renderer/` (`scripts/verify.ps1`, `SKILL.md`, `features/capture.md`). Changed from the plan: `imgcheck` is its own crate in the workspace, not `src/bin/imgcheck.rs`. As a second binary of the renderer's package, `nv-flip` joined the renderer's dependency list, which changes the renderer's build hash: its release exe kept its size (9,771,520 bytes) but 1,089,337 bytes of it moved. As its own crate, the renderer's inputs do not change and cargo reports it `Fresh`.
+- [x] Change: `imgcheck flip <a.png> <b.png> [--heatmap out.png]` prints `{"mean": .., "p95": .., "p99": .., "max": ..}` (`a` is FLIP's reference; exit 2 for bad arguments, 1 for unreadable files or different sizes). `verify.ps1 compare` calls `target/debug/imgcheck.exe`, adds `meanFlip` and `p99Flip` to its JSON, takes `-MaxFlip F` (default: no limit) and `-Heatmap <png>`. It uses `nv-flip` 0.1.2, the version the calibration used (0.2.0 exists).
+- [x] Result you see: `compare` prints `meanFlip` and `p99Flip` after `exactDifferentPixels`. A 1280x720 pair takes about 0.5 s in `imgcheck` (built with `opt-level = 3` in debug too) and 1.5 s for the whole `compare`.
+- [x] Unit: `cargo test` runs 5 tests in `imgcheck` (an image against itself scores 0; one channel shifted by 64 scores above 0.1; different sizes are an error; nearest-rank percentiles; argument parsing) and the 88 renderer tests. `cargo clippy --all-targets` and `cargo fmt --check` pass and cover both crates.
+- [x] Live: the calibration table, rerun on 2026-12-20 with fresh debug captures and `compare` (Vulkan unless named, golden pose, 1280x720). Same build twice: mean FLIP 0 (also golden against a new capture: 0). Vulkan against DX12: 0.008662 (p99 0.0528). +0.1 EV: 0.0686. +0.25 EV: 0.1334. +0.5 EV: 0.2221. +1 EV: 0.3706. AgX against ACES: 0.3957. Camera moved 0.01 units along x: 0.1596. All match the table above to its printed digits. `-MaxFlip 0.005` fails the Vulkan against DX12 pair with exit 1, and `-MaxFlip 0.02` passes it.
+- [x] Perf: the renderer exe did not change. `git diff --stat` touches no file under `src/`, `assets/` or `tests/`, and `cargo build --release -v` prints `Fresh rust_gpu_renderer`. A clean build of each commit differs only in the 20 bytes that also differ between two builds of the same commit (the link time stamp and the PDB id). Bench, golden pose, 2560x1440, 600 frames, trunk and PR runs alternated 5 times: Vulkan 0.2191 ms against 0.2191 ms, DX12 0.2253 ms against 0.2150 ms. Both pass the phase 1 rule.
 
 ## 2.2 `gltf-materials`: read every texture and tangent
 
@@ -270,7 +270,7 @@ Why: the sky supplies all light in 2.6 and the sun's direction and strength now.
 Why: reflections and soft sky light are what make metal and stone read as real (gap ranks 1, 2 and 6).
 
 - [ ] Depends on: 2.5.
-- [ ] Files: `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `src/bin/imgcheck.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/`.
+- [ ] Files: `src/environment.rs`, `src/environment.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/brdf.rs`, `tools/imgcheck/src/main.rs`, new `examples/make_spheres.rs`, new `tests/data/spheres.gltf` and `.bin`, `tests/golden/`, `.claude/skills/verify-renderer/`.
 - [ ] Change: compute passes build the prefiltered cube (256x256, 6 levels, roughness = level / 5, 256 GGX samples with filtered importance sampling) and a 128x128 `Rgba16Float` lookup table with Filament's multiscatter `DFG1` and `DFG2`. The CPU projects the sun-free sky onto 9 SH coefficients. The shader replaces the constant ambient with split-sum specular, SH9 diffuse weighted by `1 - specular albedo`, and Filament's energy compensation. Startup prints each pipeline's compile time. `examples/make_spheres.rs` writes the 6x2 sphere grid used by the furnace test. `imgcheck furnace <png>` prints each sphere's mean. `verify.ps1` gets a `furnace` command.
 - [ ] Result you see: the metal spheres mirror the sky, and Sponza's lamps and chains reflect it.
 - [ ] Unit: `cargo test` passes. The CPU SH projection of a constant sky of 1 gives `L00 = 2√π` (about 3.545) and every other coefficient 0.

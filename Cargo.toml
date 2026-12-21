@@ -2,6 +2,7 @@
 name = "rust_gpu_renderer"
 version = "0.1.0"
 edition = "2024"
+default-run = "rust_gpu_renderer"
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["derive"] }
@@ -20,4 +21,15 @@ winit = "0.30.13"
 # Our own code keeps the debug default (opt-level 0), so it is still easy to step
 # through in a debugger. Dependencies compile once, so this costs little build time.
 [profile.dev.package."*"]
+opt-level = 3
+
+# imgcheck (tools/imgcheck) is a dev tool for verify.ps1, not shipped. It is its own
+# crate so its dependencies (nv-flip compiles FLIP's C++ code) never reach the
+# renderer exe. Plain `cargo build`, `cargo test` and `cargo clippy` cover both crates.
+[workspace]
+members = ["tools/imgcheck"]
+default-members = [".", "tools/imgcheck"]
+
+# verify.ps1 runs the debug imgcheck; optimised, it scores a 1280x720 pair in half the time.
+[profile.dev.package.imgcheck]
 opt-level = 3
