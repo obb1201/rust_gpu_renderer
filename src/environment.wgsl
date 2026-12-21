@@ -94,6 +94,131 @@ fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(mip_out, id.xy, id.z, sum * 0.25);
 }
 
+// --- Specular sky light: GGX importance sampling (Karis 2013, "Image-Based
+// Lighting"; Filament, "Processing light probes" and "Pre-filtered importance
+// sampling").
+
+// The same clamp as shader.wgsl: never use alpha 0.
+const MIN_ALPHA: f32 = 0.002;
+
+// Point `i` of `n` of the Hammersley set: evenly spread points in the unit square.
+fn hammersley(i: u32, n: u32) -> vec2<f32> {
+    return vec2<f32>(f32(i) / f32(n), f32(reverseBits(i)) * 2.3283064365386963e-10);
+}
+
+// A GGX half vector around +z for the random point `xi`.
+fn ggx_half_vector(xi: vec2<f32>, alpha: f32) -> vec3<f32> {
+    let phi = 2.0 * PI * xi.x;
+    let cos_t = sqrt((1.0 - xi.y) / (1.0 + (alpha * alpha - 1.0) * xi.y));
+    let sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+    return vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t);
+}
+
+// Copies of `d_ggx` and `v_smith` in shader.wgsl.
+fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let f = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * f * f);
+}
+
+fn v_smith(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / (gv + gl);
+}
+
+struct PrefilterParams {
+    // This level's perceptual roughness.
+    roughness: f32,
+    samples: u32,
+    // The face size of the sky cube's level 0.
+    source_size: f32,
+    pad: f32,
+};
+
+@group(0) @binding(8) var prefilter_in: texture_cube<f32>;
+@group(0) @binding(9) var prefilter_sampler: sampler;
+@group(0) @binding(10) var prefilter_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(11) var<uniform> prefilter: PrefilterParams;
+
+// One level of the prefiltered cube: for each texel's direction n, the sky as a
+// surface of this roughness reflects it, assuming n = v = r (the split sum).
+@compute @workgroup_size(8, 8, 1)
+fn prefilter_cube(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(prefilter_out).x;
+    if id.x >= size || id.y >= size {
+        return;
+    }
+    let n = cube_direction(id.z, id.x, id.y, size);
+    if prefilter.roughness == 0.0 {
+        // A mirror: the sky itself, read from the level with this level's texel size.
+        let c = textureSampleLevel(prefilter_in, prefilter_sampler, n, log2(prefilter.source_size / f32(size)));
+        textureStore(prefilter_out, id.xy, id.z, vec4<f32>(c.rgb, 1.0));
+        return;
+    }
+    let alpha = max(prefilter.roughness * prefilter.roughness, MIN_ALPHA);
+    // A frame around n: tangent, bitangent, n.
+    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.999);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    // The solid angle of one sky texel at level 0.
+    let texel_solid_angle = 4.0 * PI / (6.0 * prefilter.source_size * prefilter.source_size);
+    var sum = vec3<f32>(0.0);
+    var weight = 0.0;
+    for (var i = 0u; i < prefilter.samples; i++) {
+        let h_local = ggx_half_vector(hammersley(i, prefilter.samples), alpha);
+        let h = t * h_local.x + b * h_local.y + n * h_local.z;
+        let l = 2.0 * dot(n, h) * h - n;
+        let n_dot_l = dot(n, l);
+        if n_dot_l > 0.0 {
+            // Filtered importance sampling: read a blurrier level where a sample
+            // stands for a larger solid angle, which removes the noise of 256 samples.
+            // With n = v, the pdf of l is D / 4.
+            let pdf = d_ggx(max(h_local.z, 1e-4), alpha) / 4.0;
+            let sample_solid_angle = 1.0 / (f32(prefilter.samples) * pdf);
+            let level = max(0.5 * log2(sample_solid_angle / texel_solid_angle) + 1.0, 0.0);
+            sum += textureSampleLevel(prefilter_in, prefilter_sampler, l, level).rgb * n_dot_l;
+            weight += n_dot_l;
+        }
+    }
+    textureStore(prefilter_out, id.xy, id.z, vec4<f32>(sum / weight, 1.0));
+}
+
+@group(0) @binding(12) var dfg_out: texture_storage_2d<rgba16float, write>;
+
+// The DFG lookup table with Filament's multiple-scattering terms ("Specular BRDF
+// integration", "Energy loss in specular reflectance"): for N·V along x and
+// perceptual roughness along y, with V the GGX lobe's visibility term, red holds
+// DFG1 = sum of V * Fc and green DFG2 = sum of V, with Fc = (1 - V·H)^5. The share of
+// uniform light the lobe reflects for a given f0 is then mix(DFG1, DFG2, f0).
+@compute @workgroup_size(8, 8, 1)
+fn dfg_table(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(dfg_out);
+    if id.x >= size.x || id.y >= size.y {
+        return;
+    }
+    let n_dot_v = (f32(id.x) + 0.5) / f32(size.x);
+    let roughness = (f32(id.y) + 0.5) / f32(size.y);
+    let alpha = max(roughness * roughness, MIN_ALPHA);
+    // The normal is +z, the viewer in the x-z plane.
+    let v = vec3<f32>(sqrt(1.0 - n_dot_v * n_dot_v), 0.0, n_dot_v);
+    let samples = 1024u;
+    var sum = vec2<f32>(0.0);
+    for (var i = 0u; i < samples; i++) {
+        let h = ggx_half_vector(hammersley(i, samples), alpha);
+        let v_dot_h = dot(v, h);
+        let l = 2.0 * v_dot_h * h - v;
+        if l.z > 0.0 && v_dot_h > 0.0 {
+            // BRDF * N·L / pdf without Fresnel, with pdf = D * N·H / (4 V·H).
+            let g = v_smith(n_dot_v, l.z, alpha) * 4.0 * l.z * v_dot_h / h.z;
+            let fc = pow(1.0 - v_dot_h, 5.0);
+            sum += vec2<f32>(g * fc, g);
+        }
+    }
+    textureStore(dfg_out, id.xy, vec4<f32>(sum / f32(samples), 0.0, 1.0));
+}
+
 // --- The sky pass: one full-screen triangle at the far plane, behind everything.
 
 // Must match `SkyParams` in environment.rs: five 16-byte slots.

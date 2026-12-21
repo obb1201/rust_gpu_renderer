@@ -1,9 +1,13 @@
 //! The sky: an HDR photo that lights the scene and is drawn behind it.
 //!
 //! Loading (`load`, CPU only) decodes an equirectangular `.hdr` image, finds the sun
-//! in it, cuts the sun out and turns it into the analytic `Sun`, and calibrates the
-//! whole photo to real units. The GPU part (`build_cube`, `SkyPass`) turns the photo
-//! into a cubemap with all mips and draws it, plus a sun disc, behind the scene.
+//! in it, cuts the sun out and turns it into the analytic `Sun`, calibrates the
+//! whole photo to real units, and projects what is left onto 9 spherical harmonics
+//! (`Sh9`) for diffuse sky light. The GPU part (`SkyPass`) turns the photo into a
+//! cubemap with all mips and draws it, plus a sun disc, behind the scene, and builds
+//! what the scene's shader needs for specular sky light (`SkyLight`): the cube
+//! prefiltered for each roughness and the DFG lookup table (Karis 2013, "Split Sum
+//! Approximation"; Filament, "Image based lights").
 //!
 //! Directions follow the camera's yaw and pitch convention (see `brdf::Sun::new`):
 //! azimuth 0 looks along -z, 90 along +x, and the elevation is the height above the
@@ -19,6 +23,7 @@ use wgpu::util::DeviceExt;
 use crate::brdf::{Sun, azimuth_elevation, direction};
 use crate::camera::Camera;
 use crate::math::Vec3;
+use crate::parallel;
 
 /// The default sky: Poly Haven's `kloofendal_48d_partly_cloudy_puresky` (CC0), 4K,
 /// downloaded by `scripts/fetch-assets.ps1`.
@@ -45,6 +50,22 @@ pub const STORAGE_SCALE: f32 = 1.0 / 2048.0;
 /// The size of each cube face at mip level 0.
 const CUBE_SIZE: u32 = 1024;
 
+/// The prefiltered cube for specular sky light: the face size of its sharpest level,
+/// and its level count. Level `i` holds the sky as a surface of roughness
+/// `i / (PREFILTERED_LEVELS - 1)` reflects it.
+const PREFILTERED_SIZE: u32 = 256;
+pub const PREFILTERED_LEVELS: u32 = 6;
+
+/// GGX samples per texel of the prefiltered cube.
+const PREFILTER_SAMPLES: u32 = 256;
+
+/// The DFG lookup table's size: N·V along x, roughness along y.
+const DFG_SIZE: u32 = 128;
+
+/// Spherical harmonics coefficients of bands 0 to 2 (9 of them), red, green and blue
+/// each, in the order of `sh_basis`.
+pub type Sh9 = [[f32; 3]; 9];
+
 /// Where the sky comes from: `--env <file.hdr>` or `--env uniform:<nits>`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvSource {
@@ -67,11 +88,19 @@ pub struct Environment {
     /// The sun cut out of the photo, in world space and lux. `None` when no pixel is
     /// above `SUN_THRESHOLD`.
     pub sun: Option<Sun>,
+    /// The sky without its sun, in nits and world directions, projected onto 9
+    /// spherical harmonics: the diffuse sky light.
+    pub sh: Sh9,
 }
 
 impl Environment {
     /// A sky of `nits` in every direction: one pixel, no sun.
     pub fn uniform(nits: f32) -> Environment {
+        // A constant projects onto band 0 only: nits times the integral of Y00 over
+        // the sphere, 0.282095 * 4π = 2√π. (Projecting the single pixel would treat
+        // it as one direction.)
+        let mut sh = [[0.0; 3]; 9];
+        sh[0] = [nits * 2.0 * std::f32::consts::PI.sqrt(); 3];
         Environment {
             width: 1,
             height: 1,
@@ -79,6 +108,7 @@ impl Environment {
             nits_per_unit: 1.0,
             rotation: 0.0,
             sun: None,
+            sh,
         }
     }
 }
@@ -143,6 +173,13 @@ pub fn load(
         }
         _ => println!("Sun: none in the sky (no pixel above {SUN_THRESHOLD})"),
     }
+    let start = Instant::now();
+    let sh = project_sh(width, height, &rgb, rotation, nits_per_unit);
+    println!(
+        "Sky SH9: projected in {:.1} ms, mean radiance {:.0} nits",
+        start.elapsed().as_secs_f64() * 1000.0,
+        luminance(sh[0]) / (2.0 * std::f32::consts::PI.sqrt())
+    );
     Ok(Environment {
         width,
         height,
@@ -150,6 +187,7 @@ pub fn load(
         nits_per_unit,
         rotation,
         sun,
+        sh,
     })
 }
 
@@ -269,6 +307,103 @@ fn calibrate(found: &PhotoSun, rotation: f32, sun_lux: f32) -> (Sun, f32) {
     (sun, nits_per_unit)
 }
 
+/// The real spherical harmonics of bands 0 to 2 at direction `d` (length 1). The
+/// shader's `sky_irradiance` uses the same order, with the constants folded into the
+/// coefficients by `irradiance_coefficients`.
+fn sh_basis(d: Vec3) -> [f32; 9] {
+    [
+        0.282_095,
+        0.488_603 * d.y,
+        0.488_603 * d.z,
+        0.488_603 * d.x,
+        1.092_548 * d.x * d.y,
+        1.092_548 * d.y * d.z,
+        0.315_392 * (3.0 * d.z * d.z - 1.0),
+        1.092_548 * d.x * d.z,
+        0.546_274 * (d.x * d.x - d.y * d.y),
+    ]
+}
+
+/// Projects a `width` x `height` equirectangular image (top row first, photo
+/// directions) onto `Sh9`, turned by `rotation` degrees and scaled by `scale`. Each
+/// pixel counts with the exact solid angle of its row's band, so a constant image
+/// gives exactly `2√π` times the constant in band 0. Rows run on all cores.
+fn project_sh(width: u32, height: u32, rgb: &[f32], rotation: f32, scale: f32) -> Sh9 {
+    // The world azimuth of each column, as sine and cosine.
+    let columns: Vec<(f32, f32)> = (0..width)
+        .map(|x| {
+            let azimuth = ((x as f32 + 0.5) / width as f32 - 0.5) * 360.0 + rotation;
+            azimuth.to_radians().sin_cos()
+        })
+        .collect();
+    let rows: Vec<u32> = (0..height).collect();
+    let row_sums = parallel::map(&rows, |&y| {
+        let elevation = |row: f32| (90.0 - row * 180.0 / height as f32).to_radians();
+        let solid_angle = std::f32::consts::TAU / width as f32
+            * (elevation(y as f32).sin() - elevation(y as f32 + 1.0).sin());
+        let (sin_el, cos_el) = elevation(y as f32 + 0.5).sin_cos();
+        let mut sum = [[0f64; 3]; 9];
+        for (x, &(sin_az, cos_az)) in columns.iter().enumerate() {
+            let d = Vec3::new(cos_el * sin_az, sin_el, -cos_el * cos_az);
+            let i = 3 * (y as usize * width as usize + x);
+            for (k, b) in sh_basis(d).iter().enumerate() {
+                for c in 0..3 {
+                    sum[k][c] += f64::from(rgb[i + c] * b);
+                }
+            }
+        }
+        sum.map(|k| k.map(|c| c * f64::from(solid_angle)))
+    });
+    let mut sh = [[0f32; 3]; 9];
+    for row in row_sums {
+        for k in 0..9 {
+            for c in 0..3 {
+                sh[k][c] += (row[k][c] * f64::from(scale)) as f32;
+            }
+        }
+    }
+    sh
+}
+
+/// Turns the sky's radiance `Sh9` into the coefficients the shader's
+/// `sky_irradiance` evaluates: irradiance divided by π, the light a white Lambert
+/// surface reflects (Ramamoorthi and Hanrahan 2001, "An Efficient Representation for
+/// Irradiance Environment Maps"). Band `l` is scaled by the cosine lobe's `A_l / π`
+/// (1, 2/3, 1/4), and each basis constant is folded in, so the shader evaluates a
+/// plain polynomial in x, y and z.
+pub fn irradiance_coefficients(sh: &Sh9) -> Sh9 {
+    const FACTORS: [f32; 9] = [
+        0.282_095,
+        0.488_603 * 2.0 / 3.0,
+        0.488_603 * 2.0 / 3.0,
+        0.488_603 * 2.0 / 3.0,
+        1.092_548 / 4.0,
+        1.092_548 / 4.0,
+        0.315_392 / 4.0,
+        1.092_548 / 4.0,
+        0.546_274 / 4.0,
+    ];
+    std::array::from_fn(|k| sh[k].map(|c| c * FACTORS[k]))
+}
+
+/// A copy of `sky_irradiance` in shader.wgsl: irradiance / π at normal `n`, from
+/// `irradiance_coefficients`.
+#[cfg(test)]
+fn eval_irradiance(c: &Sh9, n: Vec3) -> [f32; 3] {
+    let terms = [
+        1.0,
+        n.y,
+        n.z,
+        n.x,
+        n.x * n.y,
+        n.y * n.z,
+        3.0 * n.z * n.z - 1.0,
+        n.x * n.z,
+        n.x * n.x - n.y * n.y,
+    ];
+    std::array::from_fn(|ch| (0..9).map(|k| c[k][ch] * terms[k]).sum())
+}
+
 /// Cosine of the sun disc's angular radius.
 fn sun_disc_cos_radius() -> f32 {
     (SUN_DIAMETER_DEGREES / 2.0).to_radians().cos()
@@ -322,16 +457,52 @@ struct ConvertParams {
     height: u32,
 }
 
-/// Draws the sky cube and the sun disc behind the scene, inside the main pass.
+/// What one level of the prefilter reads. Must match `PrefilterParams` in
+/// environment.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PrefilterParams {
+    roughness: f32,
+    samples: u32,
+    source_size: f32,
+    pad: f32,
+}
+
+/// The compute pipelines that build the sky's textures, one per entry point of
+/// environment.wgsl.
+struct ComputePipelines {
+    convert: wgpu::ComputePipeline,
+    downsample: wgpu::ComputePipeline,
+    prefilter: wgpu::ComputePipeline,
+    dfg: wgpu::ComputePipeline,
+}
+
+/// What the scene's shader reads for specular sky light, in the split sum.
+pub struct SkyLight {
+    /// The sky prefiltered for each roughness: a `PREFILTERED_SIZE` cube with
+    /// `PREFILTERED_LEVELS` levels, roughness `level / (PREFILTERED_LEVELS - 1)`,
+    /// storing nits times `STORAGE_SCALE`.
+    pub specular: wgpu::TextureView,
+    /// The `DFG_SIZE` lookup table: N·V along x, roughness along y; red DFG1, green
+    /// DFG2.
+    pub dfg: wgpu::TextureView,
+    /// Linear filtering between texels and levels, clamped at the edges.
+    pub sampler: wgpu::Sampler,
+}
+
+/// Draws the sky cube and the sun disc behind the scene, inside the main pass, and
+/// holds the textures the scene's shader reads for specular sky light.
 pub struct SkyPass {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     params: wgpu::Buffer,
+    pub light: SkyLight,
 }
 
 impl SkyPass {
-    /// Builds the cube from `env` (and prints how long that took) and the pipeline
-    /// that draws it into `color_format` with a `depth_format` depth buffer.
+    /// Builds the cube and the sky light from `env` (and prints how long that and
+    /// each pipeline took) and the pipeline that draws the sky into `color_format`
+    /// with a `depth_format` depth buffer.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -340,7 +511,26 @@ impl SkyPass {
         depth_format: wgpu::TextureFormat,
     ) -> Result<SkyPass, String> {
         let module = device.create_shader_module(wgpu::include_wgsl!("environment.wgsl"));
-        let cube = build_cube(device, queue, &module, env)?;
+        let mut compile_times = Vec::new();
+        let mut compute = |entry_point: &str| {
+            let start = Instant::now();
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry_point),
+                layout: None,
+                module: &module,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            compile_times.push(format!("{entry_point} {:.1}", elapsed_ms(start)));
+            pipeline
+        };
+        let pipelines = ComputePipelines {
+            convert: compute("equirect_to_cube"),
+            downsample: compute("downsample"),
+            prefilter: compute("prefilter_cube"),
+            dfg: compute("dfg_table"),
+        };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sky sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -355,6 +545,7 @@ impl SkyPass {
             mapped_at_creation: false,
         });
         // `layout: None` derives the layout from the shader's bindings.
+        let start = Instant::now();
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sky"),
             layout: None,
@@ -387,6 +578,11 @@ impl SkyPass {
             multiview_mask: None,
             cache: None,
         });
+        compile_times.push(format!("sky {:.1}", elapsed_ms(start)));
+        println!("Sky pipelines compiled (ms): {}", compile_times.join(", "));
+
+        let cube = build_cube(device, queue, &pipelines, env)?;
+        let light = build_light(device, queue, &pipelines, &cube, &sampler)?;
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sky bind group"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -409,6 +605,7 @@ impl SkyPass {
             pipeline,
             bind_group,
             params,
+            light,
         })
     }
 
@@ -452,13 +649,68 @@ impl SkyPass {
     }
 }
 
+/// Milliseconds since `start`.
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A cube texture of `size` with `levels` mip levels that compute passes write.
+fn cube_texture(device: &wgpu::Device, label: &str, size: u32, levels: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    })
+}
+
+/// One mip level of a cube texture, seen as an array of 6 faces, for writing.
+fn level_view(texture: &wgpu::Texture, level: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    })
+}
+
+/// All levels of a cube texture, seen as a cube, for sampling.
+fn cube_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+/// Submits `encoder` and waits until the GPU has run it.
+fn submit_and_wait(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    what: &str,
+) -> Result<(), String> {
+    queue.submit([encoder.finish()]);
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map(|_| ())
+        .map_err(|e| format!("waiting for the {what} failed: {e}"))
+}
+
 /// Uploads the photo and turns it into a `CUBE_SIZE` cube with every mip level, in
 /// compute passes. Waits for the GPU and prints the time it took. Returns a cube
 /// view of all levels.
 fn build_cube(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    module: &wgpu::ShaderModule,
+    pipelines: &ComputePipelines,
     env: &Environment,
 ) -> Result<wgpu::TextureView, String> {
     let start = Instant::now();
@@ -488,46 +740,11 @@ fn build_cube(
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let mip_count = CUBE_SIZE.ilog2() + 1;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("sky cube"),
-        size: wgpu::Extent3d {
-            width: CUBE_SIZE,
-            height: CUBE_SIZE,
-            depth_or_array_layers: 6,
-        },
-        mip_level_count: mip_count,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
-        view_formats: &[],
-    });
-    // One mip level, seen as an array of 6 faces.
-    let level_view = |level: u32| {
-        texture.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_mip_level: level,
-            mip_level_count: Some(1),
-            ..Default::default()
-        })
-    };
-    let compute = |entry_point: &str| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry_point),
-            layout: None,
-            module,
-            entry_point: Some(entry_point),
-            compilation_options: Default::default(),
-            cache: None,
-        })
-    };
-    let convert_pipeline = compute("equirect_to_cube");
-    let downsample_pipeline = compute("downsample");
-
-    let level0 = level_view(0);
+    let texture = cube_texture(device, "sky cube", CUBE_SIZE, mip_count);
+    let views: Vec<wgpu::TextureView> = (0..mip_count).map(|l| level_view(&texture, l)).collect();
     let convert_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sky convert bind group"),
-        layout: &convert_pipeline.get_bind_group_layout(0),
+        layout: &pipelines.convert.get_bind_group_layout(0),
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -535,7 +752,7 @@ fn build_cube(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&level0),
+                resource: wgpu::BindingResource::TextureView(&views[0]),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
@@ -543,12 +760,11 @@ fn build_cube(
             },
         ],
     });
-    let views: Vec<wgpu::TextureView> = (0..mip_count).map(level_view).collect();
     let downsample_groups: Vec<wgpu::BindGroup> = (1..mip_count as usize)
         .map(|level| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sky downsample bind group"),
-                layout: &downsample_pipeline.get_bind_group_layout(0),
+                layout: &pipelines.downsample.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -572,29 +788,133 @@ fn build_cube(
             label: Some("sky cube"),
             timestamp_writes: None,
         });
-        let groups = |size: u32| size.div_ceil(8);
-        pass.set_pipeline(&convert_pipeline);
+        pass.set_pipeline(&pipelines.convert);
         pass.set_bind_group(0, &convert_group, &[]);
-        pass.dispatch_workgroups(groups(CUBE_SIZE), groups(CUBE_SIZE), 6);
-        pass.set_pipeline(&downsample_pipeline);
+        pass.dispatch_workgroups(CUBE_SIZE.div_ceil(8), CUBE_SIZE.div_ceil(8), 6);
+        pass.set_pipeline(&pipelines.downsample);
         for (level, group) in (1..).zip(&downsample_groups) {
             let size = (CUBE_SIZE >> level).max(1);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups(groups(size), groups(size), 6);
+            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 6);
         }
     }
-    queue.submit([encoder.finish()]);
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("waiting for the sky cube failed: {e}"))?;
+    submit_and_wait(device, queue, encoder, "sky cube")?;
     println!(
         "Sky cube: {CUBE_SIZE}x{CUBE_SIZE}, {mip_count} mips, built in {:.1} ms (upload and GPU)",
-        start.elapsed().as_secs_f64() * 1000.0
+        elapsed_ms(start)
     );
-    Ok(texture.create_view(&wgpu::TextureViewDescriptor {
-        dimension: Some(wgpu::TextureViewDimension::Cube),
-        ..Default::default()
-    }))
+    Ok(cube_view(&texture))
+}
+
+/// Builds the sky light from the sky `cube`: the prefiltered cube, one level per
+/// roughness, and the DFG lookup table. Waits for the GPU and prints the time it
+/// took.
+fn build_light(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &ComputePipelines,
+    cube: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> Result<SkyLight, String> {
+    let start = Instant::now();
+    let prefiltered = cube_texture(
+        device,
+        "prefiltered sky",
+        PREFILTERED_SIZE,
+        PREFILTERED_LEVELS,
+    );
+    let prefilter_groups: Vec<wgpu::BindGroup> = (0..PREFILTERED_LEVELS)
+        .map(|level| {
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("prefilter params"),
+                contents: bytemuck::bytes_of(&PrefilterParams {
+                    roughness: level as f32 / (PREFILTERED_LEVELS - 1) as f32,
+                    samples: PREFILTER_SAMPLES,
+                    source_size: CUBE_SIZE as f32,
+                    pad: 0.0,
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("prefilter bind group"),
+                layout: &pipelines.prefilter.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(cube),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(&level_view(
+                            &prefiltered,
+                            level,
+                        )),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: params.as_entire_binding(),
+                    },
+                ],
+            })
+        })
+        .collect();
+    let dfg = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("DFG table"),
+        size: wgpu::Extent3d {
+            width: DFG_SIZE,
+            height: DFG_SIZE,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    });
+    let dfg_view = dfg.create_view(&Default::default());
+    let dfg_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("DFG bind group"),
+        layout: &pipelines.dfg.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry {
+            binding: 12,
+            resource: wgpu::BindingResource::TextureView(&dfg_view),
+        }],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("sky light encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sky light"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipelines.prefilter);
+        for (level, group) in (0..).zip(&prefilter_groups) {
+            let size = PREFILTERED_SIZE >> level;
+            pass.set_bind_group(0, group, &[]);
+            pass.dispatch_workgroups(size.div_ceil(8), size.div_ceil(8), 6);
+        }
+        pass.set_pipeline(&pipelines.dfg);
+        pass.set_bind_group(0, &dfg_group, &[]);
+        pass.dispatch_workgroups(DFG_SIZE.div_ceil(8), DFG_SIZE.div_ceil(8), 1);
+    }
+    submit_and_wait(device, queue, encoder, "sky light")?;
+    println!(
+        "Sky light: prefiltered {PREFILTERED_SIZE}x{PREFILTERED_SIZE}, {PREFILTERED_LEVELS} levels, \
+         {PREFILTER_SAMPLES} samples; DFG {DFG_SIZE}x{DFG_SIZE}; built in {:.1} ms (GPU)",
+        elapsed_ms(start)
+    );
+    Ok(SkyLight {
+        specular: cube_view(&prefiltered),
+        dfg: dfg_view,
+        sampler: sampler.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -752,6 +1072,57 @@ mod tests {
         ];
         for (face, axis) in (0..).zip(axes) {
             assert_eq!(cube_direction(face, 0.0, 0.0), axis);
+        }
+    }
+
+    #[test]
+    fn a_constant_sky_of_1_projects_to_2_sqrt_pi_in_band_0_only() {
+        let (width, height) = (256, 128);
+        let sh = project_sh(width, height, &vec![1.0; 3 * 256 * 128], 30.0, 1.0);
+        let expected = 2.0 * std::f32::consts::PI.sqrt();
+        for c in sh[0] {
+            assert!((c - expected).abs() < 1e-4, "L00 {c}");
+        }
+        // Band 2 reads each row at its centre, which is off by about 1 / rows².
+        for (k, band) in sh.iter().enumerate().skip(1) {
+            for c in band {
+                assert!(c.abs() < 5e-4, "coefficient {k}: {c}");
+            }
+        }
+        assert_eq!(Environment::uniform(1.0).sh[0], [expected; 3]);
+    }
+
+    #[test]
+    fn sh_irradiance_of_a_constant_sky_is_the_sky_in_every_direction() {
+        // A white Lambert surface under a sky of 1 everywhere reflects 1.
+        let c = irradiance_coefficients(&Environment::uniform(1.0).sh);
+        for d in [
+            direction(0.0, 90.0),
+            direction(123.0, -30.0),
+            direction(280.0, 5.0),
+        ] {
+            for value in eval_irradiance(&c, d) {
+                assert!((value - 1.0).abs() < 1e-4, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn sh_irradiance_of_a_sky_lit_from_above_only() {
+        // 1 above the horizon, 0 below. Irradiance / π is then 1 facing up, 0 facing
+        // down and 1/2 facing sideways, and SH9 gives these exactly. This also checks
+        // that the photo's top row is up and that turning the sky changes nothing.
+        let (width, height) = (256, 128);
+        let mut rgb = vec![0.0; (3 * width * height) as usize];
+        rgb[..(3 * width * height / 2) as usize].fill(1.0);
+        let c = irradiance_coefficients(&project_sh(width, height, &rgb, 77.0, 1.0));
+        for (d, expected) in [
+            (direction(0.0, 90.0), 1.0),
+            (direction(0.0, -90.0), 0.0),
+            (direction(40.0, 0.0), 0.5),
+        ] {
+            let value = eval_irradiance(&c, d)[1];
+            assert!((value - expected).abs() < 2e-3, "{value} vs {expected}");
         }
     }
 
