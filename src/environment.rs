@@ -342,17 +342,18 @@ fn project_sh(width: u32, height: u32, rgb: &[f32], rotation: f32, scale: f32) -
         let solid_angle = std::f32::consts::TAU / width as f32
             * (elevation(y as f32).sin() - elevation(y as f32 + 1.0).sin());
         let (sin_el, cos_el) = elevation(y as f32 + 0.5).sin_cos();
-        let mut sum = [[0f64; 3]; 9];
+        // One row is a few thousand pixels, so f32 sums are precise enough here.
+        let mut sum = [[0f32; 3]; 9];
         for (x, &(sin_az, cos_az)) in columns.iter().enumerate() {
             let d = Vec3::new(cos_el * sin_az, sin_el, -cos_el * cos_az);
             let i = 3 * (y as usize * width as usize + x);
             for (k, b) in sh_basis(d).iter().enumerate() {
                 for c in 0..3 {
-                    sum[k][c] += f64::from(rgb[i + c] * b);
+                    sum[k][c] += rgb[i + c] * b;
                 }
             }
         }
-        sum.map(|k| k.map(|c| c * f64::from(solid_angle)))
+        sum.map(|k| k.map(|c| f64::from(c * solid_angle)))
     });
     let mut sh = [[0f32; 3]; 9];
     for row in row_sums {
