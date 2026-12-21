@@ -1,6 +1,6 @@
 # Teapot render
 
-The window shows the Utah teapot, orange-tan and lit from one side, in the middle of a dark blue-grey background, seen from the side with the handle on the left and the spout on the right. It stands still until the user moves the camera. The near side hides the far side (depth buffer), and the outside faces are shown (back-face culling keeps only faces that point at the camera).
+The window shows the Utah teapot, tan and lit by the sun from the upper left with a soft highlight, in the middle of a dark blue-grey background, seen from the side with the handle on the left and the spout on the right. It stands still until the user moves the camera. The near side hides the far side (depth buffer), and the outside faces are shown (back-face culling keeps only faces that point at the camera).
 
 ## Sub-features
 

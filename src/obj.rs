@@ -14,9 +14,10 @@
 //! The file's own normals are ignored, and we work out smooth normals ourselves
 //! (see `compute_normals`). Many simple models, like our teapot, have none anyway.
 //!
-//! The result is a `Scene` with one mesh, one material (`BASE_COLOR`) and one
+//! The result is a `Scene` with one mesh, one material (`material()`) and one
 //! instance that leaves the mesh where it is.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::math::{Mat4, Vec3};
@@ -26,6 +27,17 @@ use crate::vertex::Vertex;
 /// The colour every OBJ model gets. OBJ files keep their materials in a separate
 /// `.mtl` file, which we don't read. Linear (not sRGB) red, green, blue and alpha.
 const BASE_COLOR: [f32; 4] = [0.9, 0.55, 0.25, 1.0];
+
+/// The material every OBJ model gets: `BASE_COLOR`, not metal, half rough. glTF's
+/// defaults (`Material::plain`) are fully metal and fully rough, which would turn
+/// the teapot into dull metal.
+fn material() -> Material {
+    Material {
+        metallic_factor: 0.0,
+        roughness_factor: 0.5,
+        ..Material::plain(BASE_COLOR)
+    }
+}
 
 /// Reads an OBJ file from disk.
 ///
@@ -107,7 +119,7 @@ pub fn parse(text: &str) -> Result<Scene, String> {
             indices,
             material: MaterialId(0),
         }],
-        materials: vec![Material::plain(BASE_COLOR)],
+        materials: vec![material()],
         instances: vec![Instance {
             mesh: MeshId(0),
             transform: Mat4::IDENTITY,
@@ -155,9 +167,26 @@ fn parse_index(corner: &str, vertex_count: usize, line_number: usize) -> Result<
 ///
 /// The direction depends on the order of the corners. With counter-clockwise corners
 /// (seen from outside), the normal points outwards, which is what we want.
+///
+/// Vertices at exactly the same position share one normal. The teapot repeats the
+/// vertices along the seams between its patches (3644 vertices, 3241 positions),
+/// and each copy would otherwise only see the triangles on its own side, which
+/// shows as a crease in the light.
 fn compute_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
-    let mut normals = vec![Vec3::new(0.0, 0.0, 0.0); positions.len()];
+    // For each vertex, the first vertex with the same position. Positions are
+    // compared bit for bit, so only exact copies are joined. Adding 0.0 turns -0.0
+    // into 0.0 first: the teapot writes its x = 0 seam both ways.
+    let mut first_at: HashMap<[u32; 3], usize> = HashMap::new();
+    let shared: Vec<usize> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let key = [p.x, p.y, p.z].map(|c| (c + 0.0).to_bits());
+            *first_at.entry(key).or_insert(i)
+        })
+        .collect();
 
+    let mut sums = vec![Vec3::new(0.0, 0.0, 0.0); positions.len()];
     // `as_chunks::<3>()` views the list as groups of exactly 3 numbers: one triangle each.
     // It returns (groups, leftovers), and there are no leftovers in a valid mesh.
     let (triangles, _) = indices.as_chunks::<3>();
@@ -165,20 +194,24 @@ fn compute_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
         let [a, b, c] = triangle.map(|i| i as usize);
         let face_normal = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
         for i in [a, b, c] {
-            normals[i] = normals[i] + face_normal;
+            sums[shared[i]] = sums[shared[i]] + face_normal;
         }
     }
 
-    for n in &mut normals {
-        // A vertex used by no triangle (or only by zero-area ones) has no direction.
-        // Normalizing a zero vector would divide by zero, so give it any valid direction.
-        *n = if n.length() > 0.0 {
-            n.normalize()
-        } else {
-            Vec3::new(0.0, 1.0, 0.0)
-        };
-    }
-    normals
+    shared
+        .iter()
+        .map(|&s| {
+            let n = sums[s];
+            // A vertex used by no triangle (or only by zero-area ones) has no
+            // direction. Normalizing a zero vector would divide by zero, so give it
+            // any valid direction.
+            if n.length() > 0.0 {
+                n.normalize()
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -197,9 +230,13 @@ mod tests {
         let scene = parse("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         assert_eq!(scene.meshes.len(), 1);
         assert_eq!(scene.meshes[0].material, MaterialId(0));
+        assert_eq!(scene.materials.len(), 1);
+        let material = scene.materials[0];
+        assert_eq!(material.base_color, [0.9, 0.55, 0.25, 1.0]);
+        // Not metal and half rough, so the teapot looks like painted pottery.
         assert_eq!(
-            scene.materials,
-            vec![Material::plain([0.9, 0.55, 0.25, 1.0])]
+            (material.metallic_factor, material.roughness_factor),
+            (0.0, 0.5)
         );
         assert_eq!(
             scene.instances,
@@ -224,6 +261,27 @@ mod tests {
         for v in &mesh.vertices {
             assert_eq!(v.normal, [0.0, 0.0, 1.0]);
         }
+    }
+
+    #[test]
+    fn copies_of_a_vertex_share_one_normal() {
+        // A roof: one slope faces +z and up, the other -z and up. The ridge (x along
+        // y = 1) is written twice, once for each slope, as the teapot's seams are, and
+        // once with x as -0.
+        let text = "v 0 0 1\nv 1 0 1\nv 1 1 0\nv 0 1 0\n\
+                    v -0 1 0\nv 1 1 0\nv 1 0 -1\nv 0 0 -1\n\
+                    f 1 2 3 4\nf 5 6 7 8\n";
+        let mesh = only_mesh(parse(text));
+        // Both copies of a ridge vertex see both slopes, so they get the same normal,
+        // pointing mostly up.
+        for (a, b) in [(2, 5), (3, 4)] {
+            let n = mesh.vertices[a].normal;
+            assert_eq!(n, mesh.vertices[b].normal);
+            assert!(n[1] > 0.9, "vertex {a}: {n:?}");
+        }
+        // The eaves see one slope each.
+        assert!(mesh.vertices[0].normal[2] > 0.5);
+        assert!(mesh.vertices[7].normal[2] < -0.5);
     }
 
     #[test]

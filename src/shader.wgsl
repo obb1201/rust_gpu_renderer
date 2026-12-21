@@ -3,36 +3,85 @@
 // - the vertex shader runs once per corner (vertex) and says where it goes on screen.
 // - two fragment shaders, which run once per pixel inside a triangle and say its
 //   colour: `fs_opaque` for solid materials and `fs_masked` for materials with holes.
+//
+// Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun and a
+// constant ambient sky. Light values arrive pre-exposed (see brdf.rs), so the
+// result is close to 1 for a sunlit white surface. brdf.rs has a CPU copy of the
+// BRDF functions for tests: keep the two in step.
 
-// What one draw (one instance of a mesh) needs. Must match `DrawData` in renderer.rs.
-// WGSL lines fields up in memory by rules of its own: a mat4x4 and a vec4 must each
-// start at a multiple of 16 bytes. Two mat4x4 are 128 bytes, so `base_color` starts
-// at byte 128 and `params` at byte 144 with no gaps, and the whole struct is 160
-// bytes, the same as in Rust.
+// What one draw (one instance of a mesh) needs. Must match `DrawData` in renderer.rs:
+// two mat4x4, 128 bytes.
 struct DrawData {
     // projection * view * model: from the mesh's own space to the screen.
     mvp: mat4x4<f32>,
     // model only: from the mesh's own space to the world. Used to turn the normals.
     model: mat4x4<f32>,
-    // The material's colour (red, green, blue, alpha), in linear colour.
+};
+
+// What every pixel of a frame shares. Must match `FrameParams` in renderer.rs. Each
+// vec3 is followed by one f32, which fills its 16-byte slot.
+struct Frame {
+    // Where the camera is, in world space.
+    camera_position: vec3<f32>,
+    // Multiplies light in nits into HDR values. Lights are already multiplied by
+    // it on the CPU; emissive textures are not, so the shader does that.
+    exposure: f32,
+    // From the surface toward the sun, length 1.
+    sun_direction: vec3<f32>,
+    pad0: f32,
+    // The sun's colour times its illuminance in lux, pre-exposed.
+    sun_illuminance: vec3<f32>,
+    pad1: f32,
+    // The constant sky radiance in nits, pre-exposed.
+    ambient: vec3<f32>,
+    pad2: f32,
+};
+
+// One material's constants. Must match `MaterialParams` in renderer.rs: 48 bytes.
+struct Material {
+    // Linear colour and alpha. Multiplies the base colour texture.
     base_color: vec4<f32>,
-    // x: the alpha cutoff of a masked material. y, z and w are unused.
-    params: vec4<f32>,
+    // Light given off, linear, in nits. Multiplies the emissive texture.
+    emissive: vec3<f32>,
+    // Pixels with alpha below this are not drawn (masked materials only).
+    alpha_cutoff: f32,
+    // Multiplies the blue channel of the metallic-roughness texture.
+    metallic: f32,
+    // Multiplies its green channel.
+    roughness: f32,
+    // Scales X and Y of the normal map. 0 for materials without one.
+    normal_scale: f32,
+    // Blends from no occlusion (0) to the occlusion texture's full value (1).
+    occlusion_strength: f32,
 };
 
 // A storage buffer holding one `DrawData` per instance. Unlike a uniform buffer, its
 // size is not fixed in the shader (`array<DrawData>` has no length), so one buffer can
 // hold as many instances as the scene has. `read` means the shader can't write to it.
-// `@group(0) @binding(0)` matches the bind group set in renderer.rs.
 @group(0) @binding(0)
 var<storage, read> draws: array<DrawData>;
+@group(0) @binding(1)
+var<uniform> frame: Frame;
 
-// Group 1 is the material: its base colour texture and the sampler that reads it.
-// renderer.rs sets a different group 1 for each material.
+// Group 1 is the material. renderer.rs sets a different group 1 for each material.
+// A texture the material lacks is a 1x1 white one, which leaves the factors as
+// they are.
 @group(1) @binding(0)
-var base_color_texture: texture_2d<f32>;
+var<uniform> material: Material;
 @group(1) @binding(1)
-var base_color_sampler: sampler;
+var base_color_texture: texture_2d<f32>;
+// Green is roughness, blue is metalness.
+@group(1) @binding(2)
+var metallic_roughness_texture: texture_2d<f32>;
+@group(1) @binding(3)
+var normal_texture: texture_2d<f32>;
+// Red is how much ambient light reaches the point.
+@group(1) @binding(4)
+var occlusion_texture: texture_2d<f32>;
+@group(1) @binding(5)
+var emissive_texture: texture_2d<f32>;
+@group(1) @binding(6)
+var material_sampler: sampler;
 
 // One vertex, read from the vertex buffer.
 // The `@location` numbers match `Vertex::ATTRIBUTES` in vertex.rs.
@@ -40,24 +89,23 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>,
 };
 
-// Data passed from the vertex shader to the fragment shader.
-// The GPU blends `normal` and `uv` smoothly between the corners.
-// `flat` turns that blending off for `color` and `cutoff`: every corner of an
-// instance has the same values anyway, so the GPU can take them from one corner.
+// Data passed from the vertex shader to the fragment shader. The GPU blends every
+// field smoothly between the corners.
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) @interpolate(flat) color: vec4<f32>,
-    @location(3) @interpolate(flat) cutoff: f32,
+    // xyz: the tangent in world space. w: the bitangent's sign, 1 or -1.
+    @location(2) tangent: vec4<f32>,
+    @location(3) world_position: vec3<f32>,
 };
 
-// The direction the light comes from, in world space: above, right and in front.
-const LIGHT_DIR: vec3<f32> = vec3<f32>(0.4, 1.0, 0.7);
-// A little light everywhere, so the side facing away isn't pure black.
-const AMBIENT: f32 = 0.12;
+const PI: f32 = 3.14159265358979;
+// glTF's Appendix B says never to use alpha 0, where D becomes an infinite spike.
+const MIN_ALPHA: f32 = 0.002;
 
 // `instance_index` is the instance being drawn. renderer.rs draws instance `i` with
 // the range `i..i + 1`, so it is also the position of this instance's data in `draws`.
@@ -65,43 +113,131 @@ const AMBIENT: f32 = 0.12;
 fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOutput {
     let draw = draws[instance];
     var out: VertexOutput;
-    // w = 1 means "a point". The matrix moves it from the mesh's own space to the screen.
     out.position = draw.mvp * vec4<f32>(in.position, 1.0);
-    // w = 0 means "a direction", so the model's translation does not move it.
-    // Note: this is only right when the model is scaled the same amount on every axis.
-    // Uneven scaling would need the "inverse transpose" of the model matrix instead.
+    // Directions use w = 0, so the model's translation does not move them. This is
+    // only right when the model is scaled the same amount on every axis; uneven
+    // scaling would need the inverse transpose for the normal.
     out.normal = (draw.model * vec4<f32>(in.normal, 0.0)).xyz;
+    out.tangent = vec4<f32>((draw.model * vec4<f32>(in.tangent.xyz, 0.0)).xyz, in.tangent.w);
     out.uv = in.uv;
-    out.color = draw.base_color;
-    out.cutoff = draw.params.x;
+    out.world_position = (draw.model * vec4<f32>(in.position, 1.0)).xyz;
     return out;
 }
 
-// The surface colour before lighting: the texture times the material colour.
-// The texture is sRGB, so the GPU hands us linear values, and so is the material
-// colour. A material with no texture gets a 1x1 white one, so this is then exactly
-// the material colour. `textureSample` picks the mip level from how fast `uv`
-// changes from one pixel to the next, and blends with the sampler's filters.
-fn surface_color(in: VertexOutput) -> vec4<f32> {
-    return textureSample(base_color_texture, base_color_sampler, in.uv) * in.color;
+// The shading normal: the interpolated normal, bent by the normal map.
+fn shading_normal(in: VertexOutput) -> vec3<f32> {
+    // The texture maps -1..1 to 0..1. Sponza's normal maps have texels with Z at or
+    // below 0, which the glTF spec forbids, so keep Z above 0 before normalising.
+    // Sampled before any branch: `textureSample` must run in uniform control flow.
+    var m = textureSample(normal_texture, material_sampler, in.uv).xyz * 2.0 - 1.0;
+    m = normalize(vec3<f32>(m.xy * material.normal_scale, max(m.z, 0.01)));
+
+    let n = normalize(in.normal);
+    // Make the tangent perpendicular to the normal again (Gram-Schmidt). One Sponza
+    // corner has a zero-length tangent, and a tangent can also end up parallel to
+    // the normal: then there is no frame, so keep the plain normal (no NaN).
+    let t_raw = in.tangent.xyz - n * dot(n, in.tangent.xyz);
+    let t_length = length(t_raw);
+    let t = t_raw / max(t_length, 1e-6);
+    let b = cross(n, t) * in.tangent.w;
+    let bent = normalize(t * m.x + b * m.y + n * m.z);
+    return select(bent, n, t_length < 1e-6);
 }
 
-// Diffuse (Lambert) lighting plus a little ambient light, for a surface with
-// colour `color` and normal `n` (length 1).
-fn shade(color: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
-    // A surface facing the light gets full light (dot = 1), one side-on gets none
-    // (dot = 0). `max` stops faces turned away going negative.
-    let diffuse = max(dot(n, normalize(LIGHT_DIR)), 0.0);
-    let light = AMBIENT + (1.0 - AMBIENT) * diffuse;
-    return vec4<f32>(color * light, 1.0);
+// GGX normal distribution D (glTF 2.0 Appendix B.3.2).
+fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let f = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    return a2 / (PI * f * f);
+}
+
+// Height-correlated Smith visibility V (B.3.2). It holds the 1 / (4 N.L N.V) of the
+// microfacet BRDF, so the specular BRDF is just V * D.
+fn v_smith(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
+    let gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
+    return 0.5 / (gv + gl);
+}
+
+// (1 - x)^5, the Schlick Fresnel weight (B.3.4).
+fn schlick_weight(x: f32) -> f32 {
+    let m = 1.0 - x;
+    let m2 = m * m;
+    return m2 * m2 * m;
+}
+
+// The share of uniform light a specular lobe reflects, f0 * x + y, from Karis's
+// analytic fit ("Physically Based Shading on Mobile", 2014). It stands in for the
+// lookup table that image-based lighting brings in PR 2.6.
+fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+}
+
+// The colour of a surface point, lit by the sun and the ambient sky. `front_facing`
+// is false on the back of a double-sided material, whose normal is then reversed.
+fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
+    var n = shading_normal(in);
+    if !front_facing {
+        n = -n;
+    }
+    let mr = textureSample(metallic_roughness_texture, material_sampler, in.uv);
+    let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
+    let roughness = clamp(material.roughness * mr.g, 0.0, 1.0);
+    let alpha = max(roughness * roughness, MIN_ALPHA);
+
+    let v = normalize(frame.camera_position - in.world_position);
+    let l = frame.sun_direction;
+    let h = normalize(v + l);
+    // A bent normal can face away from the camera. Keep N.V above 0, so V stays finite.
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_l = max(dot(n, l), 0.0);
+    let n_dot_h = max(dot(n, h), 0.0);
+    let v_dot_h = max(dot(v, h), 0.0);
+
+    // glTF B.3.5: a dielectric mixes Lambert and the specular lobe by Fresnel with
+    // f0 = 0.04, a metal tints the lobe with its base colour, and `metallic` mixes
+    // the two.
+    let fw = schlick_weight(v_dot_h);
+    let f_dielectric = 0.04 + 0.96 * fw;
+    let f_metal = base + (1.0 - base) * fw;
+    let specular = v_smith(n_dot_v, n_dot_l, alpha) * d_ggx(n_dot_h, alpha);
+    let dielectric = (1.0 - f_dielectric) * base / PI + f_dielectric * specular;
+    let brdf = mix(vec3<f32>(dielectric), f_metal * specular, metallic);
+    let sun = brdf * frame.sun_illuminance * n_dot_l;
+
+    // The constant sky: the specular lobe reflects `spec` of it, and the diffuse
+    // layer gets what the lobe leaves. Occlusion darkens only this term.
+    let ab = env_brdf_approx(roughness, n_dot_v);
+    let spec_dielectric = 0.04 * ab.x + ab.y;
+    let spec = mix(vec3<f32>(spec_dielectric), base * ab.x + ab.y, metallic);
+    let diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base;
+    let occlusion_texel = textureSample(occlusion_texture, material_sampler, in.uv).r;
+    let occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
+    let ambient = (diffuse + spec) * frame.ambient * occlusion;
+
+    // Emission is in nits, so it needs the exposure the lights got on the CPU.
+    let emissive_texel = textureSample(emissive_texture, material_sampler, in.uv).rgb;
+    let emissive = material.emissive * emissive_texel * frame.exposure;
+
+    return vec4<f32>(sun + ambient + emissive, 1.0);
+}
+
+// The surface colour and alpha before lighting: the texture times the material
+// colour. The texture is sRGB, so the GPU hands us linear values.
+fn base_color(in: VertexOutput) -> vec4<f32> {
+    return textureSample(base_color_texture, material_sampler, in.uv) * material.base_color;
 }
 
 // For solid materials. It has no `discard`, so the GPU can test depth before running
 // it and skip pixels that are hidden (see `create_pipelines` in renderer.rs).
 @fragment
 fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Blending between corners makes the normal a bit shorter, so make it length 1 again.
-    return shade(surface_color(in).rgb, normalize(in.normal));
+    return shade(in, base_color(in).rgb, true);
 }
 
 // For masked materials (leaves): pixels with too little alpha are thrown away, so
@@ -109,17 +245,10 @@ fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
 // sides, so `front_facing` says which side we see.
 @fragment
 fn fs_masked(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let color = surface_color(in);
-    if color.a < in.cutoff {
+    let color = base_color(in);
+    if color.a < material.alpha_cutoff {
         // Draw nothing here: no colour and no depth.
         discard;
     }
-    // The normal points out of the front side. On the back side, flip it, so the
-    // back of a leaf is lit as if it faced us (glTF asks for this on double-sided
-    // materials).
-    var n = normalize(in.normal);
-    if !front_facing {
-        n = -n;
-    }
-    return shade(color.rgb, n);
+    return shade(in, color.rgb, front_facing);
 }

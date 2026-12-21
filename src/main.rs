@@ -1,3 +1,4 @@
+mod brdf;
 mod camera;
 mod capture;
 mod gltf;
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use brdf::Sun;
 use camera::{Camera, MoveInput};
 use math::Vec3;
 use renderer::WindowRenderer;
@@ -28,7 +30,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure EV]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -52,9 +54,12 @@ struct Args {
     camera: Camera,
     /// `--scene <path>`: the model or scene to draw. The teapot when not given.
     scene: SceneFile,
-    /// `--tonemap` and `--exposure`: the tone curve and exposure to start with.
-    /// Work in every mode. In the window, the T key changes the curve.
+    /// `--tonemap`, `--ev100` and `--exposure`: the tone curve, the absolute
+    /// exposure and the compensation to start with. Work in every mode. In the
+    /// window, the T key changes the curve.
     tone: Tone,
+    /// `--sun azimuth,elevation,lux`: the sun. Works in every mode.
+    sun: Sun,
 }
 
 /// A scene file to load, sorted by its file type when the arguments are read. So a
@@ -104,6 +109,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut camera = Camera::default_view();
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
     let mut tone = Tone::default();
+    let mut sun = Sun::default();
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -124,6 +130,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--scene" => scene = parse_scene(value()?)?,
             "--tonemap" => tone.curve = parse_tonemap(value()?)?,
             "--exposure" => tone.exposure_ev = parse_exposure(value()?)?,
+            "--ev100" => tone.ev100 = parse_ev100(value()?)?,
+            "--sun" => sun = parse_sun(value()?)?,
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -149,7 +157,48 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         camera,
         scene,
         tone,
+        sun,
     })
+}
+
+/// The range `--ev100` takes: from a dim night street (about -6) to past bright
+/// snow (about 20), with room on both sides. Far outside it, `2^ev100` leaves f32.
+const EV100_RANGE: std::ops::RangeInclusive<f32> = -10.0..=30.0;
+
+/// Reads an absolute exposure (EV100) like "15" or "12.5".
+fn parse_ev100(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(ev) if EV100_RANGE.contains(&ev) => Ok(ev),
+        _ => Err(format!(
+            "bad --ev100 '{text}', expected a number from {} to {} like 15",
+            EV100_RANGE.start(),
+            EV100_RANGE.end()
+        )),
+    }
+}
+
+/// Reads a sun like "280,48,100000": azimuth and elevation in degrees (azimuth as
+/// `--camera`'s yaw, elevation from -90 to 90), then the illuminance in lux (0 or more).
+fn parse_sun(text: &str) -> Result<Sun, String> {
+    let bad = || {
+        format!(
+            "bad --sun '{text}', expected azimuth,elevation,lux like 280,48,100000 (elevation from -90 to 90, lux 0 or more)"
+        )
+    };
+    let numbers: Vec<f32> = text
+        .split(',')
+        .map(|part| match part.trim().parse::<f32>() {
+            Ok(n) if n.is_finite() => Ok(n),
+            _ => Err(bad()),
+        })
+        .collect::<Result<_, _>>()?;
+    let [azimuth, elevation, lux] = numbers[..] else {
+        return Err(bad());
+    };
+    if elevation.abs() > 90.0 || lux < 0.0 {
+        return Err(bad());
+    }
+    Ok(Sun::new(azimuth, elevation, lux))
 }
 
 /// Reads a tone curve name: none, reinhard, aces or agx.
@@ -369,6 +418,8 @@ struct App {
     print_pose: bool,
     /// The tone curve and exposure. The T key changes the curve.
     tone: Tone,
+    /// The sun, from `--sun`.
+    sun: Sun,
 }
 
 impl App {
@@ -421,6 +472,7 @@ impl ApplicationHandler for App {
         // `block_on` runs the async setup and waits for it to finish.
         let mut renderer = pollster::block_on(WindowRenderer::new(window.clone(), &self.scene));
         renderer.set_tone(self.tone);
+        renderer.set_sun(self.sun);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
         // doesn't count that time.
@@ -513,7 +565,7 @@ fn load_scene(file: &SceneFile, grid: Option<u32>) -> Result<Scene, String> {
     Ok(scene)
 }
 
-fn run_window(scene: Scene, camera: Camera, tone: Tone) {
+fn run_window(scene: Scene, camera: Camera, tone: Tone, sun: Sun) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
@@ -523,12 +575,21 @@ fn run_window(scene: Scene, camera: Camera, tone: Tone) {
         last_frame: Instant::now(),
         print_pose: false,
         tone,
+        sun,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
 
-fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, camera: &Camera, tone: Tone) {
-    match capture::capture(scene, out, width, height, camera, tone) {
+fn run_capture(
+    scene: &Scene,
+    out: &Path,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    tone: Tone,
+    sun: Sun,
+) {
+    match capture::capture(scene, out, width, height, camera, tone, sun) {
         Ok(()) => println!("Saved {} ({width}x{height})", out.display()),
         Err(e) => {
             eprintln!("capture failed: {e}");
@@ -537,8 +598,16 @@ fn run_capture(scene: &Scene, out: &Path, width: u32, height: u32, camera: &Came
     }
 }
 
-fn run_bench(scene: &Scene, frames: u32, width: u32, height: u32, camera: &Camera, tone: Tone) {
-    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone) {
+fn run_bench(
+    scene: &Scene,
+    frames: u32,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    tone: Tone,
+    sun: Sun,
+) {
+    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone, sun) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -556,6 +625,7 @@ fn main() {
         camera,
         scene,
         tone,
+        sun,
     } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
@@ -574,15 +644,15 @@ fn main() {
     };
 
     match mode {
-        Mode::Window => run_window(scene, camera, tone),
+        Mode::Window => run_window(scene, camera, tone, sun),
         Mode::Capture { out, width, height } => {
-            run_capture(&scene, &out, width, height, &camera, tone)
+            run_capture(&scene, &out, width, height, &camera, tone, sun)
         }
         Mode::Bench {
             frames,
             width,
             height,
-        } => run_bench(&scene, frames, width, height, &camera, tone),
+        } => run_bench(&scene, frames, width, height, &camera, tone, sun),
     }
 }
 
@@ -641,6 +711,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
+                sun: Sun::default(),
             })
         );
     }
@@ -655,6 +726,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
+                sun: Sun::default(),
             })
         );
         assert_eq!(
@@ -669,6 +741,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
+                sun: Sun::default(),
             })
         );
         assert_eq!(
@@ -683,6 +756,7 @@ mod tests {
                 camera: Camera::default_view(),
                 scene: teapot(),
                 tone: Tone::default(),
+                sun: Sun::default(),
             })
         );
     }
@@ -829,28 +903,32 @@ mod tests {
             tone(&["--tonemap", "aces", "--exposure", "1.5"]),
             Ok(Tone {
                 curve: ToneCurve::AcesFitted,
-                exposure_ev: 1.5
+                exposure_ev: 1.5,
+                ..Tone::default()
             })
         );
         assert_eq!(
             tone(&["--capture", "a.png", "--exposure", "-2", "--tonemap", "agx"]),
             Ok(Tone {
                 curve: ToneCurve::AgX,
-                exposure_ev: -2.0
+                exposure_ev: -2.0,
+                ..Tone::default()
             })
         );
         assert_eq!(
             tone(&["--bench", "10", "--tonemap", "reinhard"]),
             Ok(Tone {
                 curve: ToneCurve::Reinhard,
-                exposure_ev: 0.0
+                exposure_ev: 0.0,
+                ..Tone::default()
             })
         );
         assert_eq!(
             tone(&["--tonemap", "none"]),
             Ok(Tone {
                 curve: ToneCurve::None,
-                exposure_ev: 0.0
+                exposure_ev: 0.0,
+                ..Tone::default()
             })
         );
         assert_eq!(
@@ -870,5 +948,64 @@ mod tests {
         assert!(parse(&["--exposure", "NaN"]).is_err());
         assert!(parse(&["--exposure", "inf"]).is_err());
         assert!(parse(&["--exposure", "--tonemap", "agx"]).is_err());
+    }
+
+    #[test]
+    fn ev100_sets_the_absolute_exposure_in_every_mode() {
+        let ev100 = |args: &[&str]| parse_all(args).map(|a| a.tone.ev100);
+        assert_eq!(ev100(&[]), Ok(15.0));
+        assert_eq!(ev100(&["--ev100", "14"]), Ok(14.0));
+        assert_eq!(
+            ev100(&["--capture", "a.png", "--ev100", "-0.263"]),
+            Ok(-0.263)
+        );
+        assert_eq!(ev100(&["--ev100", "30", "--bench", "10"]), Ok(30.0));
+        // `--exposure` stays a separate compensation on top.
+        let tone = parse_all(&["--ev100", "15", "--exposure", "1"])
+            .unwrap()
+            .tone;
+        assert_eq!((tone.ev100, tone.exposure_ev), (15.0, 1.0));
+    }
+
+    #[test]
+    fn bad_ev100_args_are_errors() {
+        assert!(parse(&["--ev100"]).is_err());
+        assert!(parse(&["--ev100", "sunny"]).is_err());
+        assert!(parse(&["--ev100", "NaN"]).is_err());
+        assert!(parse(&["--ev100", "inf"]).is_err());
+        assert!(parse(&["--ev100", "-10.5"]).is_err());
+        assert!(parse(&["--ev100", "31"]).is_err());
+        assert!(parse(&["--ev100", "--tonemap", "agx"]).is_err());
+    }
+
+    #[test]
+    fn sun_sets_the_sun_in_every_mode() {
+        let sun = |args: &[&str]| parse_all(args).map(|a| a.sun);
+        assert_eq!(sun(&[]), Ok(Sun::default()));
+        assert_eq!(
+            sun(&["--sun", "90,30,50000"]),
+            Ok(Sun::new(90.0, 30.0, 50000.0))
+        );
+        assert_eq!(
+            sun(&["--capture", "a.png", "--sun", "-45, 90, 0"]),
+            Ok(Sun::new(-45.0, 90.0, 0.0))
+        );
+        assert_eq!(
+            sun(&["--sun", "0,-10,1", "--bench", "10"]),
+            Ok(Sun::new(0.0, -10.0, 1.0))
+        );
+    }
+
+    #[test]
+    fn bad_sun_args_are_errors() {
+        assert!(parse(&["--sun"]).is_err());
+        assert!(parse(&["--sun", "90,30"]).is_err());
+        assert!(parse(&["--sun", "90,30,1000,1"]).is_err());
+        assert!(parse(&["--sun", "90,x,1000"]).is_err());
+        assert!(parse(&["--sun", "NaN,30,1000"]).is_err());
+        assert!(parse(&["--sun", "90,30,inf"]).is_err());
+        assert!(parse(&["--sun", "90,91,1000"]).is_err());
+        assert!(parse(&["--sun", "90,30,-1"]).is_err());
+        assert!(parse(&["--sun", "--ev100", "15"]).is_err());
     }
 }

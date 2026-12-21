@@ -1,4 +1,5 @@
-//! Tone mapping settings: which tone curve to use and how bright to make the image.
+//! Exposure and tone mapping settings: how bright to make the image and which tone
+//! curve to use.
 //!
 //! The scene is drawn into a 16-bit float ("HDR", high dynamic range) texture, where
 //! a colour channel can be any brightness, for example 0.01 in a dark corner and 20 in
@@ -67,21 +68,29 @@ impl ToneCurve {
     }
 }
 
-/// Everything the tone mapping pass needs to know. `Copy` because it is two small
-/// values: passing it around copies it, with no borrowing to think about.
+/// How bright the image is and which curve maps it to the screen. `Copy` because it
+/// is three small values: passing it around copies it, with no borrowing to think
+/// about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tone {
     pub curve: ToneCurve,
-    /// Brightness change in "stops" (EV, exposure value). Each +1 doubles the light
-    /// before the curve, each -1 halves it. 0 leaves it as it is.
+    /// The camera's absolute exposure (EV100). Lights are multiplied by
+    /// `brdf::exposure(ev100)` before they are uploaded, so it acts in the main pass.
+    /// Each -1 doubles the light, as on a real camera.
+    pub ev100: f32,
+    /// Exposure compensation in "stops" on top of `ev100`, applied by the tone
+    /// mapping pass. Each +1 doubles the light before the curve, each -1 halves it.
+    /// 0 leaves it as it is.
     pub exposure_ev: f32,
 }
 
 impl Default for Tone {
-    /// AgX, picked by eye from the four curves, and no exposure change.
+    /// AgX, picked by eye from the four curves, the "sunny 16" exposure and no
+    /// compensation.
     fn default() -> Tone {
         Tone {
             curve: ToneCurve::AgX,
+            ev100: crate::brdf::DEFAULT_EV100,
             exposure_ev: 0.0,
         }
     }
@@ -131,6 +140,7 @@ mod tests {
     fn default_tone_is_agx_with_no_exposure_change() {
         let tone = Tone::default();
         assert_eq!(tone.curve, ToneCurve::AgX);
+        assert_eq!(tone.ev100, 15.0);
         assert_eq!(tone.exposure_ev, 0.0);
     }
 

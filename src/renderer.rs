@@ -8,11 +8,13 @@
 //! - `Queue`: where we send finished work for the GPU to run.
 //! - `RenderPipeline`: the shaders plus all the fixed settings for drawing.
 //! - `Buffer`: a block of GPU memory. We use one for the vertices of all meshes, one
-//!   for the indices of all meshes, and one for each instance's matrices and colour
-//!   (a storage buffer).
+//!   for the indices of all meshes, one for each instance's matrices (a storage
+//!   buffer), one for the camera and lights of the frame, and one for the constants
+//!   of every material.
 //! - `BindGroup`: tells the shader which buffers and textures to use. Group 0 holds
-//!   the draw data buffer and never changes. Group 1 holds one material's texture and
-//!   the sampler, so there is one group 1 per material.
+//!   the draw data and frame buffers and never changes. Group 1 holds one material's
+//!   constants, its five textures and the sampler, so there is one group 1 per
+//!   material.
 //! - `Texture`: an image on the GPU. We use one as the depth buffer, one as the HDR
 //!   colour target, and one for each scene image, with all its mip levels.
 //! - `Sampler`: how the shader reads a texture: blending between pixels and mip
@@ -42,11 +44,12 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::window::{CursorGrabMode, Window};
 
+use crate::brdf::{self, Sun};
 use crate::camera::Camera;
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
-use crate::scene::{AlphaMode, Encoding, Image, Scene};
+use crate::scene::{AlphaMode, Encoding, Image, ImageId, Material, Scene};
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::tonemap::Tone;
 use crate::vertex::Vertex;
@@ -94,23 +97,74 @@ impl ToneParams {
 }
 
 /// What one draw (one instance) needs, as the shader reads it from the storage buffer.
-/// Must match `DrawData` in shader.wgsl: 64 + 64 + 16 + 16 = 160 bytes, with no gaps.
+/// Must match `DrawData` in shader.wgsl: 64 + 64 = 128 bytes, with no gaps.
 /// `#[repr(C)]` keeps the fields in this order, like `Vertex`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DrawData {
     mvp: Mat4,
     model: Mat4,
-    base_color: [f32; 4],
-    /// x: the alpha cutoff of a masked material (0 for opaque ones). y, z, w: unused,
-    /// 0. A whole `vec4` rather than one float keeps the struct a multiple of 16
-    /// bytes, which WGSL needs for the items of an array.
-    params: [f32; 4],
 }
 
 // Checked when the program compiles: a wrong size would make the shader read every
 // instance after the first from the wrong place.
-const _: () = assert!(size_of::<DrawData>() == 160);
+const _: () = assert!(size_of::<DrawData>() == 128);
+
+/// The camera and lights of one frame, as the shader reads them from a uniform
+/// buffer. Must match `Frame` in shader.wgsl: four 16-byte slots, each a vec3 and
+/// one f32. Light values are pre-exposed: multiplied by `brdf::exposure`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameParams {
+    camera_position: [f32; 3],
+    /// For emissive textures, which are in nits and not pre-exposed.
+    exposure: f32,
+    /// Toward the sun, length 1.
+    sun_direction: [f32; 3],
+    pad0: f32,
+    sun_illuminance: [f32; 3],
+    pad1: f32,
+    ambient: [f32; 3],
+    pad2: f32,
+}
+
+const _: () = assert!(size_of::<FrameParams>() == 64);
+
+/// One material's constants, as the shader reads them from a uniform buffer. Must
+/// match `Material` in shader.wgsl: 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MaterialParams {
+    base_color: [f32; 4],
+    emissive: [f32; 3],
+    /// 0 for opaque materials, which never discard.
+    alpha_cutoff: f32,
+    metallic: f32,
+    roughness: f32,
+    /// 0 when the material has no normal map: the white texture bound in its place
+    /// then gives the plain normal.
+    normal_scale: f32,
+    occlusion_strength: f32,
+}
+
+const _: () = assert!(size_of::<MaterialParams>() == 48);
+
+impl MaterialParams {
+    fn new(material: &Material) -> MaterialParams {
+        MaterialParams {
+            base_color: material.base_color,
+            emissive: material.emissive_factor,
+            alpha_cutoff: match material.alpha {
+                AlphaMode::Opaque => 0.0,
+                AlphaMode::Mask { cutoff } => cutoff,
+            },
+            metallic: material.metallic_factor,
+            roughness: material.roughness_factor,
+            normal_scale: material.normal_texture.map_or(0.0, |t| t.scale),
+            occlusion_strength: material.occlusion_texture.map_or(0.0, |t| t.strength),
+        }
+    }
+}
 
 /// Where one mesh sits inside the shared vertex and index buffers.
 struct MeshRange {
@@ -131,10 +185,6 @@ struct DrawItem {
     /// The position of the mesh's material in the scene, which is also the position
     /// of its bind group in `Renderer::material_bind_groups`.
     material: usize,
-    /// The colour of the mesh's material, looked up once at load time.
-    base_color: [f32; 4],
-    /// The material's alpha cutoff, or 0 when it is opaque.
-    alpha_cutoff: f32,
 }
 
 /// What `open_gpu` returns: the chosen GPU and our open connection to it.
@@ -233,16 +283,17 @@ pub struct Renderer {
     // ones, then the masked ones, each list sorted by material. Built once.
     opaque_order: Vec<usize>,
     masked_order: Vec<usize>,
-    // Bind group 1 for each scene material: its base colour texture and the sampler.
+    // Bind group 1 for each scene material: its constants, textures and the sampler.
     material_bind_groups: Vec<wgpu::BindGroup>,
-    // Every scene texture, in `Scene::images` order. The bind groups above keep the
-    // base colour ones alive; this keeps the rest until the shader reads them.
-    _image_views: Vec<wgpu::TextureView>,
     // Moves and scales the whole scene so it sits at the origin and fits the view.
     fit_model: Mat4,
     // One `DrawData` per item, rewritten every frame.
     draw_buffer: wgpu::Buffer,
+    // The camera and lights (`FrameParams`), rewritten every frame.
+    frame_buffer: wgpu::Buffer,
     draw_bind_group: wgpu::BindGroup,
+    // The sun, set with `set_sun`.
+    sun: Sun,
     // We only keep the view. The view keeps its texture alive.
     depth_view: wgpu::TextureView,
     // The HDR texture the main pass draws into and the tone mapping pass reads.
@@ -317,19 +368,10 @@ impl Renderer {
         let items: Vec<DrawItem> = scene
             .instances
             .iter()
-            .map(|instance| {
-                let mesh = &scene.meshes[instance.mesh.0 as usize];
-                let material = &scene.materials[mesh.material.0 as usize];
-                DrawItem {
-                    mesh: instance.mesh.0 as usize,
-                    transform: instance.transform,
-                    material: mesh.material.0 as usize,
-                    base_color: material.base_color,
-                    alpha_cutoff: match material.alpha {
-                        AlphaMode::Opaque => 0.0,
-                        AlphaMode::Mask { cutoff } => cutoff,
-                    },
-                }
+            .map(|instance| DrawItem {
+                mesh: instance.mesh.0 as usize,
+                transform: instance.transform,
+                material: scene.meshes[instance.mesh.0 as usize].material.0 as usize,
             })
             .collect();
 
@@ -373,38 +415,55 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        // The camera and lights, written every frame by `draw`.
+        let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("frame buffer"),
+            size: size_of::<FrameParams>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         // A bind group layout describes the shape: "binding 0 is a read-only storage
-        // buffer, used by the vertex shader". The bind group fills that shape with our buffer.
+        // buffer, used by the vertex shader". The bind group fills that shape with our
+        // buffers. Binding 1, the frame's camera and lights, is read by the fragment
+        // shader.
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("draw data layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                uniform_entry(1),
+            ],
         });
         let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("draw data bind group"),
             layout: &draw_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: draw_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: draw_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: frame_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         // Upload every scene image as a texture with all its mip levels, and keep a
-        // view of each. Only base colour textures are read so far; the others (normal,
-        // metallic-roughness, occlusion, emissive) are uploaded for the coming
-        // physically based shader. Making Sponza's mipmaps takes about 1 s on one core,
-        // so every core makes and uploads its share (wgpu's device and queue can be
-        // used from several threads). Materials without a texture use a 1x1 white
-        // texture: the shader multiplies the texture by the material colour, and white
-        // (1.0) leaves the colour as it is. That way one shader serves both kinds.
+        // view of each. Making Sponza's mipmaps takes about 1 s on one core, so every
+        // core makes and uploads its share (wgpu's device and queue can be used from
+        // several threads). A texture a material lacks is a 1x1 white one: the shader
+        // multiplies each texture by a material factor, and white (1.0) leaves the
+        // factor as it is. That way one shader serves every material.
         let image_views: Vec<wgpu::TextureView> =
             parallel::map(&scene.images, |image| upload_image(&device, &queue, image));
         let white = Image {
@@ -436,24 +495,47 @@ impl Renderer {
             ..Default::default()
         });
 
-        // Group 1: one material's texture (binding 0) and the sampler (binding 1).
-        // Only the fragment shader reads them.
+        // Every material's constants in one uniform buffer, one material per slot. A
+        // bind group may only start at a multiple of the device's uniform offset
+        // alignment (256 bytes on most GPUs), so each slot is that big.
+        let alignment = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let slot = size_of::<MaterialParams>().next_multiple_of(alignment);
+        let mut material_bytes = vec![0u8; slot * scene.materials.len()];
+        for (bytes, material) in material_bytes.chunks_exact_mut(slot).zip(&scene.materials) {
+            let params = MaterialParams::new(material);
+            bytes[..size_of::<MaterialParams>()].copy_from_slice(bytemuck::bytes_of(&params));
+        }
+        let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("material buffer"),
+            contents: &material_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        // Group 1: one material's constants (binding 0), its base colour,
+        // metallic-roughness, normal, occlusion and emissive textures (bindings 1 to
+        // 5) and the sampler (binding 6). Only the fragment shader reads them.
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                // `filterable` lets a sampler blend between pixels.
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material layout"),
             entries: &[
+                uniform_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        // `filterable` lets a sampler blend between pixels.
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -463,24 +545,41 @@ impl Renderer {
         let material_bind_groups: Vec<wgpu::BindGroup> = scene
             .materials
             .iter()
-            .map(|material| {
-                let view = match material.base_color_texture {
+            .enumerate()
+            .map(|(i, material)| {
+                let view = |id: Option<ImageId>| match id {
                     Some(id) => &image_views[id.0 as usize],
                     None => &white_view,
                 };
+                let textures = [
+                    material.base_color_texture,
+                    material.metallic_roughness_texture,
+                    material.normal_texture.map(|t| t.image),
+                    material.occlusion_texture.map(|t| t.image),
+                    material.emissive_texture,
+                ];
+                let mut entries = vec![wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &material_buffer,
+                        offset: (i * slot) as wgpu::BufferAddress,
+                        size: wgpu::BufferSize::new(size_of::<MaterialParams>() as u64),
+                    }),
+                }];
+                entries.extend(textures.iter().zip(1..).map(|(&id, binding)| {
+                    wgpu::BindGroupEntry {
+                        binding,
+                        resource: wgpu::BindingResource::TextureView(view(id)),
+                    }
+                }));
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                });
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("material bind group"),
                     layout: &material_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
-                        },
-                    ],
+                    entries: &entries,
                 })
             })
             .collect();
@@ -551,10 +650,11 @@ impl Renderer {
             opaque_order,
             masked_order,
             material_bind_groups,
-            _image_views: image_views,
             fit_model,
             draw_buffer,
+            frame_buffer,
             draw_bind_group,
+            sun: Sun::default(),
             depth_view,
             hdr_view,
             tonemap_pipeline,
@@ -586,6 +686,11 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&ToneParams::new(tone)),
         );
+    }
+
+    /// Changes the sun used from the next `draw` on.
+    pub fn set_sun(&mut self, sun: Sun) {
+        self.sun = sun;
     }
 
     /// True when this renderer can time the GPU (the device has timestamp queries).
@@ -635,6 +740,11 @@ impl Renderer {
         let draws = self.draw_data(camera);
         self.queue
             .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&draws));
+        self.queue.write_buffer(
+            &self.frame_buffer,
+            0,
+            bytemuck::bytes_of(&self.frame_params(camera)),
+        );
 
         // We record GPU commands into an encoder. Nothing runs until we submit.
         let mut encoder = self
@@ -762,8 +872,8 @@ impl Renderer {
         }
     }
 
-    /// Builds each instance's data, seen from `camera`: its model matrix,
-    /// projection * view * model, and its colour.
+    /// Builds each instance's data, seen from `camera`: its model matrix and
+    /// projection * view * model.
     fn draw_data(&self, camera: &Camera) -> Vec<DrawData> {
         let view = camera.view();
 
@@ -786,11 +896,27 @@ impl Renderer {
                 DrawData {
                     mvp: proj_view * model,
                     model,
-                    base_color: item.base_color,
-                    params: [item.alpha_cutoff, 0.0, 0.0, 0.0],
                 }
             })
             .collect()
+    }
+
+    /// The camera position and the lights for this frame, pre-exposed for the
+    /// tone's EV100 (see brdf.rs).
+    fn frame_params(&self, camera: &Camera) -> FrameParams {
+        let exposure = brdf::exposure(self.tone.ev100);
+        let p = camera.position;
+        let d = self.sun.direction;
+        FrameParams {
+            camera_position: [p.x, p.y, p.z],
+            exposure,
+            sun_direction: [d.x, d.y, d.z],
+            pad0: 0.0,
+            sun_illuminance: self.sun.pre_exposed(exposure),
+            pad1: 0.0,
+            ambient: [brdf::AMBIENT_NITS * exposure; 3],
+            pad2: 0.0,
+        }
     }
 }
 
@@ -900,6 +1026,10 @@ impl WindowRenderer {
         self.renderer.set_tone(tone);
     }
 
+    pub fn set_sun(&mut self, sun: Sun) {
+        self.renderer.set_sun(sun);
+    }
+
     /// Draws and shows one frame, seen from `camera`.
     pub fn render(&mut self, camera: &Camera) {
         // Pick up the GPU time of an earlier frame, if it has arrived.
@@ -976,6 +1106,20 @@ impl WindowRenderer {
             self.gpu_ms_sum = 0.0;
             self.gpu_ms_count = 0;
         }
+    }
+}
+
+/// A layout entry for a uniform buffer that the fragment shader reads.
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
     }
 }
 
