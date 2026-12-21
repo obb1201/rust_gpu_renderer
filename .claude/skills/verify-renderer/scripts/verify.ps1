@@ -441,7 +441,10 @@ switch ($Command) {
     }
 
     'launch' {
-        if (-not (Test-Path $Exe)) { throw "No binary at $Exe. Run: verify.ps1 build" }
+        # Build first, so the exe always matches the source. On 2026-12-20 a stale debug exe
+        # (left from a deliberately broken experiment) made a wrong golden pass its check.
+        Push-Location $Repo
+        try { cargo build 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
         $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-$Backend-$(Get-Random -Maximum 9999)"
         $runDir = Join-Path $Repo "target/verify/$id"
         New-Item -ItemType Directory -Force $runDir | Out-Null
@@ -641,7 +644,10 @@ switch ($Command) {
 
     'capture' {
         # Runs the exe in capture mode (no window) and waits for it to finish.
-        if (-not (Test-Path $Exe)) { throw "No binary at $Exe. Run: verify.ps1 build" }
+        # Build first, so the exe always matches the source. On 2026-12-20 a stale debug exe
+        # (left from a deliberately broken experiment) made a wrong golden pass its check.
+        Push-Location $Repo
+        try { cargo build 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
         if (-not $Out) { throw 'Pass -Out <png>.' }
         # The exe runs in the repo folder, so turn a relative -Out into a full path first.
         $outPath = [System.IO.Path]::GetFullPath($Out, $PWD.Path)
