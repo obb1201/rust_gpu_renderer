@@ -1,6 +1,6 @@
 # White furnace: sky light keeps energy
 
-Under a sky that is the same brightness in every direction, a white surface that neither gains nor loses energy looks exactly like the sky behind it, whatever its roughness or metalness. `verify.ps1 furnace` captures `tests/data/spheres.gltf` (6 x 2 white spheres: metal on top, dielectric below, roughness 0, 0.2, 0.4, 0.6, 0.8, 1 from left to right) under such a sky and measures each sphere against the sky. Since PR 2.6, which lights the scene with the sky (split sum, SH9 diffuse weighted by `1 - specular albedo`, Filament's energy compensation).
+Under a sky that is the same brightness in every direction, a white surface that neither gains nor loses energy looks exactly like the sky behind it, whatever its roughness or metalness. `verify.ps1 furnace` captures `tests/data/spheres.gltf` (6 x 2 white spheres: metal on top, dielectric below, roughness 0, 0.2, 0.4, 0.6, 0.8, 1 from left to right) under such a sky and measures each sphere against the sky. It came with PR 2.6, which lights the scene with the sky (split sum, SH9 diffuse weighted by `1 - specular albedo`, Filament's energy compensation).
 
 ## Sub-features
 
