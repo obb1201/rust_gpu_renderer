@@ -5,10 +5,12 @@
 //   for the depth prepass, which writes no colour, and `fs_opaque` for solid
 //   materials and `fs_masked` for materials with holes, which say its colour.
 //
-// Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun and a
-// constant ambient sky. Light values arrive pre-exposed (see brdf.rs), so the
-// result is close to 1 for a sunlit white surface. brdf.rs has a CPU copy of the
-// BRDF functions for tests: keep the two in step.
+// Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun and the
+// sky (image-based lighting with the split sum: environment.rs builds the
+// prefiltered cube, the DFG table and the SH9 coefficients). Light values arrive
+// pre-exposed (see brdf.rs), so the result is close to 1 for a sunlit white
+// surface. brdf.rs has a CPU copy of the BRDF functions for tests: keep the two in
+// step.
 
 // What one draw (one instance of a mesh) needs. Must match `DrawData` in renderer.rs:
 // two mat4x4, 128 bytes.
@@ -19,8 +21,8 @@ struct DrawData {
     model: mat4x4<f32>,
 };
 
-// What every pixel of a frame shares. Must match `FrameParams` in renderer.rs. Each
-// vec3 is followed by one f32, which fills its 16-byte slot.
+// What every pixel of a frame shares. Must match `FrameParams` in renderer.rs: 192
+// bytes. Each vec3 is followed by one f32, which fills its 16-byte slot.
 struct Frame {
     // Where the camera is, in world space.
     camera_position: vec3<f32>,
@@ -29,13 +31,14 @@ struct Frame {
     exposure: f32,
     // From the surface toward the sun, length 1.
     sun_direction: vec3<f32>,
-    pad0: f32,
+    // Turns values of the prefiltered sky cube into pre-exposed HDR values.
+    stored_to_hdr: f32,
     // The sun's colour times its illuminance in lux, pre-exposed.
     sun_illuminance: vec3<f32>,
-    pad1: f32,
-    // The constant sky radiance in nits, pre-exposed.
-    ambient: vec3<f32>,
-    pad2: f32,
+    pad0: f32,
+    // The sky's diffuse light as 9 spherical harmonics coefficients (rgb, w
+    // unused), pre-exposed, for `sky_irradiance`.
+    sky_sh: array<vec4<f32>, 9>,
 };
 
 // One material's constants. Must match `MaterialParams` in renderer.rs: 48 bytes.
@@ -63,6 +66,14 @@ struct Material {
 var<storage, read> draws: array<DrawData>;
 @group(0) @binding(1)
 var<uniform> frame: Frame;
+// The sky prefiltered for each roughness: level = roughness * SKY_LEVELS_MAX.
+@group(0) @binding(2)
+var sky_specular: texture_cube<f32>;
+// The DFG table: N·V along x, roughness along y; red DFG1, green DFG2.
+@group(0) @binding(3)
+var dfg_table: texture_2d<f32>;
+@group(0) @binding(4)
+var sky_sampler: sampler;
 
 // Group 1 is the material. renderer.rs sets a different group 1 for each material.
 // A texture the material lacks is a 1x1 white one, which leaves the factors as
@@ -111,6 +122,8 @@ struct VertexOutput {
 const PI: f32 = 3.14159265358979;
 // glTF's Appendix B says never to use alpha 0, where D becomes an infinite spike.
 const MIN_ALPHA: f32 = 0.002;
+// The prefiltered sky cube's last level, `PREFILTERED_LEVELS - 1` in environment.rs.
+const SKY_LEVELS_MAX: f32 = 5.0;
 
 // `instance_index` is the instance being drawn. renderer.rs draws instance `i` with
 // the range `i..i + 1`, so it is also the position of this instance's data in `draws`.
@@ -172,19 +185,21 @@ fn schlick_weight(x: f32) -> f32 {
     return m2 * m2 * m;
 }
 
-// The share of uniform light a specular lobe reflects, f0 * x + y, from Karis's
-// analytic fit ("Physically Based Shading on Mobile", 2014). It stands in for the
-// lookup table that image-based lighting brings in PR 2.6.
-fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+// The sky's irradiance at normal `n`, divided by π: what a white Lambert surface
+// reflects. An unrolled polynomial of the 9 spherical harmonics, with the basis
+// constants folded into the coefficients (`irradiance_coefficients` in
+// environment.rs, which has a CPU copy of this for tests). SH9 can ring slightly
+// below 0 opposite a bright sky, so it is clamped.
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let c = frame.sky_sh;
+    let e = c[0].rgb + c[1].rgb * n.y + c[2].rgb * n.z + c[3].rgb * n.x
+        + c[4].rgb * (n.x * n.y) + c[5].rgb * (n.y * n.z) + c[6].rgb * (3.0 * n.z * n.z - 1.0)
+        + c[7].rgb * (n.x * n.z) + c[8].rgb * (n.x * n.x - n.y * n.y);
+    return max(e, vec3<f32>(0.0));
 }
 
-// The colour of a surface point, lit by the sun and the ambient sky. `front_facing`
-// is false on the back of a double-sided material, whose normal is then reversed.
+// The colour of a surface point, lit by the sun and the sky. `front_facing` is false
+// on the back of a double-sided material, whose normal is then reversed.
 fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     var n = shading_normal(in);
     if !front_facing {
@@ -204,26 +219,40 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     let n_dot_h = max(dot(n, h), 0.0);
     let v_dot_h = max(dot(v, h), 0.0);
 
-    // glTF B.3.5: a dielectric mixes Lambert and the specular lobe by Fresnel with
-    // f0 = 0.04, a metal tints the lobe with its base colour, and `metallic` mixes
-    // the two.
+    // The share of uniform light the specular lobe reflects, from the DFG table:
+    // mix(DFG1, DFG2, f0). glTF's f0 is 0.04 for a dielectric and the base colour
+    // for a metal. A single-scattering GGX lobe loses the light that bounces between
+    // microfacets, up to 60% for rough metals; scaling the lobe by `energy` puts it
+    // back (Filament, "Energy loss in specular reflectance"; operator decision 6).
+    let dfg = textureSampleLevel(dfg_table, sky_sampler, vec2<f32>(n_dot_v, roughness), 0.0).rg;
+    let f0 = mix(vec3<f32>(0.04), base, metallic);
+    let energy = 1.0 + f0 * (1.0 / dfg.y - 1.0);
+    let spec_dielectric = mix(dfg.x, dfg.y, 0.04);
+    let spec = mix(vec3<f32>(dfg.x), vec3<f32>(dfg.y), f0);
+
+    // The sun. glTF B.3.5: a dielectric mixes Lambert and the specular lobe by
+    // Fresnel with f0 = 0.04, a metal tints the lobe with its base colour, and
+    // `metallic` mixes the two.
     let fw = schlick_weight(v_dot_h);
     let f_dielectric = 0.04 + 0.96 * fw;
     let f_metal = base + (1.0 - base) * fw;
-    let specular = v_smith(n_dot_v, n_dot_l, alpha) * d_ggx(n_dot_h, alpha);
-    let dielectric = (1.0 - f_dielectric) * base / PI + f_dielectric * specular;
-    let brdf = mix(vec3<f32>(dielectric), f_metal * specular, metallic);
-    let sun = brdf * frame.sun_illuminance * n_dot_l;
+    let lobe = v_smith(n_dot_v, n_dot_l, alpha) * d_ggx(n_dot_h, alpha);
+    let sun_diffuse = (1.0 - metallic) * (1.0 - f_dielectric) * base / PI;
+    let sun_specular = mix(vec3<f32>(f_dielectric), f_metal, metallic) * lobe * energy;
+    let sun = (sun_diffuse + sun_specular) * frame.sun_illuminance * n_dot_l;
 
-    // The constant sky: the specular lobe reflects `spec` of it, and the diffuse
-    // layer gets what the lobe leaves. Occlusion darkens only this term.
-    let ab = env_brdf_approx(roughness, n_dot_v);
-    let spec_dielectric = 0.04 * ab.x + ab.y;
-    let spec = mix(vec3<f32>(spec_dielectric), base * ab.x + ab.y, metallic);
-    let diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base;
+    // The sky, with the split sum (Karis 2013): the specular lobe reflects `spec` of
+    // the prefiltered sky in the mirror direction, and the diffuse layer gets what
+    // the lobe leaves, `1 - spec`, of the SH9 sky light. Occlusion darkens only the
+    // sky term.
+    let r = reflect(-v, n);
+    let level = roughness * SKY_LEVELS_MAX;
+    let prefiltered = textureSampleLevel(sky_specular, sky_sampler, r, level).rgb * frame.stored_to_hdr;
+    let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * sky_irradiance(n);
+    let sky_specular_light = spec * energy * prefiltered;
     let occlusion_texel = textureSample(occlusion_texture, material_sampler, in.uv).r;
     let occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
-    let ambient = (diffuse + spec) * frame.ambient * occlusion;
+    let ambient = (sky_diffuse + sky_specular_light) * occlusion;
 
     // Emission is in nits, so it needs the exposure the lights got on the CPU.
     let emissive_texel = textureSample(emissive_texture, material_sampler, in.uv).rgb;

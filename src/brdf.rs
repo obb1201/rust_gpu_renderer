@@ -17,8 +17,8 @@ use crate::math::Vec3;
 /// The default absolute exposure: the "sunny 16" value for a sunlit scene.
 pub const DEFAULT_EV100: f32 = 15.0;
 
-/// A constant sky radiance in nits that stands in for the sky until image-based
-/// lighting arrives (phase 2, PR 2.6). A rough clear-sky value, an estimate.
+/// The radiance in nits of the flat sky that stands in when the default sky photo
+/// is missing. A rough clear-sky value, an estimate.
 pub const AMBIENT_NITS: f32 = 5000.0;
 
 /// The multiplier that turns light in real units into the values the HDR target
@@ -241,6 +241,72 @@ mod tests {
         let metal = furnace_sphere_mean(1.0, true);
         assert!(close(dielectric, 1.022, 0.005), "dielectric {dielectric}");
         assert!(close(metal, 0.394, 0.01), "metal {metal}");
+    }
+
+    /// DFG1 and DFG2 as `dfg_table` in environment.wgsl computes them: the share of
+    /// uniform light the specular lobe reflects is `mix(DFG1, DFG2, f0)`.
+    fn dfg(n_dot_v: f32, roughness: f32, samples: u32) -> (f32, f32) {
+        let a = alpha(roughness);
+        let v = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
+        let (mut dfg1, mut dfg2) = (0.0, 0.0);
+        for i in 0..samples {
+            let (u1, u2) = hammersley(i, samples);
+            let phi = 2.0 * PI * u1;
+            let cos_t = ((1.0 - u2) / (1.0 + (a * a - 1.0) * u2)).sqrt();
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let h = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+            let v_dot_h = v.dot(h);
+            let l = h * (2.0 * v_dot_h) - v;
+            if l.z > 0.0 && v_dot_h > 0.0 {
+                let g = v_smith(n_dot_v, l.z, a) * 4.0 * l.z * v_dot_h / h.z;
+                dfg1 += g * (1.0 - v_dot_h).powi(5);
+                dfg2 += g;
+            }
+        }
+        (dfg1 / samples as f32, dfg2 / samples as f32)
+    }
+
+    /// The sky term of `shade` in shader.wgsl under a uniform sky of 1, for base
+    /// colour 1: the split sum with energy compensation. `weighted` false leaves out
+    /// the `1 - specular albedo` weighting of the diffuse layer.
+    fn split_sum_furnace(n_dot_v: f32, roughness: f32, metal: bool, weighted: bool) -> f32 {
+        let (dfg1, dfg2) = dfg(n_dot_v, roughness, 1024);
+        let f0 = if metal { 1.0 } else { 0.04 };
+        let energy = 1.0 + f0 * (1.0 / dfg2 - 1.0);
+        let spec = dfg1 + f0 * (dfg2 - dfg1);
+        let diffuse = match (metal, weighted) {
+            (true, _) => 0.0,
+            (false, true) => 1.0 - (dfg1 + 0.04 * (dfg2 - dfg1)),
+            (false, false) => 1.0,
+        };
+        diffuse + spec * energy
+    }
+
+    /// The mean of `f(N·V)` over a sphere seen from far away, as `furnace_sphere_mean`.
+    fn sphere_mean(f: impl Fn(f32) -> f32) -> f32 {
+        const RINGS: u32 = 64;
+        let total: f32 = (0..RINGS)
+            .map(|k| f((1.0 - 0.95 * (k as f32 + 0.5) / RINGS as f32).sqrt()))
+            .sum();
+        total / RINGS as f32
+    }
+
+    // The plan's furnace limits: every dielectric within 1% of the sky, every metal
+    // within 3%. Energy compensation brings the rough metal from 0.394 to 1, and
+    // without the `1 - specular albedo` weighting the smooth dielectric gains 4%.
+    #[test]
+    fn split_sum_furnace_is_white_and_fails_without_the_weighting() {
+        for roughness in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
+            let metal = sphere_mean(|nv| split_sum_furnace(nv, roughness, true, true));
+            let dielectric = sphere_mean(|nv| split_sum_furnace(nv, roughness, false, true));
+            assert!(close(metal, 1.0, 1e-4), "metal {roughness}: {metal}");
+            assert!(
+                close(dielectric, 1.0, 0.01),
+                "dielectric {roughness}: {dielectric}"
+            );
+        }
+        let naive = sphere_mean(|nv| split_sum_furnace(nv, 0.0, false, false));
+        assert!(naive > 1.03, "unweighted dielectric {naive}");
     }
 
     #[test]

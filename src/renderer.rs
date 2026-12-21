@@ -12,7 +12,8 @@
 //!   buffer), one for the camera and lights of the frame, and one for the constants
 //!   of every material.
 //! - `BindGroup`: tells the shader which buffers and textures to use. Group 0 holds
-//!   the draw data and frame buffers and never changes. Group 1 holds one material's
+//!   the draw data and frame buffers and the sky light (the prefiltered sky cube and
+//!   the DFG table, from `environment.rs`), and never changes. Group 1 holds one material's
 //!   constants, its five textures and the sampler, so there is one group 1 per
 //!   material.
 //! - `Texture`: an image on the GPU. We use one as the depth buffer, one as the HDR
@@ -49,7 +50,7 @@ use winit::window::{CursorGrabMode, Window};
 
 use crate::brdf::{self, Sun};
 use crate::camera::Camera;
-use crate::environment::{Environment, SkyPass};
+use crate::environment::{self, Environment, Sh9, SkyPass};
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
@@ -118,8 +119,9 @@ struct DrawData {
 const _: () = assert!(size_of::<DrawData>() == 128);
 
 /// The camera and lights of one frame, as the shader reads them from a uniform
-/// buffer. Must match `Frame` in shader.wgsl: four 16-byte slots, each a vec3 and
-/// one f32. Light values are pre-exposed: multiplied by `brdf::exposure`.
+/// buffer. Must match `Frame` in shader.wgsl: three 16-byte slots, each a vec3 and
+/// one f32, then 9 vec4. Light values are pre-exposed: multiplied by
+/// `brdf::exposure`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameParams {
@@ -128,14 +130,15 @@ struct FrameParams {
     exposure: f32,
     /// Toward the sun, length 1.
     sun_direction: [f32; 3],
-    pad0: f32,
+    /// The prefiltered sky cube's stored values to pre-exposed HDR values.
+    stored_to_hdr: f32,
     sun_illuminance: [f32; 3],
-    pad1: f32,
-    ambient: [f32; 3],
-    pad2: f32,
+    pad0: f32,
+    /// `environment::irradiance_coefficients` of the sky, pre-exposed; w unused.
+    sky_sh: [[f32; 4]; 9],
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 64);
+const _: () = assert!(size_of::<FrameParams>() == 192);
 
 /// One material's constants, as the shader reads them from a uniform buffer. Must
 /// match `Material` in shader.wgsl: 48 bytes.
@@ -303,6 +306,9 @@ pub struct Renderer {
     draw_bind_group: wgpu::BindGroup,
     // The sun, from `env`: the one cut out of the sky photo, or `--sun`.
     sun: Sun,
+    // The sky's diffuse light in nits, as the shader's `sky_irradiance` reads it
+    // before pre-exposure.
+    sky_sh: Sh9,
     // Draws the sky behind the scene, last in the main pass.
     sky: SkyPass,
     // We only keep the view. The view keeps its texture alive.
@@ -443,8 +449,19 @@ impl Renderer {
 
         // A bind group layout describes the shape: "binding 0 is a read-only storage
         // buffer, used by the vertex shader". The bind group fills that shape with our
-        // buffers. Binding 1, the frame's camera and lights, is read by the fragment
-        // shader.
+        // buffers. The fragment shader reads the rest: binding 1, the frame's camera
+        // and lights, and the sky light: the prefiltered cube (2), the DFG table (3)
+        // and their sampler (4).
+        let sky_texture_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("draw data layout"),
             entries: &[
@@ -459,6 +476,14 @@ impl Renderer {
                     count: None,
                 },
                 uniform_entry(1),
+                sky_texture_entry(2, wgpu::TextureViewDimension::Cube),
+                sky_texture_entry(3, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -472,6 +497,18 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&sky.light.specular),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&sky.light.dfg),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&sky.light.sampler),
                 },
             ],
         });
@@ -648,7 +685,12 @@ impl Renderer {
         });
         let tonemap_bind_group =
             create_tonemap_bind_group(&device, &tonemap_layout, &hdr_view, &tone_buffer);
+        let start = Instant::now();
         let tonemap_pipeline = create_tonemap_pipeline(&device, format, &tonemap_layout);
+        println!(
+            "Tonemap pipeline compiled in {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
 
         // `then` turns `true` into `Some(timer)` and `false` into `None`.
         let timer = device
@@ -677,6 +719,7 @@ impl Renderer {
                 illuminance: 0.0,
                 ..Sun::default()
             }),
+            sky_sh: environment::irradiance_coefficients(&env.sh),
             sky,
             depth_view,
             hdr_view,
@@ -952,11 +995,12 @@ impl Renderer {
             camera_position: [p.x, p.y, p.z],
             exposure,
             sun_direction: [d.x, d.y, d.z],
-            pad0: 0.0,
+            stored_to_hdr: exposure / environment::STORAGE_SCALE,
             sun_illuminance: self.sun.pre_exposed(exposure),
-            pad1: 0.0,
-            ambient: [brdf::AMBIENT_NITS * exposure; 3],
-            pad2: 0.0,
+            pad0: 0.0,
+            sky_sh: self
+                .sky_sh
+                .map(|[r, g, b]| [r * exposure, g * exposure, b * exposure, 0.0]),
         }
     }
 }
@@ -1386,12 +1430,25 @@ fn create_pipelines(
         immediate_size: 0,
     });
 
-    let create = |kind, layout| create_pipeline(device, format, layout, &shader, kind);
-    (
-        create(ItemPipeline::Prepass, &prepass_layout),
-        create(ItemPipeline::Opaque, &main_layout),
-        create(ItemPipeline::Masked, &main_layout),
-    )
+    // Each pipeline compiles its shaders when it is created. Print how long each
+    // took: a slow DX12 compile once cost 16 to 25 s (see `create_instance`).
+    let mut times = Vec::new();
+    let mut create = |kind, layout, name| {
+        let start = Instant::now();
+        let pipeline = create_pipeline(device, format, layout, &shader, kind);
+        times.push(format!(
+            "{name} {:.1}",
+            start.elapsed().as_secs_f64() * 1000.0
+        ));
+        pipeline
+    };
+    let pipelines = (
+        create(ItemPipeline::Prepass, &prepass_layout, "prepass"),
+        create(ItemPipeline::Opaque, &main_layout, "opaque"),
+        create(ItemPipeline::Masked, &main_layout, "masked"),
+    );
+    println!("Scene pipelines compiled (ms): {}", times.join(", "));
+    pipelines
 }
 
 fn create_pipeline(
