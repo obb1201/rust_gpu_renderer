@@ -10,6 +10,11 @@
 //! each sphere's mean luminance divided by it: 1 means the sphere reflects exactly
 //! the light it gets.
 //!
+//! `imgcheck regions <png> <name>=<x>,<y>,<w>,<h>...` prints, as one JSON line, each
+//! named pixel rectangle's mean and 1st percentile linear luminance and the share of
+//! its pixels with a channel at 255 (clipped). `--marked <out.png>` saves a copy with
+//! each rectangle's outline drawn in red.
+//!
 //! Only this binary uses `nv-flip`, which compiles FLIP's C++ code, so the renderer
 //! exe links none of it.
 
@@ -18,13 +23,31 @@ use std::process::ExitCode;
 
 use image::RgbImage;
 
-const USAGE: &str =
-    "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png>";
+const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>]";
 
 #[derive(Debug, PartialEq)]
 enum Command {
     Flip(FlipArgs),
     Furnace(FurnaceArgs),
+    Regions(RegionsArgs),
+}
+
+#[derive(Debug, PartialEq)]
+struct RegionsArgs {
+    image: PathBuf,
+    regions: Vec<Region>,
+    /// Where to save a copy of the image with each rectangle's outline drawn.
+    marked: Option<PathBuf>,
+}
+
+/// A named pixel rectangle: the left column, top row, width and height.
+#[derive(Debug, PartialEq)]
+struct Region {
+    name: String,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +89,7 @@ fn main() -> ExitCode {
             )
         }),
         Command::Furnace(args) => run_furnace(args).map(|result| result.to_json()),
+        Command::Regions(args) => run_regions(args),
     };
     match line {
         Ok(line) => {
@@ -84,7 +108,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     // Each command takes images and one optional flag with a path.
     let flag_name = match command.as_str() {
         "flip" => "--heatmap",
-        "furnace" => "--marked",
+        "furnace" | "regions" => "--marked",
         _ => return Err(format!("unknown command '{command}'")),
     };
     let mut paths = Vec::new();
@@ -99,6 +123,21 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         } else {
             paths.push(PathBuf::from(item));
         }
+    }
+    if command == "regions" {
+        let mut items = paths.into_iter();
+        let image = items.next().ok_or("expected an image")?;
+        let regions = items
+            .map(|item| parse_region(&item.to_string_lossy()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if regions.is_empty() {
+            return Err("expected at least one region".to_string());
+        }
+        return Ok(Command::Regions(RegionsArgs {
+            image,
+            regions,
+            marked: flag,
+        }));
     }
     if command == "furnace" {
         let [image] = <[PathBuf; 1]>::try_from(paths)
@@ -325,6 +364,99 @@ fn run_furnace(args: &FurnaceArgs) -> Result<Furnace, String> {
     Ok(result)
 }
 
+// --- Luminance in named rectangles.
+
+/// Parses `<name>=<x>,<y>,<w>,<h>`.
+fn parse_region(text: &str) -> Result<Region, String> {
+    let bad = || format!("bad region '{text}', expected <name>=<x>,<y>,<w>,<h>");
+    let (name, numbers) = text.split_once('=').ok_or_else(bad)?;
+    let numbers: Vec<u32> = numbers
+        .split(',')
+        .map(|n| n.trim().parse().map_err(|_| bad()))
+        .collect::<Result<_, _>>()?;
+    let [x, y, width, height] = <[u32; 4]>::try_from(numbers).map_err(|_| bad())?;
+    if name.is_empty() || width == 0 || height == 0 {
+        return Err(bad());
+    }
+    Ok(Region {
+        name: name.to_string(),
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// What `regions` measures in one rectangle.
+#[derive(Debug, PartialEq)]
+struct RegionStats {
+    /// Mean linear luminance, 0 to 1.
+    mean: f64,
+    /// The 1st percentile (nearest rank) of the linear luminance.
+    p1: f64,
+    /// The share of pixels with a channel at 255, where the output clipped.
+    clipped: f64,
+}
+
+fn region_stats(image: &RgbImage, region: &Region) -> Result<RegionStats, String> {
+    let (width, height) = image.dimensions();
+    if region.x + region.width > width || region.y + region.height > height {
+        return Err(format!(
+            "region '{}' is outside the {width}x{height} image",
+            region.name
+        ));
+    }
+    let mut values = Vec::new();
+    let mut clipped = 0u32;
+    for y in region.y..region.y + region.height {
+        for x in region.x..region.x + region.width {
+            let pixel = image.get_pixel(x, y);
+            values.push(linear_luminance(pixel));
+            clipped += u32::from(pixel.0.contains(&255));
+        }
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    values.sort_by(f64::total_cmp);
+    let rank = ((0.01 * count).ceil() as usize).clamp(1, values.len());
+    Ok(RegionStats {
+        mean,
+        p1: values[rank - 1],
+        clipped: f64::from(clipped) / count,
+    })
+}
+
+fn run_regions(args: &RegionsArgs) -> Result<String, String> {
+    let image = load_rgb(&args.image)?;
+    let mut items = Vec::new();
+    for region in &args.regions {
+        let s = region_stats(&image, region)?;
+        items.push(format!(
+            "\"{}\": {{\"mean\": {:.5}, \"p1\": {:.5}, \"clipped\": {:.5}}}",
+            region.name, s.mean, s.p1, s.clipped
+        ));
+    }
+    if let Some(path) = &args.marked {
+        let mut marked = image.clone();
+        let red = image::Rgb([255, 0, 0]);
+        for r in &args.regions {
+            let (right, bottom) = (r.x + r.width - 1, r.y + r.height - 1);
+            for x in r.x..=right {
+                marked.put_pixel(x, r.y, red);
+                marked.put_pixel(x, bottom, red);
+            }
+            for y in r.y..=bottom {
+                marked.put_pixel(r.x, y, red);
+                marked.put_pixel(right, y, red);
+            }
+        }
+        marked
+            .save(path)
+            .map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    }
+    Ok(format!("{{{}}}", items.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,5 +590,48 @@ mod tests {
         assert!((discs[0].1 + discs[6].1 - 720.0).abs() < 1e-9);
         assert!(discs[0].1 < 360.0 && discs[0].1 > 720.0 * BACKGROUND_BAND);
         assert!(discs.iter().all(|d| d.0 - d.2 > 0.0 && d.0 + d.2 < 1280.0));
+    }
+
+    #[test]
+    fn parses_regions() {
+        let args =
+            |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            args(&["regions", "a.png", "arcade=1,2,30,40", "--marked", "m.png"]),
+            Ok(Command::Regions(RegionsArgs {
+                image: "a.png".into(),
+                regions: vec![Region {
+                    name: "arcade".into(),
+                    x: 1,
+                    y: 2,
+                    width: 30,
+                    height: 40,
+                }],
+                marked: Some("m.png".into()),
+            }))
+        );
+        assert!(args(&["regions", "a.png"]).is_err());
+        assert!(args(&["regions", "a.png", "x=1,2,3"]).is_err());
+        assert!(args(&["regions", "a.png", "x=1,2,0,4"]).is_err());
+        assert!(args(&["regions", "a.png", "=1,2,3,4"]).is_err());
+    }
+
+    #[test]
+    fn region_stats_measure_only_their_rectangle() {
+        // Left half black, right half white (255, so clipped).
+        let image = RgbImage::from_fn(8, 4, |x, _| image::Rgb([if x < 4 { 0 } else { 255 }; 3]));
+        let region = |x, width| Region {
+            name: "r".into(),
+            x,
+            y: 0,
+            width,
+            height: 4,
+        };
+        let s = region_stats(&image, &region(4, 4)).unwrap();
+        assert!((s.mean - 1.0).abs() < 1e-6 && (s.p1 - 1.0).abs() < 1e-6);
+        assert_eq!(s.clipped, 1.0);
+        let s = region_stats(&image, &region(2, 4)).unwrap();
+        assert!((s.mean - 0.5).abs() < 1e-6 && s.p1 == 0.0 && s.clipped == 0.5);
+        assert!(region_stats(&image, &region(6, 4)).is_err());
     }
 }

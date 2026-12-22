@@ -36,10 +36,15 @@
   # No window: the white furnace. Captures tests/data/spheres.gltf under a uniform sky and fails
   # when a dielectric sphere differs from the sky by more than 1% or a metal one by more than 3%.
   pwsh -File verify.ps1 furnace -Backend vulkan
+
+  # No window: the sun shadow. Measures the floor under an arcade and the sunlit floor patch in
+  # Sponza against the 2.6 build (stored values, or -BaseExe). Fails unless the arcade floor loses
+  # more than half its light and the patch keeps at least 90%.
+  pwsh -File verify.ps1 shadow -Backend vulkan
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace', 'shadow')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -85,7 +90,10 @@ param(
     [string]$ExePath,
     # furnace: the largest share by which a dielectric and a metal sphere may differ from the sky.
     [double]$MaxDielectric = 0.01,
-    [double]$MaxMetal = 0.03
+    [double]$MaxMetal = 0.03,
+    # shadow: the exe whose captures are the "before" values (the 2.6 parent). Without it, shadow
+    # uses the values the 2.6 release exe measured on Vulkan (docs/phase-2-plan.md, 2.7).
+    [string]$BaseExe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -812,6 +820,54 @@ switch ($Command) {
         $pass = $result.worstDielectric -le $MaxDielectric -and $result.worstMetal -le $MaxMetal
         Write-Step $runDir "furnace: $line pass=$pass"
         $line
+        Write-Output $runDir
+        if (-not $pass) { exit 1 }
+    }
+
+    'shadow' {
+        # The sun shadow check (docs/phase-2-plan.md, 2.7): the floor under the left arcade, which the
+        # sun reached before 2.7, must lose more than half its light, and the sunlit patch on the atrium
+        # floor at the golden pose must keep at least 90% of it. Captures use --tonemap none and one stop
+        # less exposure, so the 8-bit output is linear light (no region clips) up to the sRGB encoding,
+        # which imgcheck undoes. Build first, like capture, so the exe matches the source.
+        Push-Location $Repo
+        try { cargo build 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } } finally { Pop-Location }
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-shadow-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        $imgcheck = Join-Path $Repo 'target/debug/imgcheck.exe'
+        $scene = Join-Path $Repo 'assets/external/sponza/Sponza.gltf'
+        # Each pose and the one pixel rectangle (x, y, width, height at 1280x720) measured in it.
+        $checks = @(
+            @{ Name = 'arcade_floor'; Camera = '0.6,-0.45,0.45,-90,-5'; Rect = '480,460,480,240' },
+            @{ Name = 'floor_patch'; Camera = '1,-0.35,0,-90,5'; Rect = '420,655,180,60' }
+        )
+        function Measure-Shadow([string]$ExeToRun, [string]$Tag) {
+            $means = @{}
+            foreach ($c in $checks) {
+                $png = Join-Path $runDir "$Tag-$($c.Name).png"
+                $exeArgs = @('--capture', "`"$png`"", '--size', '1280x720', '--scene', "`"$scene`"", '--camera', $c.Camera,
+                    '--tonemap', 'none', '--exposure', '-1')
+                $p = Start-Process -FilePath $ExeToRun -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+                    -RedirectStandardOutput (Join-Path $runDir "$Tag-$($c.Name)-stdout.txt") -RedirectStandardError (Join-Path $runDir "$Tag-$($c.Name)-stderr.txt")
+                if ($p.ExitCode -ne 0) { throw "$Tag capture of $($c.Name) failed ($($p.ExitCode))" }
+                $line = & $imgcheck regions $png "$($c.Name)=$($c.Rect)" --marked (Join-Path $runDir "$Tag-$($c.Name)-marked.png")
+                if ($LASTEXITCODE -ne 0) { throw "imgcheck regions failed ($LASTEXITCODE)" }
+                Write-Step $runDir "shadow ${Tag}: $line"
+                $means[$c.Name] = ($line | ConvertFrom-Json).($c.Name).mean
+            }
+            $means
+        }
+        $after = Measure-Shadow $Exe 'after'
+        # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
+        $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
+        $arcade = $after.arcade_floor / $before.arcade_floor
+        $patch = $after.floor_patch / $before.floor_patch
+        $pass = $arcade -lt 0.5 -and $patch -ge 0.9
+        $result = [ordered]@{ arcadeFloorRatio = [math]::Round($arcade, 4); floorPatchRatio = [math]::Round($patch, 4); before = $before; after = $after; pass = $pass }
+        Write-Step $runDir "shadow: arcade=$arcade patch=$patch pass=$pass"
+        $result | ConvertTo-Json -Compress
         Write-Output $runDir
         if (-not $pass) { exit 1 }
     }
