@@ -1,13 +1,17 @@
 // A shader is a small program that runs on the GPU.
-// This file has four of them:
-// - the vertex shader runs once per corner (vertex) and says where it goes on screen.
-// - three fragment shaders, which run once per pixel inside a triangle: `fs_depth`
-//   for the depth prepass, which writes no colour, and `fs_opaque` for solid
-//   materials and `fs_masked` for materials with holes, which say its colour.
+// This file has six of them:
+// - two vertex shaders, which run once per corner (vertex) and say where it goes on
+//   screen: `vs_main` for the main pass and `vs_shadow` for the shadow pass, which
+//   draws the scene as the sun sees it (shadow.rs).
+// - four fragment shaders, which run once per pixel inside a triangle: `fs_depth`
+//   for the depth prepass, which writes no colour, `fs_opaque` for solid materials
+//   and `fs_masked` for materials with holes, which say its colour, and
+//   `fs_shadow_masked`, which cuts the holes in the shadow pass.
 //
-// Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun and the
-// sky (image-based lighting with the split sum: environment.rs builds the
-// prefiltered cube, the DFG table and the SH9 coefficients). Light values arrive
+// Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun, which
+// the shadow map blocks, and the sky (image-based lighting with the split sum:
+// environment.rs builds the prefiltered cube, the DFG table and the SH9
+// coefficients). Light values arrive
 // pre-exposed (see brdf.rs), so the result is close to 1 for a sunlit white
 // surface. brdf.rs has a CPU copy of the BRDF functions for tests: keep the two in
 // step.
@@ -21,7 +25,7 @@ struct DrawData {
     model: mat4x4<f32>,
 };
 
-// What every pixel of a frame shares. Must match `FrameParams` in renderer.rs: 192
+// What every pixel of a frame shares. Must match `FrameParams` in renderer.rs: 256
 // bytes. Each vec3 is followed by one f32, which fills its 16-byte slot.
 struct Frame {
     // Where the camera is, in world space.
@@ -35,10 +39,13 @@ struct Frame {
     stored_to_hdr: f32,
     // The sun's colour times its illuminance in lux, pre-exposed.
     sun_illuminance: vec3<f32>,
-    pad0: f32,
+    // How far `sun_shadow` moves a point along its normal, in world units.
+    shadow_normal_offset: f32,
     // The sky's diffuse light as 9 spherical harmonics coefficients (rgb, w
     // unused), pre-exposed, for `sky_irradiance`.
     sky_sh: array<vec4<f32>, 9>,
+    // World space to the shadow map's clip space (shadow.rs).
+    sun_view_proj: mat4x4<f32>,
 };
 
 // One material's constants. Must match `MaterialParams` in renderer.rs: 48 bytes.
@@ -95,6 +102,12 @@ var emissive_texture: texture_2d<f32>;
 @group(1) @binding(6)
 var material_sampler: sampler;
 
+// Group 2 is the sun's shadow map, read by the main pass only (shadow.rs).
+@group(2) @binding(0)
+var shadow_map: texture_depth_2d;
+@group(2) @binding(1)
+var shadow_sampler: sampler_comparison;
+
 // One vertex, read from the vertex buffer.
 // The `@location` numbers match `Vertex::ATTRIBUTES` in vertex.rs.
 struct VertexInput {
@@ -140,6 +153,56 @@ fn vs_main(in: VertexInput, @builtin(instance_index) instance: u32) -> VertexOut
     out.uv = in.uv;
     out.world_position = (draw.model * vec4<f32>(in.position, 1.0)).xyz;
     return out;
+}
+
+// The shadow pass: the item seen from the sun. The UV is for masked items.
+struct ShadowVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_shadow(in: VertexInput, @builtin(instance_index) instance: u32) -> ShadowVertexOutput {
+    let draw = draws[instance];
+    var out: ShadowVertexOutput;
+    out.position = frame.sun_view_proj * (draw.model * vec4<f32>(in.position, 1.0));
+    out.uv = in.uv;
+    return out;
+}
+
+// The shadow pass for masked items: where the leaf card has no leaf, write no depth,
+// so the sun passes through.
+@fragment
+fn fs_shadow_masked(in: ShadowVertexOutput) {
+    let alpha = textureSample(base_color_texture, material_sampler, in.uv).a * material.base_color.a;
+    if alpha < material.alpha_cutoff {
+        discard;
+    }
+}
+
+// How much of the sun reaches a surface point, from 0 (shadow) to 1 (lit).
+// `normal` is the surface's normal without the normal map. The point first moves
+// along it by `shadow_normal_offset`, which keeps a surface from shadowing itself
+// where the sun grazes it (see shadow.rs).
+fn sun_shadow(world_position: vec3<f32>, normal: vec3<f32>) -> f32 {
+    let p = frame.sun_view_proj * vec4<f32>(world_position + normal * frame.shadow_normal_offset, 1.0);
+    // Clip space x and y run from -1 to 1 with y up; texture coordinates from 0 to 1
+    // with y down.
+    let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
+    // 3x3 percentage-closer filtering: each comparison sample already blends the
+    // results of its 4 nearest texels, so 9 samples one texel apart soften the
+    // stairs of a shadow edge over about 4 texels. A single sample showed stairs on
+    // the floor's shadow edges at 2560x1440; 4 samples half a texel apart cost
+    // 0.02 ms less but still showed some.
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel;
+            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + offset, p.z);
+        }
+    }
+    return lit / 9.0;
 }
 
 // The shading normal: the interpolated normal, bent by the normal map.
@@ -239,7 +302,18 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     let lobe = v_smith(n_dot_v, n_dot_l, alpha) * d_ggx(n_dot_h, alpha);
     let sun_diffuse = (1.0 - metallic) * (1.0 - f_dielectric) * base / PI;
     let sun_specular = mix(vec3<f32>(f_dielectric), f_metal, metallic) * lobe * energy;
-    let sun = (sun_diffuse + sun_specular) * frame.sun_illuminance * n_dot_l;
+    var geometric_normal = normalize(in.normal);
+    if !front_facing {
+        geometric_normal = -geometric_normal;
+    }
+    // The sun, blocked where the shadow map holds something nearer to it. Where the
+    // sun is behind the surface N.L is 0 anyway, so the 9 shadow map reads are
+    // skipped there (0.05 ms at the golden pose).
+    var shadow = 0.0;
+    if n_dot_l > 0.0 {
+        shadow = sun_shadow(in.world_position, geometric_normal);
+    }
+    let sun = (sun_diffuse + sun_specular) * frame.sun_illuminance * (n_dot_l * shadow);
 
     // The sky, with the split sum (Karis 2013): the specular lobe reflects `spec` of
     // the prefiltered sky in the mirror direction, and the diffuse layer gets what

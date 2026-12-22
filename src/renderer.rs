@@ -55,6 +55,7 @@ use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
 use crate::scene::{AlphaMode, Encoding, Image, ImageId, Material, Scene};
+use crate::shadow::{self, ShadowMap};
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::tonemap::Tone;
 use crate::vertex::Vertex;
@@ -76,9 +77,10 @@ const FOV_Y_DEGREES: f32 = 45.0;
 
 // The names of the render passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes.
-const PASS_NAMES: &[&str] = &["main", "tonemap"];
-const MAIN_PASS: usize = 0;
-const TONEMAP_PASS: usize = 1;
+const PASS_NAMES: &[&str] = &["shadow", "main", "tonemap"];
+const SHADOW_PASS: usize = 0;
+const MAIN_PASS: usize = 1;
+const TONEMAP_PASS: usize = 2;
 
 /// The tone mapping settings as the shader reads them from its uniform buffer.
 /// Must match `ToneParams` in tonemap.wgsl: 4 + 4 + 8 = 16 bytes.
@@ -120,7 +122,7 @@ const _: () = assert!(size_of::<DrawData>() == 128);
 
 /// The camera and lights of one frame, as the shader reads them from a uniform
 /// buffer. Must match `Frame` in shader.wgsl: three 16-byte slots, each a vec3 and
-/// one f32, then 9 vec4. Light values are pre-exposed: multiplied by
+/// one f32, then 9 vec4 and a mat4. Light values are pre-exposed: multiplied by
 /// `brdf::exposure`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -133,12 +135,16 @@ struct FrameParams {
     /// The prefiltered sky cube's stored values to pre-exposed HDR values.
     stored_to_hdr: f32,
     sun_illuminance: [f32; 3],
-    pad0: f32,
+    /// How far a point moves along its normal before the shadow map lookup, in
+    /// world units (`shadow::NORMAL_OFFSET_TEXELS` texels).
+    shadow_normal_offset: f32,
     /// `environment::irradiance_coefficients` of the sky, pre-exposed; w unused.
     sky_sh: [[f32; 4]; 9],
+    /// World space to the shadow map's clip space (`shadow::fit_sun`).
+    sun_view_proj: Mat4,
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 192);
+const _: () = assert!(size_of::<FrameParams>() == 256);
 
 /// One material's constants, as the shader reads them from a uniform buffer. Must
 /// match `Material` in shader.wgsl: 48 bytes.
@@ -278,12 +284,12 @@ pub struct Renderer {
     // for example to configure the surface or to copy the image back.
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    // Three pipelines from the same shaders, see `create_pipelines`: the depth
-    // prepass of solid materials, their shading, and masked materials, which cut
-    // holes and are drawn from both sides.
-    prepass_pipeline: wgpu::RenderPipeline,
-    opaque_pipeline: wgpu::RenderPipeline,
-    masked_pipeline: wgpu::RenderPipeline,
+    // The pipelines of the shadow and main passes, see `create_pipelines`.
+    pipelines: ScenePipelines,
+    // The sun's shadow map, drawn by the shadow pass and read by the main pass.
+    shadow: ShadowMap,
+    // World space to the shadow map, fitted once around the scene.
+    sun_fit: shadow::SunFit,
     // The vertices and indices of every mesh, one mesh after the other.
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -368,6 +374,25 @@ impl Renderer {
         let size = max - min;
         let longest = size.x.max(size.y).max(size.z);
         let fit_model = Mat4::scale(3.0 / longest) * Mat4::translation(center * -1.0);
+
+        // The sun's shadow map covers the scene's box after the fit above. The fit
+        // only moves and scales evenly, so the box stays a box.
+        let sun = env.sun.unwrap_or(Sun {
+            illuminance: 0.0,
+            ..Sun::default()
+        });
+        let sun_fit = shadow::fit_sun(
+            sun.direction,
+            fit_model.transform_point(min),
+            fit_model.transform_point(max),
+        );
+        let shadow = ShadowMap::new(&device);
+        println!(
+            "Shadow map: {0}x{0}, one texel {1:.4} scene units ({2:.3}% of the scene's longest side)",
+            shadow::MAP_SIZE,
+            sun_fit.texel_size * longest / 3.0,
+            sun_fit.texel_size / 3.0 * 100.0
+        );
 
         // Put all meshes into one vertex list and one index list, one after the other.
         // One big buffer of each means the draw loop never switches buffers: each draw
@@ -475,7 +500,11 @@ impl Renderer {
                     },
                     count: None,
                 },
-                uniform_entry(1),
+                // The shadow pass's vertex shader reads the sun's matrix from it.
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ..uniform_entry(1)
+                },
                 sky_texture_entry(2, wgpu::TextureViewDimension::Cube),
                 sky_texture_entry(3, wgpu::TextureViewDimension::D2),
                 wgpu::BindGroupLayoutEntry {
@@ -640,8 +669,13 @@ impl Renderer {
             .collect();
 
         // The scene pipelines draw into the HDR texture, so they are built for its format.
-        let (prepass_pipeline, opaque_pipeline, masked_pipeline) =
-            create_pipelines(&device, HDR_FORMAT, &draw_layout, &material_layout);
+        let pipelines = create_pipelines(
+            &device,
+            HDR_FORMAT,
+            &draw_layout,
+            &material_layout,
+            &shadow.layout,
+        );
         let depth_view = create_depth_view(&device, width, height);
         let hdr_view = create_hdr_view(&device, width, height);
 
@@ -701,9 +735,9 @@ impl Renderer {
         Ok(Renderer {
             device,
             queue,
-            prepass_pipeline,
-            opaque_pipeline,
-            masked_pipeline,
+            pipelines,
+            shadow,
+            sun_fit,
             vertex_buffer,
             index_buffer,
             meshes,
@@ -715,10 +749,7 @@ impl Renderer {
             draw_buffer,
             frame_buffer,
             draw_bind_group,
-            sun: env.sun.unwrap_or(Sun {
-                illuminance: 0.0,
-                ..Sun::default()
-            }),
+            sun,
             sky_sh: environment::irradiance_coefficients(&env.sh),
             sky,
             depth_view,
@@ -822,6 +853,37 @@ impl Renderer {
                 label: Some("frame encoder"),
             });
 
+        // The shadow pass: every solid and masked item, seen from the sun, into the
+        // shadow map's depth. It has no colour target.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        // The main pass reads it.
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: self.timer.as_ref().and_then(|t| t.pass_writes(SHADOW_PASS)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.draw_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            if !self.opaque_order.is_empty() {
+                pass.set_pipeline(&self.pipelines.shadow);
+                for &i in &self.opaque_order {
+                    self.draw_item(&mut pass, i);
+                }
+            }
+            self.draw_with_materials(&mut pass, &self.pipelines.shadow_masked, &self.masked_order);
+        }
+
         // The extra `{ }` block ends the render pass before `encoder.finish()`.
         // The pass borrows the encoder, and Rust won't let us use the encoder
         // again until that borrow is over.
@@ -863,6 +925,8 @@ impl Renderer {
             // Group 0 matches `@group(0)` in the shader. Both pipelines share one
             // layout, so it stays set when the pipeline changes.
             pass.set_bind_group(0, &self.draw_bind_group, &[]);
+            // Group 2, the shadow map, for the opaque and masked pipelines.
+            pass.set_bind_group(2, &self.shadow.bind_group, &[]);
             // Slot 0 matches the first entry in the pipeline's `buffers` list.
             // `slice(..)` means "the whole buffer".
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
@@ -873,30 +937,13 @@ impl Renderer {
             // Sponza hides many surfaces behind others, and without it the costly
             // shader ran for each of them. Its pipeline has no material group.
             if !self.opaque_order.is_empty() {
-                pass.set_pipeline(&self.prepass_pipeline);
+                pass.set_pipeline(&self.pipelines.prepass);
                 for &i in &self.opaque_order {
                     self.draw_item(&mut pass, i);
                 }
             }
-            for (pipeline, order) in [
-                (&self.opaque_pipeline, &self.opaque_order),
-                (&self.masked_pipeline, &self.masked_order),
-            ] {
-                if order.is_empty() {
-                    continue;
-                }
-                pass.set_pipeline(pipeline);
-                // The material whose bind group is set. `None` before the first draw.
-                let mut bound_material = None;
-                for &i in order {
-                    let material = self.items[i].material;
-                    if bound_material != Some(material) {
-                        pass.set_bind_group(1, &self.material_bind_groups[material], &[]);
-                        bound_material = Some(material);
-                    }
-                    self.draw_item(&mut pass, i);
-                }
-            }
+            self.draw_with_materials(&mut pass, &self.pipelines.opaque, &self.opaque_order);
+            self.draw_with_materials(&mut pass, &self.pipelines.masked, &self.masked_order);
             // The sky fills every pixel that no surface covers.
             self.sky.draw(&mut pass);
         }
@@ -940,6 +987,31 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         if let Some(timer) = &mut self.timer {
             timer.after_submit();
+        }
+    }
+
+    /// Draws the items of `order` with `pipeline`, setting each item's material as
+    /// bind group 1. `order` is sorted by material, so the group changes only when
+    /// the material does.
+    fn draw_with_materials(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        pipeline: &wgpu::RenderPipeline,
+        order: &[usize],
+    ) {
+        if order.is_empty() {
+            return;
+        }
+        pass.set_pipeline(pipeline);
+        // The material whose bind group is set. `None` before the first draw.
+        let mut bound_material = None;
+        for &i in order {
+            let material = self.items[i].material;
+            if bound_material != Some(material) {
+                pass.set_bind_group(1, &self.material_bind_groups[material], &[]);
+                bound_material = Some(material);
+            }
+            self.draw_item(pass, i);
         }
     }
 
@@ -997,10 +1069,11 @@ impl Renderer {
             sun_direction: [d.x, d.y, d.z],
             stored_to_hdr: exposure / environment::STORAGE_SCALE,
             sun_illuminance: self.sun.pre_exposed(exposure),
-            pad0: 0.0,
+            shadow_normal_offset: shadow::NORMAL_OFFSET_TEXELS * self.sun_fit.texel_size,
             sky_sh: self
                 .sky_sh
                 .map(|[r, g, b]| [r * exposure, g * exposure, b * exposure, 0.0]),
+            sun_view_proj: self.sun_fit.view_proj,
         }
     }
 }
@@ -1407,48 +1480,75 @@ fn create_pipelines(
     format: wgpu::TextureFormat,
     draw_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
-) -> (
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-    wgpu::RenderPipeline,
-) {
+    shadow_layout: &wgpu::BindGroupLayout,
+) -> ScenePipelines {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
     let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
 
     // The layout lists the bind groups the shaders use. Entry 0 is `@group(0)`, entry
     // 1 is `@group(1)`. Each entry is an `Option` because wgpu 30 allows empty groups.
-    // Both layouts start with the same group 0, so group 0 stays set when the pass
-    // moves from the prepass pipeline to the others.
-    let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("main layout"),
-        bind_group_layouts: &[Some(draw_layout), Some(material_layout)],
-        immediate_size: 0,
-    });
-    let prepass_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("prepass layout"),
-        bind_group_layouts: &[Some(draw_layout)],
-        immediate_size: 0,
-    });
+    // Every layout starts with the same group 0, so group 0 stays set when a pass
+    // moves from one pipeline to the next. Only the main pass's shading reads the
+    // shadow map (group 2): a texture may not be read in the pass that draws it.
+    let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: groups,
+            immediate_size: 0,
+        })
+    };
+    let main_layout = layout(
+        "main layout",
+        &[
+            Some(draw_layout),
+            Some(material_layout),
+            Some(shadow_layout),
+        ],
+    );
+    let prepass_layout = layout("prepass layout", &[Some(draw_layout)]);
+    let shadow_masked_layout = layout(
+        "shadow masked layout",
+        &[Some(draw_layout), Some(material_layout)],
+    );
 
     // Each pipeline compiles its shaders when it is created. Print how long each
     // took: a slow DX12 compile once cost 16 to 25 s (see `create_instance`).
     let mut times = Vec::new();
-    let mut create = |kind, layout, name| {
+    let mut timed = |name, create: &dyn Fn() -> wgpu::RenderPipeline| {
         let start = Instant::now();
-        let pipeline = create_pipeline(device, format, layout, &shader, kind);
+        let pipeline = create();
         times.push(format!(
             "{name} {:.1}",
             start.elapsed().as_secs_f64() * 1000.0
         ));
         pipeline
     };
-    let pipelines = (
-        create(ItemPipeline::Prepass, &prepass_layout, "prepass"),
-        create(ItemPipeline::Opaque, &main_layout, "opaque"),
-        create(ItemPipeline::Masked, &main_layout, "masked"),
-    );
+    let item = |kind, layout| create_pipeline(device, format, layout, &shader, kind);
+    let pipelines = ScenePipelines {
+        shadow: timed("shadow", &|| {
+            shadow::create_pipeline(device, &prepass_layout, &shader, false)
+        }),
+        shadow_masked: timed("shadow masked", &|| {
+            shadow::create_pipeline(device, &shadow_masked_layout, &shader, true)
+        }),
+        prepass: timed("prepass", &|| item(ItemPipeline::Prepass, &prepass_layout)),
+        opaque: timed("opaque", &|| item(ItemPipeline::Opaque, &main_layout)),
+        masked: timed("masked", &|| item(ItemPipeline::Masked, &main_layout)),
+    };
     println!("Scene pipelines compiled (ms): {}", times.join(", "));
     pipelines
+}
+
+/// The pipelines that draw scene items, all from shader.wgsl.
+struct ScenePipelines {
+    /// The shadow pass: solid items, depth only.
+    shadow: wgpu::RenderPipeline,
+    /// The shadow pass: masked items, cut out by their alpha.
+    shadow_masked: wgpu::RenderPipeline,
+    /// The main pass, see `ItemPipeline`.
+    prepass: wgpu::RenderPipeline,
+    opaque: wgpu::RenderPipeline,
+    masked: wgpu::RenderPipeline,
 }
 
 fn create_pipeline(

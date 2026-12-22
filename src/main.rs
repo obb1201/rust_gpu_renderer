@@ -9,6 +9,7 @@ mod obj;
 mod parallel;
 mod renderer;
 mod scene;
+mod shadow;
 mod timing;
 mod tonemap;
 mod vertex;
