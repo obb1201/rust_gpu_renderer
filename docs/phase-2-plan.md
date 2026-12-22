@@ -336,7 +336,7 @@ Why: after 2.5 the sun gives 65% of the light, and without a shadow it reaches t
   | DX12 | default | 0.1290 (0.1290 to 0.1341) | 0.0911 (0.0911 to 0.0922), 0.1188 (0.1178 to 0.1208): +0.028 | 0.1208, 0.2775: +0.157 | 0.521, 0.734 |
 
   The shadow pass costs the same at both poses because it draws the whole scene from the sun, whatever the camera sees. The main pass grows by the 9 comparison taps on every sunlit pixel. The parent's main pass matches 2.6's own measurement (0.2714 Vulkan golden), so the runs are comparable. Two Vulkan default-pose PR runs read about 10% higher in every pass, the tonemap pass too (0.0317 against 0.0276), which this PR does not change, so that is the GPU clock, not the code; the medians are not moved by them. The CPU frame grows by about 0.2 ms because the shadow pass records one more draw call per item. DX12 compiles the two new pipelines in 6 to 31 ms (warm, with DXC), Vulkan in under 1 ms. `verify.ps1 imports` still passes (no new DLLs; the release exe grew by 20,480 bytes to 33,118,720).
-- [ ] Review: you look at the goldens before merge. Before and after captures (parent and PR, same flags) of Sponza at the golden, default, atrium-up, floor-patch, arcade and plants poses, DamagedHelmet and the teapot are listed in the PR report. Waiting for the operator.
+- [x] Review: you look at the goldens before merge. Approved by the operator on 2026-12-22 after the review images and a flight through the release build in a window. Before and after captures (parent and PR, same flags) of Sponza at the golden, default, atrium-up, floor-patch, arcade and plants poses, DamagedHelmet and the teapot are listed in the PR report. Waiting for the operator.
 
 ## Operator decisions (2026-12-20)
 
