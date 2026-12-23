@@ -1,0 +1,369 @@
+# Plan: phase 3, global illumination for the sun and sky
+
+Goal: close the largest measured gap between our Sponza and a path-traced ground truth, at 2560x1440 well inside the 60 FPS budget on the RTX 3090.
+
+This file plans phase 3 of [the engine plan](engine-plan.md). It uses the format of [phase 2](phase-2-plan.md). Every number in it was measured on 2026-12-23 on this machine (RTX 3090, driver 617.24, wgpu 30.0.1, Ryzen 7 5800 with 16 threads), unless it is marked as an estimate.
+
+**The measurements say the roadmap's phase 3 is the wrong next step.** The roadmap's phase 3 is cascaded shadow maps plus clustered shading for hundreds of lights. Against a path-traced reference, better sun shadows remove at most 0.008 mean FLIP. Local lights remove nothing, because Sponza has none. Missing global illumination costs 0.47 at the golden pose. So this plan proposes a different phase 3: a probe volume for sky light and bounced light, plus automatic exposure. This is a proposal waiting for the operator, see [Open questions for the operator](#open-questions-for-the-operator). Nothing is dropped from the roadmap. Shadows and many lights move later, with the numbers below.
+
+## What changes
+
+At the end of phase 3, if the operator accepts the reorder:
+
+- An irradiance probe volume replaces the unoccluded SH9 sky light. It is baked on the CPU when the scene loads, with a path tracer over the scene's triangles. Each probe holds sky light with its visibility and light bounced from sunlit and skylit surfaces, over several bounces. The arcades stop glowing with sky light they cannot see. Shaded areas get warm light bounced from the sunlit floor.
+- Sky reflections are scaled by how much light the probes see compared with the open sky, so reflections under the arcades darken too.
+- Automatic exposure keeps the darker interiors readable. This is moved forward from phase 4.
+- A `--reference` capture mode renders the same scene with a path tracer. Every later PR can then score itself against ground truth, not only against the last golden image.
+
+## PRs in landing order
+
+| PR | Depends on | Files it may touch | Waits for your review |
+|---|---|---|---|
+| 3.0 `trace-core` | trunk | new `src/trace.rs` (BVH, path tracer), `src/main.rs`, `src/capture.rs`, `src/renderer.rs` (HDR readback only), `tools/imgcheck/`, `.claude/skills/verify-renderer/` | no |
+| 3.1 `probe-bake` | 3.0 | new `src/probes.rs`, `src/trace.rs`, `src/main.rs`, `src/renderer.rs` (upload only) | no |
+| 3.2 `probe-gi` | 3.1 | `src/shader.wgsl`, `src/renderer.rs`, `src/probes.rs`, `tests/golden/` | **yes**, the look changes |
+| 3.3 `auto-exposure` | 3.2 | new compute shader, `src/renderer.rs`, `src/tonemap.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/` | **yes**, the look changes |
+
+```text
+3.0 trace-core -> 3.1 probe-bake -> 3.2 probe-gi -> 3.3 auto-exposure
+```
+
+Every PR also updates `docs/CHANGELOG.md` and, where the layout changes, the "Code layout" part of `CLAUDE.md`.
+
+## How every PR is verified
+
+The phase 2 rules still hold: unit, live and perf boxes, both backends, alternating perf runs, golden images with FLIP. Two changes:
+
+- **Reference score.** From 3.0 on, the live box of every PR that changes the look includes `verify.ps1 reference`. It captures the six review poses and scores each against the cached path-traced reference. The poses are golden `1,-0.35,0,-90,5`, default `0,2,6,0,-18.43`, arcade `0.6,-0.45,0.45,-90,-5`, floor patch `0.3,-0.3,0.0,90,-30`, atrium-up `0.7,-0.55,0.1,280,38` and plants `0.6,-0.5,0.05,240,20`. Scores are mean FLIP at 640x360, at EV100 15, and again with each pose exposed so the reference's log-average luminance is 0.18 (the "auto-exposed" column below). A PR may not make any pose worse by more than the reference's own noise (0.015).
+- **Perf with a GPU heater.** The 3090 drops to idle clocks between bench frames when the CPU is busy. In the prototype bench the same exe then read anything from 0.49 to 7.65 ms per frame. The prototype bench fixed this with an ALU-only compute dispatch after each frame's last timestamp, outside every timed pass. It also threw away any run whose tonemap pass read above 0.045 ms. 3.0 adds the same heater to `--bench`, so perf boxes stay valid while other work runs.
+
+### The frame budget this phase starts from
+
+From the 2.7 measurement (trunk `ee7da36`, release, 2560x1440, 600 frames, 5 alternating runs):
+
+| Backend | Pose | GPU frame | shadow pass | main pass |
+|---|---|---|---|---|
+| Vulkan | golden | 0.4905 ms | 0.130 | 0.307 |
+| DX12 | golden | 0.4936 ms | 0.130 | 0.329 |
+| Vulkan | default | 0.2888 ms | 0.130 | 0.115 |
+| DX12 | default | 0.2775 ms | 0.129 | 0.119 |
+
+The prototype session, with the heater, measured the baseline at 0.501 to 0.516 ms at the golden pose; it drifted up as the GPU warmed. The phase 3 budget for the whole GPU frame at the golden pose is **2.0 ms**, 12% of a 60 FPS frame. That leaves about 14 ms for phases 4 to 6.
+
+## The ground truth reference
+
+### What it is
+
+A throwaway CPU path tracer, `scratchpad/phase3/pathref/` (about 2,100 lines of Rust). It shares the renderer's own code: the glTF reader, scene fit, camera, sky loader and calibration are compiled in from `src/` with `#[path]`. So it loads the same triangles, textures, sun and sky as `--capture`. It adds:
+
+- a binned-SAH BVH with alpha-tested any-hit;
+- the shader's BRDF;
+- the calibrated Kloofendal sky with the sun cut out, 2.4250e4 nits per photo unit, turned 245.7 degrees, importance-sampled per pixel;
+- the analytic sun: 100,000 lux, colour 0.994 1.010 0.923, as a 0.53 degree disc or as a hard direction;
+- multi-bounce path tracing with next-event estimation, multiple importance sampling and Russian roulette;
+- pre-exposure at EV100 15, and AgX ported from `tonemap.wgsl`.
+
+Pixels are box-filtered by jittering the camera ray. Textures are read bilinearly at full size.
+
+**Same materials.** The sun term uses the shader's sun BRDF exactly: Appendix B with `1 - F(v·h)` diffuse weighting, and Filament's energy compensation on the specular lobe. All other light uses the shader's sky coupling: diffuse weighted by `1 - specular albedo`. So the reference differs from our renderer only in how light travels, not in how surfaces reflect it.
+
+**Light in components.** Each render writes 16 separate HDR images:
+
+- sky background;
+- sun direct, hard and disc;
+- sky through the diffuse lobe, with and without visibility;
+- sky through the specular lobe, with and without visibility;
+- indirect light through the diffuse lobe, from sun and sky, first bounce and later bounces;
+- indirect light through the specular lobe;
+- the share of the diffuse indirect light whose first bounce point is visible on screen;
+- emission.
+
+Any "our renderer plus one effect" image is then a sum of components from the same render, with the same noise. One example is "emul": hard sun, unoccluded sky, no bounces. That is the reference's version of what our renderer computes.
+
+Renders: 640x360, 1024 samples per pixel (two independent halves of 512), 5 to 7 minutes per pose on 16 threads. Shading points have a 10-bounce cap. Our renderer is captured with a patched copy that writes raw linear HDR (`scratchpad/phase3/patched/`), at 640x360 and at 2560x1440 box-filtered down by 4 ("ours SS").
+
+### How it was validated
+
+| Check | Result |
+|---|---|
+| AgX port: tonemapped HDR capture against the GPU's own PNG | mean FLIP 0.0036 to 0.0054 at all six poses (Vulkan against DX12 is 0.0087) |
+| Direct sun only (`--env uniform:0 --sun 280,47.9,100000`), no bounces, sunlit floor patch, mean luminance | golden 0.1531 reference, 0.1542 ours SS (+0.7%); floor pose 0.1519 and 0.1523 (+0.3%). Whole image FLIP 0.0072 and 0.0113; the rest is PCF edges |
+| White furnace, `spheres.gltf`, uniform 0.5029 nits, full multi-bounce | dielectrics 0.9995 to 1.0007 of the background, metals 0.9874 to 0.9995 (our renderer: 1.0000). Direct-only reads 0.83 to 0.93 because the spheres hide each other's sky, and the bounces bring it back to 1.0, so the indirect estimator is energy-correct |
+| Emul against ours SS (same light model, different integration) | mean FLIP: golden 0.063, default 0.009, arcade 0.056, floor 0.045, atrium 0.100, plants 0.073. Region means agree within 5% (golden curtains, wall, floor). The rest is texture detail: our mipmapped normal maps against the reference's per-texel shading, SH9 and split-sum |
+| Noise: FLIP between the two 512-sample halves | 0.0004 (arcade) to 0.015 (floor) |
+
+## Gap analysis: what is missing, ranked
+
+Mean FLIP against the full reference, 640x360. "Removed" means the reference image with our light model ("emul") plus that one effect, done perfectly. "Leave out" means the full reference minus that one effect. Effects interact. Sky visibility shows little on its own once the image is auto-exposed, because then the missing bounce light shows instead. So both views are given.
+
+**Our renderer against the reference.** At EV100 15: golden 0.473, arcade 0.664, floor 0.479, atrium 0.420, plants 0.412, default 0.015. The default pose views Sponza from outside, where almost everything sees the sky. The reference is much darker inside Sponza. Mean luminance at the golden pose is 0.0091 against our 0.0384. Its arcade is 160 times darker than ours (0.00037 against 0.0597), because the arcade roof hides the sky and only bounced light reaches the floor. An ideal auto exposure would open the reference by 5.8 EV at the golden pose, 9.8 at the arcade, 4.2 at the floor, 5.3 at the atrium and 6.3 at the plants. Ours would open by only 1.7 to 3.1.
+
+| Rank | Effect | Golden: emul, then with the effect (EV15) | Same, auto-exposed | Other poses, auto-exposed | Leave out of full (golden EV15, AE) | GPU cost at 2560x1440, golden |
+|---|---|---|---|---|---|---|
+| 1 | **Sky visibility, diffuse and specular** (AO plus specular occlusion, done exactly) | 0.474 to 0.070 | 0.768 to 0.710 | arcade 0.925 to 0.810, floor 0.639 to 0.361 | n/a (base of the indirect rows) | see probes: no screen-space method gets near it (GTAO row) |
+| 2 | **Indirect light** (bounces), on top of rank 1: diffuse only, then also specular | 0.070 to 0.028, then 0.0012 | 0.710 to 0.185, then 0.0019 | arcade 0.810 to 0.139 then 0.00004; floor 0.361 to 0.152 then 0.014; atrium 0.579 to 0.157 then 0.002 | indirect sun 0.058 and 0.421; indirect sky 0.027 and 0.142; specular indirect 0.027 and 0.184; bounces after the first 0.016 and 0.097 (arcade 0.328) | probes, below: 0.09 to 0.61 ms |
+| 3 | **Anti-aliasing** (our native frame against our own 2x2 supersampled capture at 2560x1440) | native 0.0247 (atrium 0.0316, plants 0.0250, floor 0.0146) | n/a | 4x4 at 640x360: golden 0.047, atrium 0.074, plants 0.059 | n/a | TAA prototype 0.193 ms Vulkan, 0.209 ms DX12 |
+| 4 | **Penumbra width** (0.53 degree sun disc against a hard sun) | 0.474 to 0.474 | 0.768 to 0.768 | floor 0.639 to 0.639 | 0.0012 and 0.0019 (floor 0.012) | PCSS +0.19 ms (main pass) |
+| 5 | **Shadow resolution near the camera** (sun-only images against the reference disc shadow) | 4096 map: golden 0.0078, floor 0.0179; 8192: 0.0068, 0.0165 | n/a | n/a | n/a | 8192 map: +0.24 ms (shadow pass 0.133 to 0.369) |
+| 6 | **Many local lights** | Sponza has no `KHR_lights_punctual` and no emissive material: 0 at every pose | 0 | 0 | 0 | not measured (would need invented lights) |
+| n/a | **Bloom** | The reference has no lens, so a score against it cannot rank bloom. It is part of UE5's default look (operator decision 1, phase 2) | | | | phase 4 |
+| n/a | **Auto exposure** | Not a gap against a reference at the same EV100. It becomes necessary once rank 1 and 2 darken the interior by 3 to 7 EV, see question 3 | | | | estimate 0.05 ms |
+
+What the table says:
+
+- **Ranks 1 and 2 are one problem: global illumination.** Together they take the golden pose from 0.474 to 0.0012, the noise floor. Taking away the light the sky cannot reach without adding back the light that bounces in leaves the auto-exposed image almost as wrong as before (0.768 to 0.710). So AO alone is not the fix.
+- **The sun's bounce is the biggest share of the bounced light.** Leaving it out costs 0.421 auto-exposed at the golden pose, more than the sky's bounce (0.142). The first bounce is most of it, but not all (later bounces: 0.097, and 0.328 in the arcade).
+- **Screen-space GI cannot reach it.** Paths whose first bounce point is visible on screen remove only 0.003 of the 0.043 diffuse indirect gap at the golden pose (EV15; e_vis 0.070, plus on-screen bounces 0.068, plus all bounces 0.028). The figures are 0.012 of 0.038 at the floor pose, 0.001 of 0.031 at the atrium, 0.0006 of 0.036 at the plants, and nothing measurable in the arcade. Auto-exposed: 0.079 of 0.525 at the golden pose, 0.044 of 0.671 in the arcade, 0.108 of 0.209 at the floor pose (the floor pose looks at the sunlit floor itself), 0.014 of 0.422 at the atrium and 0.015 of 0.474 at the plants. Most bounce light comes from surfaces the camera does not see, such as the sunlit floor behind it.
+- **Shadows and many lights rank last.** Penumbra and resolution together are below 0.02 even in sun-only images, against 0.47 for GI.
+
+## Techniques and their sources
+
+- **Irradiance probes with visibility.** Majercik et al. 2019, "Dynamic Diffuse Global Illumination with Ray-Traced Irradiance Fields" (JCGT 8(2)): probes on a grid, trilinear weights, a backface weight `((dot(dir to probe, n) + 1) / 2)² + 0.2`, a Chebyshev visibility test from per-probe octahedral depth moments (mean and mean squared distance, weighted by `cos^50`), and a normal and view bias. The prototype bakes the probes once instead of tracing every frame. Storage follows Ramamoorthi and Hanrahan 2001 (SH9 irradiance, as in phase 2).
+- **Specular occlusion from probes.** The sky reflection is scaled by the ratio of probe irradiance to unoccluded sky irradiance at the same normal. This is the usual "normalise the reflection probe by diffuse lighting" trick (Lagarde and de Rousiers 2014, "Moving Frostbite to PBR", section 4.9.4; also UE's indirect specular occlusion). It needs no extra texture fetch, because the shader already has both irradiances.
+- **GTAO.** Jimenez et al. 2016, "Practical Real-Time Strategies for Accurate Indirect Occlusion": horizon search per slice, cosine-weighted integral, multi-bounce fit, and Lagarde's specular occlusion from AO. Intel's XeGTAO for the depth mip chain.
+- **PCSS.** Fernando 2005, "Percentage-Closer Soft Shadows": blocker search, penumbra from blocker and receiver depth, variable PCF.
+- **TAA.** Karis 2014, "High Quality Temporal Supersampling": jitter, reprojection, neighbourhood clipping in YCoCg.
+- **Auto exposure.** Lagarde and de Rousiers 2014, section 5.1, "Physically based camera". A luminance histogram with a log-average and a speed toward the target, as UE5's "Auto Exposure Histogram".
+- **Path tracing.** Veach 1997 (MIS, power heuristic); Heitz 2018, "Sampling the GGX Distribution of Visible Normals"; Pharr, Jakob and Humphreys, PBRT 4th ed. (environment map importance sampling).
+
+## Prototype results
+
+Throwaway code only, in `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/phase3/`:
+
+- `pathref/`: the reference, plus G-buffer, GTAO and probe prototypes on the CPU, for quality;
+- `patched/`: trunk with HDR readback;
+- `gpuproto/`: trunk with GPU prototypes behind `PROTO_*` environment variables, for cost.
+
+Nothing was added to `src/`. Quality is scored by combining prototype output with reference components. The G-buffer terms are computed at 2560x1440 and box-filtered to 640x360. For example, "probes" is reference hard sun + probe diffuse + sky reflection times the probe ratio + background.
+
+### GI: probes against GTAO
+
+Mean FLIP against the full reference, EV15 and auto-exposed (AE):
+
+| Technique | golden | arcade | floor | atrium | plants | default |
+|---|---|---|---|---|---|---|
+| our renderer (SS) | 0.482 / 0.772 | 0.667 / 0.925 | 0.480 / 0.633 | 0.440 / 0.734 | 0.427 / 0.770 | 0.012 / 0.013 |
+| GTAO, radius 0.05 (0.5 m) | 0.440 / 0.754 | 0.640 / 0.924 | 0.457 / 0.623 | 0.379 / 0.703 | 0.361 / 0.736 | 0.007 / 0.007 |
+| GTAO, radius 0.5 (5 m) | 0.362 / 0.720 | 0.564 / 0.924 | 0.394 / 0.587 | 0.345 / 0.685 | 0.346 / 0.732 | 0.006 / 0.006 |
+| probes, 0.1 spacing, plain trilinear | 0.060 / 0.315 | 0.008 / 0.448 | 0.075 / 0.251 | 0.083 / 0.342 | 0.068 / 0.346 | 0.013 / 0.014 |
+| **probes, 0.1 spacing, DDGI weights** | **0.078 / 0.312** | **0.005 / 0.392** | **0.081 / 0.207** | **0.099 / 0.346** | **0.081 / 0.347** | **0.007 / 0.008** |
+| same, without the specular ratio | 0.250 / 0.638 | 0.347 / 0.923 | 0.196 / 0.452 | 0.268 / 0.629 | 0.247 / 0.701 | 0.007 / 0.008 |
+| same, with ideal specular (reference) | 0.042 / 0.251 | 0.003 / 0.354 | 0.076 / 0.219 | 0.029 / 0.212 | 0.037 / 0.288 | 0.005 / 0.005 |
+| same, times GTAO 0.05 | 0.067 / 0.282 | 0.004 / 0.385 | 0.072 / 0.188 | 0.080 / 0.301 | 0.061 / 0.297 | 0.007 / 0.007 |
+| probes, 0.05 spacing, DDGI weights | 0.066 / 0.282 | 0.004 / 0.424 | 0.077 / 0.191 | 0.088 / 0.321 | 0.074 / 0.340 | 0.007 / 0.007 |
+
+- **Probes remove most of the gap; GTAO removes little.**
+  - At the golden pose, probes cut our 0.482 to 0.078 (EV15) and 0.772 to 0.312 (AE).
+  - Even a 5 m GTAO radius gets only to 0.362 and 0.720. Its mean AO at the golden pose is 0.87 at radius 0.15. The exact sky visibility there is 0.06. GTAO sees corners, not the roof over the arcade.
+  - The GTAO here is an upper bound for GTAO (8 slices x 12 steps per side, computed on the CPU at 2560x1440).
+- **The specular ratio matters as much as the diffuse probes.** Without it the golden pose stays at 0.250. With a perfect specular term it would reach 0.042. So about half of what remains after the probes is the specular approximation, and half is probe resolution.
+- **DDGI visibility weights against plain trilinear.** Results are mixed.
+  - Plain is better at the golden pose at EV15 (0.060 against 0.078).
+  - DDGI is better where light leaks matter: arcade AE 0.392 against 0.448, floor 0.207 against 0.251, and the default pose 0.007 against 0.013.
+  - 3.2 settles the storage and weights inside its budget (see 3.2).
+- **Denser probes help a little.** 0.05 spacing (8 times the probes) gains 0.01 to 0.03 at most poses and is worse in the arcade AE. 0.1 spacing (about 1 m) stays.
+- **GTAO on top of probes** gains 0.01 to 0.05. It stays a phase 4 candidate.
+- **Bake.** 31 x 14 x 20 = 8,680 probes at 0.1 spacing, 256 rays each, multi-bounce paths: **1.6 s** on 16 threads in the throwaway tracer. 7,174 probes are active; the rest lie inside walls (more than 25% of their rays hit back faces). At 0.05 spacing, 62,586 probes take 13.1 s.
+
+GPU cost, measured with dummy probe data (`gpuproto`, `PROTO_PROBES`), main pass, 5 alternating pairs, median of run medians:
+
+| Variant | Vulkan golden | DX12 golden | Vulkan default |
+|---|---|---|---|
+| DDGI weights: 8 probes x (7 point loads of SH9 from `Rgba16Float` 3D textures + 1 bilinear depth-moment fetch) | +0.608 ms (main pass 0.32 to 0.93) | +0.628 ms (main pass 0.33 to 0.96) | +0.056 |
+| plain: 7 trilinear 3D fetches of SH9 | +0.090 | +0.093 | +0.010 |
+
+The DDGI variant is fetch-bound: 64 fetches per pixel. That is about 0.39 ms at the 3090's texture rate (inferred from throughput, not profiled). The first version indexed a local array dynamically. Replacing that with 7 named accumulators dropped DX12 from +0.84 to +0.63 ms, while Vulkan went from +0.54 to +0.61 ms. So expect about 0.07 ms either way from how each shader compiler handles the code. An octahedral irradiance atlas (one bilinear fetch per probe) or SH L1 would need fewer fetches (estimate, not built).
+
+### Shadows: PCSS and map size
+
+Sun-only captures (white sun, no sky), mean FLIP against the reference's disc shadow at 640x360:
+
+| Variant | golden | floor | GPU cost, golden |
+|---|---|---|---|
+| reference hard sun (for scale) | 0.0013 | 0.0127 | n/a |
+| 4096 map, 3x3 PCF (today) | 0.0078 | 0.0179 | baseline |
+| 8192 map | 0.0068 | 0.0165 | +0.24 ms (shadow pass 0.133 to 0.369) |
+| PCSS, 4096 (16 blocker + 16 PCF taps) | 0.0076 | 0.0121 | +0.19 ms (main pass) |
+| PCSS, 8192 | 0.0066 | 0.0095 | +0.53 ms |
+
+At most 0.008 removed, for 0.19 to 0.53 ms. In the full image the shadow edges weigh even less (rank 4 and 5). Cascades are not built. At Sponza's size the 8192 map, which halves the texel everywhere, shows what more resolution buys.
+
+### Anti-aliasing
+
+Our native 2560x1440 frame against our own 2x2 supersampled frame (rendered at 5120x2880, averaged in linear light, then AgX): mean FLIP 0.0247 golden, 0.0316 atrium, 0.0250 plants, 0.0146 floor.
+
+The TAA prototype (Halton jitter, 64 frames, bilinear history, YCoCg variance clipping) scored *worse*: 0.048, 0.061, 0.059 and 0.048. Its history resampling blurs texture detail that supersampling keeps. A production TAA (Catmull-Rom history, unjittered reprojection) must prove itself against supersampling in its own PR.
+
+Still images cannot show TAA's main job: shimmer and specular sparkle in motion, and denoising of GTAO or PCSS. So AA ranks third here and stays in phase 4.
+
+### GTAO cost
+
+Measured in `gpuproto`, full resolution, 2 slices x 8 steps per side, radius 0.15, normals from depth, 5x5 depth-aware blur:
+
+- **Without a depth mip chain:** +1.55 ms Vulkan, +1.64 ms DX12.
+- **With an XeGTAO-style view-depth mip chain:** +1.08 ms Vulkan, +1.05 ms DX12 (depth mips 0.074, AO 0.71, blur 0.26).
+- **XeGTAO's "High" preset** has fewer taps and is estimated at about 0.4 ms.
+
+### Auto exposure: what the reference implies
+
+| Pose | reference log-average luminance at EV100 15 | EV to reach 0.18 | ours | EV to reach 0.18 |
+|---|---|---|---|---|
+| golden | 0.00327 | +5.78 | 0.0289 | +2.64 |
+| arcade | 0.000209 | +9.75 | 0.0500 | +1.85 |
+| floor | 0.00961 | +4.23 | 0.0562 | +1.68 |
+| atrium-up | 0.00451 | +5.32 | 0.0352 | +2.36 |
+| plants | 0.00227 | +6.31 | 0.0213 | +3.08 |
+| default | 0.1128 | +0.67 | 0.1137 | +0.66 |
+
+The physically right Sponza interior is 3 to 8 EV darker than ours. In absolute terms the arcade is about 8 nits (0.000209 / exposure(15)). A fixed "sunny 16" exposure, right for the outside view, makes the inside nearly black. Bounce lighting therefore needs auto exposure in the same phase, or the picture gets worse to the eye while it gets more correct.
+
+## 3.0 `trace-core`: a path tracer in the renderer, and HDR captures
+
+Why: 3.1 needs ray tracing on the CPU to bake probes, and every GI PR needs a ground-truth score. One BVH and one tracer serve both. The throwaway reference proves the design: it reuses the renderer's own loaders, so it agrees with `--capture` on geometry, materials and units (the validation table).
+
+- [ ] Depends on: trunk.
+- [ ] Files: new `src/trace.rs`, `src/main.rs`, `src/capture.rs`, `src/renderer.rs` (an HDR readback path only), `tools/imgcheck/`, `.claude/skills/verify-renderer/`.
+- [ ] Change:
+  - **`src/trace.rs`:** a binned-SAH BVH over the fitted scene's triangles, with alpha-tested any-hit; the shader's BRDF; sky importance sampling; the sun as a disc; NEE, MIS and Russian roulette. Port it from `scratchpad/phase3/pathref/src/{bvh,trace}.rs`, without the component split beyond what `verify.ps1 reference` needs: full, and emul for diagnosis. Hand-written, no crate. The prototype bakes Sponza's probes in 1.6 s with it, so a crate is not needed for speed.
+  - **`--reference <out.png> --spp N`:** a capture mode that renders with the tracer at `--size`. It also writes `<out>.hdr`: raw linear floats, pre-exposed, the 8-byte header plus RGBA f32 that the prototypes use.
+  - **`--capture-hdr <out.hdr>`:** writes the frame before tone mapping. The output target becomes `Rgba16Float`, because `Rgba32Float` is not blendable and the tonemap pipeline sets a blend state.
+  - **`imgcheck`:** gains `tonemap <in.hdr> <out.png> [--exposure EV]` (the AgX port), `down <in.hdr> <out.hdr> N`, and `autoev <in.hdr>`, which prints the log-average EV.
+  - **`verify.ps1 reference [-Render]`:** renders and caches the six reference poses in `target/reference/` (about 35 minutes, once per change to the scene, the sky or the BRDF). It then captures our six poses and prints both FLIP columns.
+  - **`--bench`:** gets the GPU heater described under "Perf with a GPU heater".
+- [ ] Result you see: `--reference` writes a path-traced Sponza. Nothing else changes.
+- [ ] Unit: BVH closest-hit and any-hit against brute force on random rays over `two_triangles.gltf` and the sphere grid. Sky sampling: the pdf integrates to 1 over the sphere (Monte Carlo, 1%), and a hot-pixel sky puts the samples there. The BRDF copy matches `brdf.rs`.
+- [ ] Live: the validation table above, rerun with the shipped code:
+  - furnace via `--reference`: dielectrics within 1%, metals within 2%;
+  - direct-sun-only floor patch within 1% of `--capture-hdr`;
+  - AgX port against the GPU: at most 0.006;
+  - emul against `--capture-hdr` supersampled: at most the prototype values plus 0.01;
+  - `--capture` byte-identical to the goldens on Vulkan.
+- [ ] Perf: the frame does not change; the phase 1 rule at both poses. `verify.ps1 imports` passes. Record the exe size.
+
+## 3.1 `probe-bake`: bake the probe volume at load
+
+Why: rank 1 and 2. Probes are the only measured technique that captures sky visibility and bounce light, and the bake costs 1.6 s on the CPU.
+
+- [ ] Depends on: 3.0.
+- [ ] Files: new `src/probes.rs`, `src/trace.rs`, `src/main.rs`, `src/renderer.rs` (upload only).
+- [ ] Change:
+  - **Grid:** over the fitted scene box at 0.1 spacing, 31 x 14 x 20 for Sponza.
+  - **Bake:** at load on all cores, 256 Fibonacci-sphere rays per probe, each continuing as a path to at most 10 bounces. Each probe stores SH9 irradiance / π (the band factors folded in, as `irradiance_coefficients`) and 16x16 octahedral depth moments. Probes with more than 25% back-face hits are marked inactive.
+  - **Upload:** the textures the shader will read. The shader does not read them yet.
+  - **Flags:** `--probes off|plain|ddgi` (default `ddgi` once 3.2 lands) and `--probe-spacing`.
+  - **Startup line:** `Probes: 31x14x20, 7174 active, 256 rays, baked in X ms`.
+- [ ] Result you see: the same pictures, and the new startup line.
+- [ ] Unit:
+  - a uniform sky with no geometry gives every probe the sky's SH9;
+  - a closed box gives zero sky;
+  - a probe inside a wall is inactive;
+  - the octahedral encode and decode round-trip;
+  - the bake is deterministic for a fixed seed.
+- [ ] Live: a debug capture `--probes-debug` draws each pixel's probe irradiance. Score it against the reference's diffuse indirect plus visible-sky light (`kd_vis + id_*`), then compare with the prototype's score at the same pose. It may be at most 0.01 worse.
+- [ ] Perf: bake at most 2.5 s wall time in a release build on this machine (prototype: 1.6 s). Start-to-first-frame grows by at most that. Frame unchanged.
+
+## 3.2 `probe-gi`: light the scene from the probes
+
+Why: this is where the image changes. In the prototype it takes the golden pose from 0.482 to 0.078 (EV15) and from 0.772 to 0.312 (auto-exposed).
+
+- [ ] Depends on: 3.1.
+- [ ] Files: `src/shader.wgsl`, `src/renderer.rs`, `src/probes.rs`, `tests/golden/`.
+- [ ] Change:
+  - **Diffuse:** the sky diffuse term `(1 - metallic)(1 - specular albedo) · base · sky_irradiance(n)` takes its irradiance from the probes instead: 8 probes, DDGI weights, bias `(0.2 n + 0.8 v) · 0.3 · spacing`.
+  - **Specular:** the sky reflection is multiplied by `clamp(probe irradiance / sky_irradiance(n), 0, 4)` per channel.
+  - **Occlusion texture:** still scales both terms.
+  - **Shader shape:** first rebuild the probe read so it fits **0.35 ms** of main pass at the golden pose, against 0.61 ms measured for the prototype layout. Try an octahedral irradiance atlas (one bilinear fetch per probe) and packing the depth moments next to it. If DDGI weights cannot fit 0.35 ms, use plain trilinear SH9 (0.09 ms). It scored better at the golden pose and worse at the arcade, floor and default poses. Record both scores and costs.
+- [ ] Result you see: the arcades in shade, warm bounce light from the sunlit floor on the columns and curtains, darker reflections under the roofs. At EV100 15 the inside is much darker than today (see 3.3).
+- [ ] Unit: the uniform-sky probe test from 3.1 gives today's shading exactly (ratio 1). The CPU copy of the weights matches the shader's.
+- [ ] Live, reference:
+  - `verify.ps1 reference`: every pose at most its prototype score plus 0.02 at EV15 and auto-exposed (golden 0.098 and 0.332, arcade 0.025 and 0.412, floor 0.101 and 0.227, atrium 0.119 and 0.366, plants 0.101 and 0.367, default 0.027 and 0.028);
+  - no pose worse than today;
+  - DX12 against Vulkan at most 0.02.
+- [ ] Live, furnace: the furnace still reads 1.000 within 1%; probes in a uniform sky with white spheres must not darken them.
+- [ ] Live, goldens: recapture both.
+- [ ] Perf: main pass at most +0.35 ms at the golden pose on both backends (prototype DDGI 0.61, plain 0.09). The frame stays under the 2.0 ms phase budget.
+- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference.
+
+## 3.3 `auto-exposure`: expose for the scene
+
+Why: after 3.2 the interior is 3 to 8 EV darker at EV100 15 (table above). UE5's default look includes histogram auto exposure. Moved forward from phase 4, if the operator agrees (question 3).
+
+- [ ] Depends on: 3.2.
+- [ ] Files: new `src/exposure.wgsl`, `src/renderer.rs`, `src/tonemap.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/`.
+- [ ] Change:
+  - **Metering:** a compute pass builds a 64-bin log-luminance histogram of the HDR target, takes the mean of a middle percentile band, and moves the exposure toward its target at a set speed up and down, within a clamp range. The band, speeds and range start from UE5's defaults (from memory about 10% to 90%, 3 EV/s up and 1 EV/s down; the PR checks them against UE5's documentation). The renderer then pre-exposes with last frame's value, keeping lights inside `Rgba16Float`.
+  - **Flags:** `--ev100` becomes the manual override (`--exposure-mode auto|manual`, default auto). `--exposure` stays as compensation.
+  - **Capture:** capture and bench run until converged, a fixed 120 frames, so captures stay deterministic. Startup and the window title show the metered EV100.
+- [ ] Result you see: the golden pose about as bright as today but with GI. Indoors and outdoors both readable.
+- [ ] Unit: the histogram of a flat image picks its EV; adaptation speed; the clamp.
+- [ ] Live: auto exposure lands each pose within 1 EV of the reference's log-average EV (golden 5.8, arcade 9.8). Two captures are byte-identical. Recapture the goldens.
+- [ ] Perf: at most 0.05 ms (estimate; a 2560x1440 reduction), the frame under 2.0 ms.
+- [ ] Review: you fly through and pick the exposure limits and speeds.
+
+## Later work these numbers move
+
+Each line below is waiting for the operator (question 1).
+
+- **Phase 4 keeps** TAA (needed for motion and to denoise GTAO and PCSS; still-image gain 0.015 to 0.032; prototype 0.19 to 0.21 ms), GTAO on top of probes (gain 0.01 to 0.05; 0.4 to 1.1 ms), bloom and SSR. Auto exposure moves to 3.3.
+- **Cascaded shadows and PCSS** move after phase 4 as a polish item: at most 0.008 removed, for 0.19 to 0.53 ms.
+- **Clustered shading for many lights** waits for a scene with lights (question 4).
+
+## Operator decisions
+
+None yet. See the next section.
+
+## Open questions for the operator
+
+1. **Reorder the roadmap?**
+   - Options:
+     - (a) Phase 3 becomes GI and auto exposure, as planned here. Cascades and PCSS move after phase 4, and many lights wait for a scene with lights.
+     - (b) Keep the roadmap: cascades and clustered lights now, GI later.
+     - (c) Do GI now and also PCSS (+0.19 ms, removes up to 0.006 at the floor pose).
+   - **Recommendation: (a).** Measured against ground truth, GI is worth about 0.4 FLIP at every inside pose. Shadows are worth under 0.01, and lights 0.
+2. **May lighting be baked at load, or must it react at run time?**
+   - Options:
+     - (a) Bake at load (1.6 s prototype). The sun and sky stay fixed, as they are today (phase 2 decision 4). `--sun` simply bakes with the new sun.
+     - (b) Update probes every frame with GPU ray tracing, as DDGI and Lumen do. wgpu 30 exposes ray query only on Vulkan, and experimentally, so DX12 would need a fallback or a raw backend (phase 6).
+     - (c) Bake now, and plan dynamic updates for when a moving sun or moving objects are wanted.
+   - **Recommendation: (c).** It gives the image now on both backends, and the probe layout is the same one DDGI updates.
+3. **Exposure once GI makes the inside darker?**
+   - Options:
+     - (a) Move auto exposure from phase 4 into phase 3 (3.3), as UE5's default look has it.
+     - (b) Keep a fixed exposure and lower the default EV100, which leaves the outside view too bright.
+     - (c) Keep EV100 15, where the arcade is about 8 nits and nearly black.
+   - **Recommendation: (a).**
+4. **Many lights without lights in the scene?**
+   - Options:
+     - (a) Wait until a scene with authored lights is chosen, for example in phase 5's heavier scene.
+     - (b) Add invented lights to Sponza (for example on its lamp holders) to build and test clustered shading now.
+     - (c) Drop many lights from the plan.
+   - **Recommendation: (a).** Invented lights make an image no ground truth can judge, and they cost frame time for nothing Sponza needs.
+5. **Load time.**
+   - Options:
+     - (a) Accept up to 2.5 s more before the first frame (the bake; it scales with core count, and 16 threads were measured).
+     - (b) Show the scene with today's SH9 lighting and swap in the probes when the bake finishes (window mode only; captures wait).
+     - (c) Bake offline and ship the probe file, which a `--sun` change would invalidate.
+   - **Recommendation: (a) now, (b) if it feels slow.**
+
+## What this plan does not prove yet
+
+- **No independent renderer.** The reference agrees with our renderer where both should agree: direct sun within 0.7%, the furnace within 1.3%, and same light model within 5% region means. Its absolute interior brightness (arcade about 8 nits) also depends on Sponza's albedos and on the model being closed. No independent renderer (Blender Cycles, Mitsuba) was run.
+- **Low resolution.** All GI scores are at 640x360. FLIP at the target 2560x1440 was measured only for anti-aliasing.
+- **Throwaway code and dummy data.** The probe bake time comes from the throwaway tracer on 16 threads; fewer cores bake slower. The probe GPU cost was measured with dummy data and the prototype's texture layout; 3.2 must rebuild it to fit 0.35 ms.
+- **Specular is approximate.** The specular ratio stands in for real occluded reflections. About half of the remaining gap after the probes is in specular (0.078 against 0.042 with a perfect specular term at the golden pose). SSR or reflection probes (phase 4) may close it.
+- **Motion is not measured.** Temporal stability, light leaks while moving, and probe interpolation seams in motion are not measured. The TAA prototype was softer than no AA in still images, so TAA quality is unproven.
+- **The reference has known differences from our renderer.** It reads textures at full size per sample, while our renderer filters mipmaps. So "emul" differs from our capture by FLIP 0.009 to 0.10 (atrium 0.100). It uses the renderer's two diffuse couplings (sun: `1 - F(v·h)`; everything else: `1 - specular albedo`) to stay comparable, not one physically consistent BRDF.
+- **GTAO's quality numbers are an upper bound** (8 slices x 12 steps on the CPU); its cost was measured with 2 slices x 8 steps.
+- **The GPU heater is a bench fix.** It keeps the clock up between bench frames. Window mode at 60 FPS may run at lower clocks, as phase 1 measured.
+
+## Where the evidence is
+
+All under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/phase3/`:
+
+- Gap tables: `gaps.csv` (EV15) and `gaps_ae.csv` (auto-exposed), from `gaps.sh` and `gaps_ae.sh`.
+- Prototype scores: `techniques.csv` (probes at 0.1 spacing, GTAO) and `techniques_pr0.05.csv`, from `techniques.sh`.
+- Reference renders: `ref/<pose>.<component>.hdr`, made by `render_ref.ps1`. Composites: `ref/comp/<pose>.<variant>.png`, and `ref/comp/ae/` for the auto-exposed versions.
+- Our captures: `ours/`, made by `capture_ours.ps1`.
+- Anti-aliasing: `aa/`.
+- Shadow scores: `val/`.
+- GPU benches: `gpuproto_out/bench/summary_*.md`, with scripts in `gpuproto/proto_scripts/`.
