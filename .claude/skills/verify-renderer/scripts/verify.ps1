@@ -41,10 +41,15 @@
   # Sponza against the 2.6 build (stored values, or -BaseExe). Fails unless the arcade floor loses
   # more than half its light and the patch keeps at least 90%.
   pwsh -File verify.ps1 shadow -Backend vulkan
+
+  # No window: score six Sponza poses against the CPU path-traced reference (mean FLIP at 640x360,
+  # at EV100 15 and auto-exposed). -Render renders and caches the reference first (about 35 minutes).
+  pwsh -File verify.ps1 reference -Render
+  pwsh -File verify.ps1 reference -Backend dx12 -BaseScores target/verify/<run>/scores.json
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace', 'shadow')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace', 'shadow', 'reference')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -93,7 +98,14 @@ param(
     [double]$MaxMetal = 0.03,
     # shadow: the exe whose captures are the "before" values (the 2.6 parent). Without it, shadow
     # uses the values the 2.6 release exe measured on Vulkan (docs/phase-2-plan.md, 2.7).
-    [string]$BaseExe
+    [string]$BaseExe,
+    # reference: render the six reference poses again (release exe, CPU path tracer, -Spp samples
+    # per pixel) instead of reading the cache in target/reference/. -BaseScores is the scores.json
+    # of an earlier run: fail when a pose scores worse than it by more than -MaxWorse.
+    [switch]$Render,
+    [int]$Spp = 1024,
+    [string]$BaseScores,
+    [double]$MaxWorse = 0.015
 )
 
 $ErrorActionPreference = 'Stop'
@@ -870,6 +882,106 @@ switch ($Command) {
         $result | ConvertTo-Json -Compress
         Write-Output $runDir
         if (-not $pass) { exit 1 }
+    }
+
+    'reference' {
+        # The reference score (docs/phase-3-plan.md, "How every PR is verified"): six Sponza poses, each
+        # scored with mean FLIP against the path-traced reference at 640x360, once at EV100 15 and once
+        # with both images exposed so the reference's log-average luminance is 0.18. The reference is
+        # rendered by the release exe's --reference (CPU only, so -Backend does not change it) and
+        # cached in target/reference/; render it again after a change to the scene, sky or BRDF.
+        Push-Location $Repo
+        try {
+            cargo build 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+            if ($Render) { cargo build --release 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" } }
+        } finally { Pop-Location }
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-reference-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        $cache = Join-Path $Repo 'target/reference'
+        New-Item -ItemType Directory -Force $cache | Out-Null
+        $imgcheck = Join-Path $Repo 'target/debug/imgcheck.exe'
+        $scene = Join-Path $Repo 'assets/external/sponza/Sponza.gltf'
+        $refSize = '640x360'
+        $poses = [ordered]@{
+            golden = '1,-0.35,0,-90,5'; default = '0,2,6,0,-18.43'; arcade = '0.6,-0.45,0.45,-90,-5'
+            floor = '0.3,-0.3,0.0,90,-30'; atrium = '0.7,-0.55,0.1,280,38'; plants = '0.6,-0.5,0.05,240,20'
+        }
+
+        if ($Render) {
+            $releaseExe = Join-Path $Repo 'target/release/rust_gpu_renderer.exe'
+            $seconds = [ordered]@{}
+            foreach ($pose in $poses.Keys) {
+                $png = Join-Path $cache "$pose.png"
+                $exeArgs = @('--reference', "`"$png`"", '--spp', $Spp, '--size', $refSize, '--scene', "`"$scene`"", '--camera', $poses[$pose])
+                Write-Step $runDir "reference render $pose args=$($exeArgs -join ' ')"
+                $start = Get-Date
+                $p = Start-Process -FilePath $releaseExe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+                    -RedirectStandardOutput (Join-Path $runDir "render-$pose-stdout.txt") -RedirectStandardError (Join-Path $runDir "render-$pose-stderr.txt")
+                if ($p.ExitCode -ne 0) { throw "reference render of $pose failed ($($p.ExitCode))" }
+                $seconds[$pose] = [math]::Round(((Get-Date) - $start).TotalSeconds, 1)
+                Write-Step $runDir "reference render ${pose}: $($seconds[$pose]) s"
+            }
+            $commit = (git -C $Repo rev-parse --short HEAD)
+            [ordered]@{ spp = $Spp; size = $refSize; commit = $commit; seconds = $seconds } | ConvertTo-Json | Set-Content (Join-Path $cache 'render.json')
+        }
+        foreach ($pose in $poses.Keys) {
+            if (-not (Test-Path (Join-Path $cache "$pose.hdr"))) { throw "No cached reference for $pose in $cache. Run: verify.ps1 reference -Render" }
+        }
+
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        function Invoke-Capture([string]$Png, [string]$PoseCamera, [string[]]$More) {
+            $exeArgs = @('--capture', "`"$Png`"", '--size', $refSize, '--scene', "`"$scene`"", '--camera', $PoseCamera) + $More + (Split-ExtraArgs $ExtraArgs)
+            $tag = [IO.Path]::GetFileNameWithoutExtension($Png)
+            $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+                -RedirectStandardOutput (Join-Path $runDir "$tag-stdout.txt") -RedirectStandardError (Join-Path $runDir "$tag-stderr.txt")
+            if ($p.ExitCode -ne 0) { throw "capture $tag failed ($($p.ExitCode))" }
+        }
+        function Get-Flip([string]$Reference, [string]$Test, [string]$Map) {
+            $line = & $imgcheck flip $Reference $Test --heatmap $Map
+            if ($LASTEXITCODE -ne 0) { throw "imgcheck flip failed ($LASTEXITCODE)" }
+            [math]::Round(($line | ConvertFrom-Json).mean, 4)
+        }
+        $scores = [ordered]@{}
+        foreach ($pose in $poses.Keys) {
+            $refHdr = Join-Path $cache "$pose.hdr"
+            $ev = (& $imgcheck autoev $refHdr | ConvertFrom-Json).ev
+            if ($LASTEXITCODE -ne 0) { throw "imgcheck autoev failed ($LASTEXITCODE)" }
+            $evText = $ev.ToString('0.####', [cultureinfo]::InvariantCulture)
+            $refAe = Join-Path $runDir "$pose.ref.ae.png"
+            & $imgcheck tonemap $refHdr $refAe --exposure $evText | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "imgcheck tonemap failed ($LASTEXITCODE)" }
+            $ours = Join-Path $runDir "$pose.png"; $oursAe = Join-Path $runDir "$pose.ae.png"
+            Invoke-Capture $ours $poses[$pose] @()
+            Invoke-Capture $oursAe $poses[$pose] @('--exposure', $evText)
+            $scores[$pose] = [ordered]@{
+                ev15  = Get-Flip (Join-Path $cache "$pose.png") $ours (Join-Path $runDir "$pose.flip.png")
+                auto  = Get-Flip $refAe $oursAe (Join-Path $runDir "$pose.ae.flip.png")
+                autoEv = [math]::Round($ev, 2)
+            }
+            Write-Step $runDir "reference ${pose}: ev15=$($scores[$pose].ev15) auto=$($scores[$pose].auto) autoEv=$evText"
+        }
+        $scores | ConvertTo-Json | Set-Content (Join-Path $runDir 'scores.json')
+
+        $worse = @()
+        if ($BaseScores) {
+            $base = Get-Content ([IO.Path]::GetFullPath($BaseScores, $PWD.Path)) -Raw | ConvertFrom-Json
+            foreach ($pose in $poses.Keys) {
+                foreach ($column in 'ev15', 'auto') {
+                    $delta = $scores[$pose].$column - $base.$pose.$column
+                    if ($delta -gt $MaxWorse) { $worse += "$pose $column worse by $([math]::Round($delta, 4))" }
+                }
+            }
+        }
+        Write-Host ('{0,-8} {1,8} {2,8} {3,8}' -f 'pose', 'EV15', 'auto', 'autoEV')
+        foreach ($pose in $poses.Keys) {
+            $s = $scores[$pose]
+            Write-Host ('{0,-8} {1,8:0.0000} {2,8:0.0000} {3,8:0.00}' -f $pose, $s.ev15, $s.auto, $s.autoEv)
+        }
+        foreach ($w in $worse) { Write-Step $runDir "FAILED $w" }
+        $scores | ConvertTo-Json -Compress
+        Write-Output $runDir
+        if ($worse.Count -gt 0) { exit 1 }
     }
 
     'imports' {
