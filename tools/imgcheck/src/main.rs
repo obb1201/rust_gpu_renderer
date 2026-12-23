@@ -13,7 +13,15 @@
 //! `imgcheck regions <png> <name>=<x>,<y>,<w>,<h>...` prints, as one JSON line, each
 //! named pixel rectangle's mean and 1st percentile linear luminance and the share of
 //! its pixels with a channel at 255 (clipped). `--marked <out.png>` saves a copy with
-//! each rectangle's outline drawn in red.
+//! each rectangle's outline drawn in red. A raw `.hdr` image is measured in its own
+//! units, with nothing clipped.
+//!
+//! The renderer's `--capture-hdr` and `--reference` write raw `.hdr` files (see
+//! `Hdr`). `imgcheck tonemap <in.hdr> <out.png> [--exposure EV]` tone maps one as the
+//! renderer's AgX pass does, with the CPU copy in `src/tonemap.rs`.
+//! `imgcheck down <in.hdr> <out.hdr> N` averages each N x N block into one pixel.
+//! `imgcheck autoev <in.hdr>` prints the luminance's log average and the exposure
+//! compensation that moves it to mid grey.
 //!
 //! Only this binary uses `nv-flip`, which compiles FLIP's C++ code, so the renderer
 //! exe links none of it.
@@ -23,13 +31,33 @@ use std::process::ExitCode;
 
 use image::RgbImage;
 
-const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>]";
+// The renderer's CPU tone curves, shared so `tonemap` matches the renderer exactly.
+// `Tone::default` names `crate::brdf::DEFAULT_EV100`, so this crate has a copy.
+#[path = "../../../src/tonemap.rs"]
+#[allow(dead_code)]
+mod tonemap;
+mod brdf {
+    pub const DEFAULT_EV100: f32 = 15.0;
+}
+
+const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png|hdr> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>] | imgcheck tonemap <in.hdr> <out.png> [--exposure EV] | imgcheck down <in.hdr> <out.hdr> N | imgcheck autoev <in.hdr>";
 
 #[derive(Debug, PartialEq)]
 enum Command {
     Flip(FlipArgs),
     Furnace(FurnaceArgs),
     Regions(RegionsArgs),
+    Tonemap {
+        input: PathBuf,
+        output: PathBuf,
+        exposure_ev: f32,
+    },
+    Down {
+        input: PathBuf,
+        output: PathBuf,
+        factor: u32,
+    },
+    AutoEv(PathBuf),
 }
 
 #[derive(Debug, PartialEq)]
@@ -90,6 +118,35 @@ fn main() -> ExitCode {
         }),
         Command::Furnace(args) => run_furnace(args).map(|result| result.to_json()),
         Command::Regions(args) => run_regions(args),
+        Command::Tonemap {
+            input,
+            output,
+            exposure_ev,
+        } => read_hdr(input).and_then(|hdr| {
+            tonemap(&hdr, *exposure_ev)
+                .save(output)
+                .map_err(|e| format!("can't write {}: {e}", output.display()))?;
+            Ok(format!("{{\"saved\": \"{}\"}}", json_path(output)))
+        }),
+        Command::Down {
+            input,
+            output,
+            factor,
+        } => read_hdr(input)
+            .and_then(|hdr| down(&hdr, *factor))
+            .and_then(|small| {
+                write_hdr(output, &small)?;
+                Ok(format!(
+                    "{{\"saved\": \"{}\", \"width\": {}, \"height\": {}}}",
+                    json_path(output),
+                    small.width,
+                    small.height
+                ))
+            }),
+        Command::AutoEv(input) => read_hdr(input).map(|hdr| {
+            let (log_average, ev) = autoev(&hdr);
+            format!("{{\"logAverage\": {log_average:.6e}, \"ev\": {ev:.4}}}")
+        }),
     };
     match line {
         Ok(line) => {
@@ -105,7 +162,45 @@ fn main() -> ExitCode {
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let (command, rest) = args.split_first().ok_or("no command")?;
-    // Each command takes images and one optional flag with a path.
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    match (command.as_str(), words.as_slice()) {
+        ("tonemap", [input, output, tail @ ..]) => {
+            let exposure_ev = match tail {
+                [] => 0.0,
+                ["--exposure", ev] => ev
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|ev| ev.is_finite())
+                    .ok_or(format!("bad exposure '{ev}'"))?,
+                _ => return Err("expected [--exposure EV] after the two paths".to_string()),
+            };
+            return Ok(Command::Tonemap {
+                input: input.into(),
+                output: output.into(),
+                exposure_ev,
+            });
+        }
+        ("down", [input, output, factor]) => {
+            let factor = factor
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or(format!(
+                    "bad factor '{factor}', expected a whole number from 1"
+                ))?;
+            return Ok(Command::Down {
+                input: input.into(),
+                output: output.into(),
+                factor,
+            });
+        }
+        ("autoev", [input]) => return Ok(Command::AutoEv(input.into())),
+        ("tonemap" | "down" | "autoev", _) => {
+            return Err(format!("wrong arguments for '{command}'"));
+        }
+        _ => {}
+    }
+    // Each other command takes images and one optional flag with a path.
     let flag_name = match command.as_str() {
         "flip" => "--heatmap",
         "furnace" | "regions" => "--marked",
@@ -398,8 +493,39 @@ struct RegionStats {
     clipped: f64,
 }
 
-fn region_stats(image: &RgbImage, region: &Region) -> Result<RegionStats, String> {
-    let (width, height) = image.dimensions();
+/// An image as `regions` measures it: each pixel's linear luminance and whether it
+/// clipped.
+struct Luminance {
+    width: u32,
+    height: u32,
+    values: Vec<f64>,
+    clipped: Vec<bool>,
+}
+
+impl Luminance {
+    /// An 8-bit sRGB image: 0 to 1, clipped where a channel is 255.
+    fn from_rgb(image: &RgbImage) -> Luminance {
+        Luminance {
+            width: image.width(),
+            height: image.height(),
+            values: image.pixels().map(linear_luminance).collect(),
+            clipped: image.pixels().map(|p| p.0.contains(&255)).collect(),
+        }
+    }
+
+    /// A raw HDR image: its own units, nothing clipped.
+    fn from_hdr(hdr: &Hdr) -> Luminance {
+        Luminance {
+            width: hdr.width,
+            height: hdr.height,
+            values: hdr.pixels.iter().map(hdr_luminance).collect(),
+            clipped: vec![false; hdr.pixels.len()],
+        }
+    }
+}
+
+fn region_stats(image: &Luminance, region: &Region) -> Result<RegionStats, String> {
+    let (width, height) = (image.width, image.height);
     if region.x + region.width > width || region.y + region.height > height {
         return Err(format!(
             "region '{}' is outside the {width}x{height} image",
@@ -410,9 +536,9 @@ fn region_stats(image: &RgbImage, region: &Region) -> Result<RegionStats, String
     let mut clipped = 0u32;
     for y in region.y..region.y + region.height {
         for x in region.x..region.x + region.width {
-            let pixel = image.get_pixel(x, y);
-            values.push(linear_luminance(pixel));
-            clipped += u32::from(pixel.0.contains(&255));
+            let i = (y * width + x) as usize;
+            values.push(image.values[i]);
+            clipped += u32::from(image.clipped[i]);
         }
     }
     let count = values.len() as f64;
@@ -427,10 +553,17 @@ fn region_stats(image: &RgbImage, region: &Region) -> Result<RegionStats, String
 }
 
 fn run_regions(args: &RegionsArgs) -> Result<String, String> {
-    let image = load_rgb(&args.image)?;
+    // A raw HDR image is marked on its AgX tone mapped copy.
+    let (luminance, image) = if is_hdr(&args.image) {
+        let hdr = read_hdr(&args.image)?;
+        (Luminance::from_hdr(&hdr), tonemap(&hdr, 0.0))
+    } else {
+        let image = load_rgb(&args.image)?;
+        (Luminance::from_rgb(&image), image)
+    };
     let mut items = Vec::new();
     for region in &args.regions {
-        let s = region_stats(&image, region)?;
+        let s = region_stats(&luminance, region)?;
         items.push(format!(
             "\"{}\": {{\"mean\": {:.5}, \"p1\": {:.5}, \"clipped\": {:.5}}}",
             region.name, s.mean, s.p1, s.clipped
@@ -455,6 +588,124 @@ fn run_regions(args: &RegionsArgs) -> Result<String, String> {
             .map_err(|e| format!("can't write {}: {e}", path.display()))?;
     }
     Ok(format!("{{{}}}", items.join(", ")))
+}
+
+// --- Raw HDR files, tone mapping, box filtering and auto exposure.
+
+/// A raw HDR image as the renderer's `--capture-hdr` and `--reference` write it:
+/// width and height as little-endian `u32`, then RGBA `f32` per pixel, top row first.
+#[derive(Debug, PartialEq)]
+struct Hdr {
+    width: u32,
+    height: u32,
+    pixels: Vec<[f32; 4]>,
+}
+
+fn is_hdr(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("hdr"))
+}
+
+fn read_hdr(path: &Path) -> Result<Hdr, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    let bad = || format!("{} is not a raw HDR file", path.display());
+    let (size, data) = bytes.split_first_chunk::<8>().ok_or_else(bad)?;
+    let width = u32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+    let height = u32::from_le_bytes([size[4], size[5], size[6], size[7]]);
+    if width == 0 || height == 0 || data.len() as u64 != u64::from(width) * u64::from(height) * 16 {
+        return Err(bad());
+    }
+    let (floats, _) = data.as_chunks::<4>();
+    let floats: Vec<f32> = floats.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    let (pixels, _) = floats.as_chunks::<4>();
+    Ok(Hdr {
+        width,
+        height,
+        pixels: pixels.to_vec(),
+    })
+}
+
+fn write_hdr(path: &Path, hdr: &Hdr) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(8 + hdr.pixels.len() * 16);
+    bytes.extend_from_slice(&hdr.width.to_le_bytes());
+    bytes.extend_from_slice(&hdr.height.to_le_bytes());
+    for value in hdr.pixels.iter().flatten() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+fn hdr_luminance(p: &[f32; 4]) -> f64 {
+    0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+}
+
+/// The renderer's tone mapping pass on the CPU: the compensation, then AgX, then the
+/// sRGB encoding of the output texture.
+fn tonemap(hdr: &Hdr, exposure_ev: f32) -> RgbImage {
+    let tone = tonemap::Tone {
+        curve: tonemap::ToneCurve::AgX,
+        ev100: 15.0,
+        exposure_ev,
+    };
+    RgbImage::from_fn(hdr.width, hdr.height, |x, y| {
+        let [r, g, b, _] = hdr.pixels[(y * hdr.width + x) as usize];
+        image::Rgb(tone.map([r, g, b]).map(tonemap::srgb_encode))
+    })
+}
+
+/// Each `factor` x `factor` block of pixels averaged into one.
+fn down(hdr: &Hdr, factor: u32) -> Result<Hdr, String> {
+    if factor == 0 || !hdr.width.is_multiple_of(factor) || !hdr.height.is_multiple_of(factor) {
+        return Err(format!(
+            "{}x{} does not divide by {factor}",
+            hdr.width, hdr.height
+        ));
+    }
+    let (width, height) = (hdr.width / factor, hdr.height / factor);
+    let scale = 1.0 / (factor * factor) as f32;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; 4];
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    let p = hdr.pixels[((y * factor + dy) * hdr.width + x * factor + dx) as usize];
+                    for (s, v) in sum.iter_mut().zip(p) {
+                        *s += v;
+                    }
+                }
+            }
+            pixels.push(sum.map(|s| s * scale));
+        }
+    }
+    Ok(Hdr {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// The darkest luminance `autoev` counts, so black pixels don't pull the log
+/// average to zero.
+const AUTOEV_FLOOR: f64 = 1e-4;
+/// The luminance the log average is moved to, mid grey.
+const AUTOEV_KEY: f64 = 0.18;
+
+/// The geometric mean of the luminance and the exposure compensation, in stops,
+/// that moves it to mid grey (phase 3's auto exposure score).
+fn autoev(hdr: &Hdr) -> (f64, f64) {
+    let sum: f64 = hdr
+        .pixels
+        .iter()
+        .map(|p| hdr_luminance(p).max(AUTOEV_FLOOR).ln())
+        .sum();
+    let log_average = (sum / hdr.pixels.len() as f64).exp();
+    (log_average, (AUTOEV_KEY / log_average).log2())
+}
+
+/// A path for a JSON string: backslashes doubled.
+fn json_path(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
 }
 
 #[cfg(test)]
@@ -627,11 +878,141 @@ mod tests {
             width,
             height: 4,
         };
+        let image = Luminance::from_rgb(&image);
         let s = region_stats(&image, &region(4, 4)).unwrap();
         assert!((s.mean - 1.0).abs() < 1e-6 && (s.p1 - 1.0).abs() < 1e-6);
         assert_eq!(s.clipped, 1.0);
         let s = region_stats(&image, &region(2, 4)).unwrap();
         assert!((s.mean - 0.5).abs() < 1e-6 && s.p1 == 0.0 && s.clipped == 0.5);
         assert!(region_stats(&image, &region(6, 4)).is_err());
+    }
+
+    fn hdr(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> Hdr {
+        let mut pixels = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let v = f(x, y);
+                pixels.push([v, v, v, 1.0]);
+            }
+        }
+        Hdr {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn hdr_files_read_back_what_was_written() {
+        let path = std::env::temp_dir().join(format!("imgcheck_hdr_{}.hdr", std::process::id()));
+        let image = hdr(3, 2, |x, y| x as f32 - 0.5 * y as f32);
+        write_hdr(&path, &image).unwrap();
+        let back = read_hdr(&path);
+        // A file one byte short is not a raw HDR file.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.pop();
+        std::fs::write(&path, bytes).unwrap();
+        let short = read_hdr(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(back, Ok(image));
+        assert!(short.is_err());
+    }
+
+    #[test]
+    fn down_averages_each_block() {
+        let image = hdr(4, 2, |x, y| (x + 4 * y) as f32);
+        let small = down(&image, 2).unwrap();
+        assert_eq!((small.width, small.height), (2, 1));
+        // (0 + 1 + 4 + 5) / 4 and (2 + 3 + 6 + 7) / 4.
+        assert_eq!(
+            small.pixels,
+            vec![[2.5, 2.5, 2.5, 1.0], [4.5, 4.5, 4.5, 1.0]]
+        );
+        assert_eq!(down(&image, 1).unwrap(), image);
+        assert!(down(&image, 3).is_err());
+    }
+
+    #[test]
+    fn autoev_moves_the_log_average_to_mid_grey() {
+        // Half the pixels 0.09, half 0.36: the geometric mean is 0.18, so 0 stops.
+        let (average, ev) = autoev(&hdr(2, 1, |x, _| if x == 0 { 0.09 } else { 0.36 }));
+        assert!(
+            (average - 0.18).abs() < 1e-6 && ev.abs() < 1e-5,
+            "{average} {ev}"
+        );
+        // Twice as dark wants one stop more; black counts as the floor, not as 0.
+        let (_, ev) = autoev(&hdr(1, 1, |_, _| 0.09));
+        assert!((ev - 1.0).abs() < 1e-5);
+        let (average, _) = autoev(&hdr(1, 1, |_, _| 0.0));
+        assert!((average - AUTOEV_FLOOR).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tonemap_matches_the_renderer_curve_and_exposure() {
+        let image = hdr(2, 1, |x, _| if x == 0 { 0.0 } else { 0.18 });
+        let png = tonemap(&image, 0.0);
+        let grey = tonemap::ToneCurve::AgX
+            .apply([0.18; 3])
+            .map(tonemap::srgb_encode);
+        assert_eq!(png.get_pixel(1, 0).0, grey);
+        // +1 stop of 0.09 is 0.18.
+        let png = tonemap(&hdr(1, 1, |_, _| 0.09), 1.0);
+        assert_eq!(png.get_pixel(0, 0).0, grey);
+    }
+
+    #[test]
+    fn hdr_regions_measure_raw_luminance() {
+        let image = Luminance::from_hdr(&hdr(4, 1, |x, _| x as f32 * 10.0));
+        let region = Region {
+            name: "r".into(),
+            x: 2,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let s = region_stats(&image, &region).unwrap();
+        assert!((s.mean - 25.0).abs() < 1e-4 && (s.p1 - 20.0).abs() < 1e-4);
+        assert_eq!(s.clipped, 0.0);
+    }
+
+    #[test]
+    fn parses_tonemap_down_and_autoev() {
+        let args =
+            |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            args(&["tonemap", "a.hdr", "a.png", "--exposure", "-1.5"]),
+            Ok(Command::Tonemap {
+                input: "a.hdr".into(),
+                output: "a.png".into(),
+                exposure_ev: -1.5,
+            })
+        );
+        assert_eq!(
+            args(&["tonemap", "a.hdr", "a.png"]),
+            Ok(Command::Tonemap {
+                input: "a.hdr".into(),
+                output: "a.png".into(),
+                exposure_ev: 0.0,
+            })
+        );
+        assert_eq!(
+            args(&["down", "a.hdr", "b.hdr", "4"]),
+            Ok(Command::Down {
+                input: "a.hdr".into(),
+                output: "b.hdr".into(),
+                factor: 4,
+            })
+        );
+        assert_eq!(
+            args(&["autoev", "a.hdr"]),
+            Ok(Command::AutoEv("a.hdr".into()))
+        );
+        assert!(args(&["tonemap", "a.hdr"]).is_err());
+        assert!(args(&["tonemap", "a.hdr", "a.png", "--exposure", "inf"]).is_err());
+        assert!(args(&["tonemap", "a.hdr", "a.png", "--marked", "m.png"]).is_err());
+        assert!(args(&["down", "a.hdr", "b.hdr", "0"]).is_err());
+        assert!(args(&["down", "a.hdr", "b.hdr"]).is_err());
+        assert!(args(&["autoev"]).is_err());
+        assert!(args(&["autoev", "a.hdr", "b.hdr"]).is_err());
     }
 }
