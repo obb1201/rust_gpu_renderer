@@ -36,4 +36,5 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - [Single exe](./single-exe.md): the release exe imports only Windows and GPU-driver DLLs (`imports`), runs alone in an empty folder, and compiles DX12 shaders with its built-in DXC.
 - [White furnace](./furnace.md): white spheres under a uniform sky look like the sky (`furnace`), so sky light neither gains nor loses energy.
 - [Sun shadow](./shadow.md): the sunlit floor patch keeps its light and the floor under the arcades loses most of it (`shadow`); plants cast cut-out shadows.
-- [Bench and GPU timing](./bench.md): `--bench` times frames offscreen with GPU timestamps and prints median, p95 and max; the window title shows the GPU frame time.
+- [Bench and GPU timing](./bench.md): `--bench` times frames offscreen with GPU timestamps and prints median, p95 and max; the window title shows the GPU frame time. A GPU heater keeps the clock up between frames.
+- [Reference score](./reference.md): `--reference` renders a frame with the CPU path tracer, and `reference` scores six Sponza poses against it with FLIP, at EV100 15 and auto-exposed.

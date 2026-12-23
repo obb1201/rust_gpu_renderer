@@ -43,7 +43,7 @@
   pwsh -File verify.ps1 shadow -Backend vulkan
 
   # No window: score six Sponza poses against the CPU path-traced reference (mean FLIP at 640x360,
-  # at EV100 15 and auto-exposed). -Render renders and caches the reference first (about 35 minutes).
+  # at EV100 15 and auto-exposed). -Render renders and caches the reference first (about 30 minutes).
   pwsh -File verify.ps1 reference -Render
   pwsh -File verify.ps1 reference -Backend dx12 -BaseScores target/verify/<run>/scores.json
 #>
