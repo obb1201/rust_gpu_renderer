@@ -15,6 +15,7 @@ use crate::brdf;
 use crate::camera::Camera;
 use crate::environment::Environment;
 use crate::math::Vec3;
+use crate::probes::ProbeSetup;
 use crate::renderer::{self, Renderer};
 use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
@@ -44,13 +45,14 @@ struct Offscreen {
 
 /// Opens a GPU and sets up a renderer that draws into an offscreen texture of
 /// `width` x `height` pixels, with `scene` and the sky `env` uploaded, and the
-/// exposure and tone mapping set to `tone`.
+/// exposure and tone mapping set to `tone`, and the probes of `probes`.
 fn open_offscreen(
     scene: &Scene,
     width: u32,
     height: u32,
     tone: Tone,
     env: &Environment,
+    probes: ProbeSetup,
 ) -> Result<Offscreen, String> {
     // No window, so no surface: any GPU will do.
     let instance = renderer::create_instance();
@@ -76,7 +78,15 @@ fn open_offscreen(
 
     // The renderer takes ownership of the device and queue. We reach them
     // through `renderer.device` and `renderer.queue` from now on.
-    let mut renderer = Renderer::new(gpu.device, gpu.queue, FORMAT, width, height, scene, env)?;
+    let mut renderer = Renderer::new(
+        gpu.device,
+        gpu.queue,
+        FORMAT,
+        (width, height),
+        scene,
+        env,
+        probes,
+    )?;
     renderer.set_tone(tone);
     Ok(Offscreen {
         renderer,
@@ -87,24 +97,24 @@ fn open_offscreen(
 }
 
 /// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
-/// mapped with `tone` and lit by the sky `env` and its sun. Saves it to `png` as a
-/// PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for each one
-/// that is given.
+/// mapped with `tone` and lit by the sky `env`, its sun and `probes`. Saves it to
+/// `png` as a PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for
+/// each one that is given.
 pub fn capture(
     scene: &Scene,
-    png: Option<&Path>,
-    hdr: Option<&Path>,
+    env: &Environment,
+    probes: ProbeSetup,
+    (png, hdr): (Option<&Path>, Option<&Path>),
     (width, height): (u32, u32),
     camera: &Camera,
     tone: Tone,
-    env: &Environment,
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         texture,
         view,
         ..
-    } = open_offscreen(scene, width, height, tone, env)?;
+    } = open_offscreen(scene, width, height, tone, env, probes)?;
     renderer.draw(&view, camera);
 
     if let Some(path) = png {
@@ -219,7 +229,7 @@ fn read_texture(
 }
 
 /// A 16-bit IEEE half float as an f32 (exact: every half is an f32).
-fn f16_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_to_f32(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exponent = i32::from((h >> 10) & 0x1f);
     let mantissa = f32::from(h & 0x3ff);
@@ -287,9 +297,9 @@ pub fn reference(
 }
 
 /// Draws `frames` frames of `scene`, `width` x `height` pixels, seen from `camera` and
-/// tone mapped with `tone` and lit by the sky `env`, after some warm-up frames, and
-/// prints the median, p95 and max time per frame: on the GPU (whole frame and each
-/// pass) and on the CPU.
+/// tone mapped with `tone` and lit by the sky `env` and `probes`, after some warm-up
+/// frames, and prints the median, p95 and max time per frame: on the GPU (whole
+/// frame and each pass) and on the CPU.
 ///
 /// Each frame waits for the GPU to finish before the next one starts. That is slower
 /// than a real app, but it means every frame's timestamps can be read at once, and the
@@ -299,19 +309,19 @@ pub fn reference(
 /// GPU holds its clock between frames even while other programs load the CPU.
 pub fn bench(
     scene: &Scene,
-    frames: u32,
+    env: &Environment,
+    probes: ProbeSetup,
+    (frames, heater): (u32, bool),
     (width, height): (u32, u32),
-    heater: bool,
     camera: &Camera,
     tone: Tone,
-    env: &Environment,
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         view,
         gpu_label,
         ..
-    } = open_offscreen(scene, width, height, tone, env)?;
+    } = open_offscreen(scene, width, height, tone, env, probes)?;
     let heater = heater.then(|| Heater::new(&renderer.device));
     let wait = |renderer: &Renderer| {
         renderer

@@ -7,6 +7,7 @@ mod math;
 mod mips;
 mod obj;
 mod parallel;
+mod probes;
 mod renderer;
 mod scene;
 mod shadow;
@@ -23,6 +24,7 @@ use brdf::Sun;
 use camera::{Camera, MoveInput};
 use environment::{EnvSource, Environment};
 use math::Vec3;
+use probes::{ProbeMode, ProbeSetup, ProbeVolume};
 use renderer::WindowRenderer;
 use scene::Scene;
 use tonemap::{Tone, ToneCurve};
@@ -34,7 +36,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -64,6 +66,29 @@ struct Args {
     tone: Tone,
     /// The sky and the sun. Work in every mode.
     sky: SkyArgs,
+    /// The probe volume. Works with the window, `--capture` and `--bench`.
+    probes: ProbeArgs,
+}
+
+/// The flags of the probe volume (probes.rs).
+#[derive(Debug, PartialEq)]
+struct ProbeArgs {
+    /// `--probes off|plain|ddgi`. Anything but `off` bakes the probes at load.
+    mode: ProbeMode,
+    /// `--probe-spacing <units>`: the distance between probes.
+    spacing: f32,
+    /// `--probes-debug`: draw the diffuse sky and bounce light only.
+    debug: bool,
+}
+
+impl Default for ProbeArgs {
+    fn default() -> ProbeArgs {
+        ProbeArgs {
+            mode: ProbeMode::Ddgi,
+            spacing: probes::DEFAULT_SPACING,
+            debug: false,
+        }
+    }
 }
 
 /// The flags that choose the sky and the sun.
@@ -155,6 +180,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
     let mut tone = Tone::default();
     let mut sky = SkyArgs::default();
+    let mut probes = ProbeArgs::default();
+    // Whether any probe flag was given, which `--reference` does not take.
+    let mut probe_flags = false;
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -166,6 +194,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .filter(|v| !v.starts_with("--"))
                 .ok_or(format!("{flag} needs a value"))
         };
+        if flag == "--probes-debug" {
+            probes.debug = true;
+            probe_flags = true;
+            continue;
+        }
         if flag == "--no-heater" {
             no_heater = true;
             continue;
@@ -187,6 +220,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--env" => sky.source = Some(parse_env(value()?)?),
             "--env-rotate" => sky.rotate = Some(parse_env_rotate(value()?)?),
             "--sun-lux" => sky.sun_lux = parse_sun_lux(value()?)?,
+            "--probes" => {
+                probes.mode = parse_probes(value()?)?;
+                probe_flags = true;
+            }
+            "--probe-spacing" => {
+                probes.spacing = parse_probe_spacing(value()?)?;
+                probe_flags = true;
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -194,6 +235,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let (width, height) = size.unwrap_or((800, 600));
     if spp.is_some() && reference.is_none() {
         return Err("--spp only works with --reference".to_string());
+    }
+    if probe_flags && reference.is_some() {
+        return Err(
+            "--probes, --probe-spacing and --probes-debug don't work with --reference".to_string(),
+        );
     }
     if no_heater && frames.is_none() {
         return Err("--no-heater only works with --bench".to_string());
@@ -239,6 +285,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         scene,
         tone,
         sky,
+        probes,
     })
 }
 
@@ -396,6 +443,26 @@ fn camera_arg(camera: &Camera) -> String {
         camera.yaw.to_degrees(),
         camera.pitch.to_degrees()
     )
+}
+
+/// Reads `--probes`: "off", "plain" or "ddgi".
+fn parse_probes(text: &str) -> Result<ProbeMode, String> {
+    ProbeMode::parse(text).ok_or(format!(
+        "bad --probes value '{text}', expected off, plain or ddgi"
+    ))
+}
+
+/// Reads `--probe-spacing` in scene units, within `probes::SPACING_RANGE`.
+fn parse_probe_spacing(text: &str) -> Result<f32, String> {
+    let range = probes::SPACING_RANGE;
+    text.parse::<f32>()
+        .ok()
+        .filter(|s| range.contains(s))
+        .ok_or(format!(
+            "bad --probe-spacing value '{text}', expected a distance from {} to {} scene units",
+            range.start(),
+            range.end()
+        ))
 }
 
 /// Reads a grid size like "3". Must be from 1 to `MAX_GRID`.
@@ -562,6 +629,25 @@ struct App {
     tone: Tone,
     /// The sky and its sun, uploaded when the window opens.
     env: Environment,
+    /// The baked probes and their flags, uploaded when the window opens.
+    probes: AppProbes,
+}
+
+/// The probes the window app keeps until its renderer exists.
+struct AppProbes {
+    volume: Option<ProbeVolume>,
+    mode: ProbeMode,
+    debug: bool,
+}
+
+impl AppProbes {
+    fn setup(&self) -> ProbeSetup<'_> {
+        ProbeSetup {
+            volume: self.volume.as_ref(),
+            mode: self.mode,
+            debug: self.debug,
+        }
+    }
 }
 
 impl App {
@@ -612,8 +698,12 @@ impl ApplicationHandler for App {
         );
 
         // `block_on` runs the async setup and waits for it to finish.
-        let mut renderer =
-            pollster::block_on(WindowRenderer::new(window.clone(), &self.scene, &self.env));
+        let mut renderer = pollster::block_on(WindowRenderer::new(
+            window.clone(),
+            &self.scene,
+            &self.env,
+            self.probes.setup(),
+        ));
         renderer.set_tone(self.tone);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
@@ -736,7 +826,7 @@ fn load_environment(sky: &SkyArgs) -> Result<Environment, String> {
     Ok(env)
 }
 
-fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone) {
+fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone, probes: AppProbes) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
@@ -747,6 +837,7 @@ fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone) {
         print_pose: false,
         tone,
         env,
+        probes,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
@@ -754,16 +845,17 @@ fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone) {
 fn run_capture(
     scene: &Scene,
     env: &Environment,
+    probes: ProbeSetup,
     outputs: (Option<&Path>, Option<&Path>),
     size: (u32, u32),
     camera: &Camera,
     tone: Tone,
 ) {
-    let (png, hdr) = outputs;
-    if let Err(e) = capture::capture(scene, png, hdr, size, camera, tone, env) {
+    if let Err(e) = capture::capture(scene, env, probes, outputs, size, camera, tone) {
         eprintln!("capture failed: {e}");
         std::process::exit(1);
     }
+    let (png, hdr) = outputs;
     for path in [png, hdr].into_iter().flatten() {
         println!("Saved {} ({}x{})", path.display(), size.0, size.1);
     }
@@ -793,13 +885,13 @@ fn run_reference(
 fn run_bench(
     scene: &Scene,
     env: &Environment,
-    frames: u32,
-    (width, height): (u32, u32),
-    heater: bool,
+    probes: ProbeSetup,
+    (frames, heater): (u32, bool),
+    size: (u32, u32),
     camera: &Camera,
     tone: Tone,
 ) {
-    if let Err(e) = capture::bench(scene, frames, (width, height), heater, camera, tone, env) {
+    if let Err(e) = capture::bench(scene, env, probes, (frames, heater), size, camera, tone) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -818,6 +910,7 @@ fn main() {
         scene,
         tone,
         sky,
+        probes,
     } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
@@ -841,9 +934,25 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // The probes are baked before the GPU opens; the path tracer needs none.
+    let reference = matches!(mode, Mode::Reference { .. });
+    let volume = (probes.mode != ProbeMode::Off && !reference)
+        .then(|| probes::bake_scene(&scene, &env, probes.spacing));
+    let setup = ProbeSetup {
+        volume: volume.as_ref(),
+        mode: probes.mode,
+        debug: probes.debug,
+    };
 
     match mode {
-        Mode::Window => run_window(scene, env, camera, tone),
+        Mode::Window => {
+            let app_probes = AppProbes {
+                volume,
+                mode: probes.mode,
+                debug: probes.debug,
+            };
+            run_window(scene, env, camera, tone, app_probes)
+        }
         Mode::Capture {
             png,
             hdr,
@@ -852,6 +961,7 @@ fn main() {
         } => run_capture(
             &scene,
             &env,
+            setup,
             (png.as_deref(), hdr.as_deref()),
             (width, height),
             &camera,
@@ -868,7 +978,15 @@ fn main() {
             width,
             height,
             heater,
-        } => run_bench(&scene, &env, frames, (width, height), heater, &camera, tone),
+        } => run_bench(
+            &scene,
+            &env,
+            setup,
+            (frames, heater),
+            (width, height),
+            &camera,
+            tone,
+        ),
     }
 }
 
@@ -928,6 +1046,7 @@ mod tests {
                 scene: teapot(),
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
+                probes: ProbeArgs::default(),
             })
         );
     }
@@ -943,6 +1062,7 @@ mod tests {
                 scene: teapot(),
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
+                probes: ProbeArgs::default(),
             })
         );
         assert_eq!(
@@ -959,6 +1079,7 @@ mod tests {
                 scene: teapot(),
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
+                probes: ProbeArgs::default(),
             })
         );
         assert_eq!(
@@ -975,6 +1096,7 @@ mod tests {
                 scene: teapot(),
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
+                probes: ProbeArgs::default(),
             })
         );
     }
@@ -1147,6 +1269,49 @@ mod tests {
             &["--reference", "r.png", "--capture-hdr", "a.hdr"],
             &["--reference", "r.png", "--bench", "10"],
             &["--capture-hdr", "a.hdr", "--bench", "10"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn probe_flags_work_in_every_mode_but_reference() {
+        let probes = |args: &[&str]| parse_all(args).map(|a| a.probes);
+        assert_eq!(probes(&[]), Ok(ProbeArgs::default()));
+        assert_eq!(ProbeArgs::default().mode, ProbeMode::Ddgi);
+        assert_eq!(
+            probes(&[
+                "--probes",
+                "plain",
+                "--probe-spacing",
+                "0.2",
+                "--probes-debug"
+            ]),
+            Ok(ProbeArgs {
+                mode: ProbeMode::Plain,
+                spacing: 0.2,
+                debug: true,
+            })
+        );
+        assert_eq!(
+            probes(&["--capture", "a.png", "--probes", "off"]).map(|p| p.mode),
+            Ok(ProbeMode::Off)
+        );
+        assert_eq!(
+            probes(&["--probes-debug", "--bench", "10"]).map(|p| p.debug),
+            Ok(true)
+        );
+        for args in [
+            &["--probes"][..],
+            &["--probes", "on"],
+            &["--probe-spacing", "0"],
+            &["--probe-spacing", "0.04"],
+            &["--probe-spacing", "5"],
+            &["--probe-spacing", "NaN"],
+            &["--probe-spacing", "far"],
+            &["--reference", "r.png", "--probes", "plain"],
+            &["--reference", "r.png", "--probe-spacing", "0.2"],
+            &["--reference", "r.png", "--probes-debug"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

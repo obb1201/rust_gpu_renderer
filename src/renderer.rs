@@ -54,6 +54,7 @@ use crate::environment::{self, Environment, Sh9, SkyPass};
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
+use crate::probes::{ProbeSetup, ProbeTextures};
 use crate::scene::{AlphaMode, Encoding, Image, ImageId, Material, Scene};
 use crate::shadow::{self, ShadowMap};
 use crate::timing::{GpuFrameTimes, GpuTimer};
@@ -335,6 +336,8 @@ pub struct Renderer {
     height: u32,
     // Times each pass on the GPU. `None` when the device has no timestamp queries.
     timer: Option<GpuTimer>,
+    // `--probes-debug`: the scene shows only its diffuse probe light, on black.
+    probes_debug: bool,
 }
 
 impl Renderer {
@@ -349,15 +352,16 @@ impl Renderer {
     /// drawn into the renderer's own HDR texture, whatever `format` is.
     /// The tone mapping starts at `Tone::default()`. Change it with `set_tone`.
     /// `env` is the sky drawn behind the scene, and its sun lights the scene. A sky
-    /// without a sun (`--env uniform:<nits>`) gives no sunlight.
+    /// without a sun (`--env uniform:<nits>`) gives no sunlight. `probes` are
+    /// uploaded for the shader (which reads them only with `probes.debug` so far).
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         scene: &Scene,
         env: &Environment,
+        probes: ProbeSetup,
     ) -> Result<Renderer, String> {
         if scene.instances.is_empty() {
             return Err("the scene has nothing to draw (no instances)".to_string());
@@ -366,6 +370,7 @@ impl Renderer {
         // The sky first: building its cube waits for the GPU, and before the scene's
         // textures are queued that wait (and the time it prints) covers only the sky.
         let sky = SkyPass::new(&device, &queue, env, HDR_FORMAT, DEPTH_FORMAT)?;
+        let probe_textures = ProbeTextures::new(&device, &queue, probes.volume, probes.mode);
 
         let fit_model = scene.fit_transform();
         let (min, max) = scene.bounds();
@@ -504,6 +509,11 @@ impl Renderer {
                 },
                 sky_texture_entry(2, wgpu::TextureViewDimension::Cube),
                 sky_texture_entry(3, wgpu::TextureViewDimension::D2),
+                // The probe volume: its grid (5) and two atlases (6, 7), read
+                // with the sky's sampler.
+                uniform_entry(5),
+                sky_texture_entry(6, wgpu::TextureViewDimension::D2Array),
+                sky_texture_entry(7, wgpu::TextureViewDimension::D2Array),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -535,6 +545,18 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&sky.light.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: probe_textures.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&probe_textures.irradiance),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&probe_textures.depth),
                 },
             ],
         });
@@ -672,6 +694,7 @@ impl Renderer {
             &draw_layout,
             &material_layout,
             &shadow.layout,
+            probes.debug,
         );
         let depth_view = create_depth_view(&device, width, height);
         let hdr_view = create_hdr_view(&device, width, height);
@@ -759,6 +782,7 @@ impl Renderer {
             width,
             height,
             timer,
+            probes_debug: probes.debug,
         })
     }
 
@@ -900,12 +924,18 @@ impl Renderer {
                     ops: wgpu::Operations {
                         // The sky covers every pixel no surface covers, so this grey
                         // never shows. Clearing still tells the GPU it need not load
-                        // the old contents.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.05,
-                            b: 0.08,
-                            a: 1.0,
+                        // the old contents. The probe debug view draws no sky: its
+                        // background stays black, as in the reference's light
+                        // components it is scored against.
+                        load: wgpu::LoadOp::Clear(if self.probes_debug {
+                            wgpu::Color::BLACK
+                        } else {
+                            wgpu::Color {
+                                r: 0.05,
+                                g: 0.05,
+                                b: 0.08,
+                                a: 1.0,
+                            }
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -948,7 +978,9 @@ impl Renderer {
             self.draw_with_materials(&mut pass, &self.pipelines.opaque, &self.opaque_order);
             self.draw_with_materials(&mut pass, &self.pipelines.masked, &self.masked_order);
             // The sky fills every pixel that no surface covers.
-            self.sky.draw(&mut pass);
+            if !self.probes_debug {
+                self.sky.draw(&mut pass);
+            }
         }
 
         // The tone mapping pass: one full-screen triangle that reads the HDR texture
@@ -1102,9 +1134,14 @@ pub struct WindowRenderer {
 }
 
 impl WindowRenderer {
-    /// Sets up the GPU for this window and uploads `scene`. Panics if that fails:
-    /// without a GPU there is nothing a window app can do.
-    pub async fn new(window: Arc<Window>, scene: &Scene, env: &Environment) -> WindowRenderer {
+    /// Sets up the GPU for this window and uploads `scene`, `env` and `probes`.
+    /// Panics if that fails: without a GPU there is nothing a window app can do.
+    pub async fn new(
+        window: Arc<Window>,
+        scene: &Scene,
+        env: &Environment,
+        probes: ProbeSetup<'_>,
+    ) -> WindowRenderer {
         let instance = create_instance();
 
         // `window.clone()` copies the `Arc` pointer, not the window itself.
@@ -1134,10 +1171,10 @@ impl WindowRenderer {
             gpu.device,
             gpu.queue,
             config.format,
-            config.width,
-            config.height,
+            (config.width, config.height),
             scene,
             env,
+            probes,
         )
         .unwrap_or_else(|e| panic!("{e}"));
 
@@ -1480,12 +1517,16 @@ enum ItemPipeline {
 /// - Culling. Leaves are flat cards seen from both sides, so the masked pipeline
 ///   draws back faces too.
 /// - The layout. The prepass reads no material, so its layout has only group 0.
+///
+/// With `probes_debug`, the opaque and masked pipelines run `fs_probes_debug` and
+/// `fs_probes_debug_masked` instead, which draw only the diffuse probe light.
 fn create_pipelines(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     draw_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
     shadow_layout: &wgpu::BindGroupLayout,
+    probes_debug: bool,
 ) -> ScenePipelines {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
     let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
@@ -1528,7 +1569,7 @@ fn create_pipelines(
         ));
         pipeline
     };
-    let item = |kind, layout| create_pipeline(device, format, layout, &shader, kind);
+    let item = |kind, layout| create_pipeline(device, format, layout, &shader, kind, probes_debug);
     let pipelines = ScenePipelines {
         shadow: timed("shadow", &|| {
             shadow::create_pipeline(device, &prepass_layout, &shader, false)
@@ -1562,6 +1603,7 @@ fn create_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     kind: ItemPipeline,
+    probes_debug: bool,
 ) -> wgpu::RenderPipeline {
     // Settings of each kind: fragment shader, colour writes, culling, depth writes
     // and depth test. Solid items skip triangles that face away from the camera:
@@ -1570,8 +1612,22 @@ fn create_pipeline(
     let back = Some(wgpu::Face::Back);
     let (fragment_entry, write_mask, cull_mode, depth_write, depth_compare) = match kind {
         ItemPipeline::Prepass => ("fs_depth", wgpu::ColorWrites::empty(), back, true, Less),
-        ItemPipeline::Opaque => ("fs_opaque", wgpu::ColorWrites::ALL, back, false, LessEqual),
-        ItemPipeline::Masked => ("fs_masked", wgpu::ColorWrites::ALL, None, true, Less),
+        ItemPipeline::Opaque => {
+            let entry = if probes_debug {
+                "fs_probes_debug"
+            } else {
+                "fs_opaque"
+            };
+            (entry, wgpu::ColorWrites::ALL, back, false, LessEqual)
+        }
+        ItemPipeline::Masked => {
+            let entry = if probes_debug {
+                "fs_probes_debug_masked"
+            } else {
+                "fs_masked"
+            };
+            (entry, wgpu::ColorWrites::ALL, None, true, Less)
+        }
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment_entry),

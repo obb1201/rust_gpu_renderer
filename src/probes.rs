@@ -1,0 +1,806 @@
+//! The irradiance probe volume: light baked at load at points on a grid, for the
+//! shader's diffuse sky and bounce light (phase 3).
+//!
+//! A probe is a point that records the light arriving from every direction. The
+//! bake (`bake`) traces `RAYS` rays from each probe with the path tracer
+//! (`trace::World::probe_ray`): where a ray escapes it sees the sky, where it hits a
+//! surface it sees the light leaving that surface, sun and sky over up to 10
+//! bounces. Each probe keeps:
+//! - that light projected onto 9 spherical harmonics (`Sh9`, as the sky's), which
+//!   gives its irradiance in any direction, and
+//! - DDGI's depth moments (Majercik et al. 2019): for `DEPTH_TEXELS` x
+//!   `DEPTH_TEXELS` directions on an octahedral map, the mean and mean squared
+//!   distance to the nearest surface, which tell the shader whether a probe can
+//!   see the point it lights, so light does not leak through walls.
+//!
+//! A probe with more than `BACK_FACE_LIMIT` of its rays on back faces sits inside a
+//! wall, and is marked inactive.
+//!
+//! The GPU part (`ProbeTextures`) uploads two texture atlases in DDGI's layout,
+//! so the probes can later be updated on the GPU (operator decision 2): per probe
+//! one octahedral tile of irradiance (`IRRADIANCE_TEXELS` square plus a one-texel
+//! border) and one of depth moments (`DEPTH_TEXELS` plus a border). The border
+//! repeats the texels across each edge of the octahedral map, so one bilinear
+//! fetch per probe and atlas reads a smooth value in any direction. Layer `z` of
+//! each 2D array holds the probes with grid index `z`. The shader reads the
+//! irradiance tile instead of evaluating the 9 coefficients: 2 fetches per probe
+//! instead of the prototype's 8, see `IRRADIANCE_TEXELS`.
+
+use std::f32::consts::{PI, TAU};
+use std::time::Instant;
+
+use wgpu::util::DeviceExt;
+
+use crate::environment::{self, Environment, Sh9};
+use crate::math::Vec3;
+use crate::parallel;
+use crate::scene::Scene;
+use crate::trace::{Rng, World};
+
+/// Rays per probe. The prototype's 256 gave a 1.6 s bake.
+pub const RAYS: u32 = 256;
+
+/// The default distance between neighbouring probes, in scene units (the fitted
+/// scene is 3 units long, so 0.1 is about 1 m in Sponza). 0.05 cost 8 times the bake
+/// for 0.01 to 0.03 FLIP (phase 3 plan).
+pub const DEFAULT_SPACING: f32 = 0.1;
+
+/// The range `--probe-spacing` takes. At 0.05, Sponza has 61x27x38 probes and bakes
+/// in 11.5 s; each halving costs about 8 times the time and memory.
+pub const SPACING_RANGE: std::ops::RangeInclusive<f32> = 0.05..=3.0;
+
+/// The interior size of a probe's irradiance tile. The octahedral map bends along
+/// its axes and diagonals, so bilinear reads err most there. For a sky lit mostly
+/// from one side (the test `atlas_reads_back_the_sh_irradiance`), the mean error
+/// against the 9 coefficients is 2.6% of the peak with DDGI's 6 x 6 tile and 1.6%
+/// with 8 x 8 (worst 13.5% and 7.6%). The shader fetches once per probe either way.
+pub const IRRADIANCE_TEXELS: u32 = 8;
+
+/// The interior size of a probe's depth moment tile, as the prototype's.
+pub const DEPTH_TEXELS: u32 = 16;
+
+/// The share of back-face hits above which a probe is inside a wall.
+const BACK_FACE_LIMIT: f32 = 0.25;
+
+/// Distances in the depth moments are clamped to this many probe spacings: past
+/// the neighbouring probes only "far away" matters (as in the prototype).
+const MAX_DISTANCE_SPACINGS: f32 = 1.5;
+
+/// The seed of every bake. The same scene, sky and grid give the same probes.
+const SEED: u64 = 1;
+
+/// Which light the shader takes its diffuse sky light from (`--probes`). PR 3.2
+/// makes the shader read the probes; until then only `--probes-debug` does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProbeMode {
+    /// No probes and no bake: the sky's SH9 light, unoccluded.
+    Off,
+    /// The 8 probes around a point, by trilinear weights only.
+    Plain,
+    /// The 8 probes, weighted by DDGI's backface and visibility terms.
+    Ddgi,
+}
+
+impl ProbeMode {
+    pub fn parse(text: &str) -> Option<ProbeMode> {
+        match text {
+            "off" => Some(ProbeMode::Off),
+            "plain" => Some(ProbeMode::Plain),
+            "ddgi" => Some(ProbeMode::Ddgi),
+            _ => None,
+        }
+    }
+
+    /// The number the shader's `probes.mode` holds.
+    fn as_u32(self) -> u32 {
+        match self {
+            ProbeMode::Off => 0,
+            ProbeMode::Plain => 1,
+            ProbeMode::Ddgi => 2,
+        }
+    }
+}
+
+/// What the renderer is told about the probes.
+#[derive(Clone, Copy)]
+pub struct ProbeSetup<'a> {
+    /// The baked probes, `None` with `--probes off`.
+    pub volume: Option<&'a ProbeVolume>,
+    pub mode: ProbeMode,
+    /// `--probes-debug`: draw each surface's diffuse sky and bounce light, from the
+    /// probes (or the SH9 sky with `--probes off`), instead of the frame.
+    pub debug: bool,
+}
+
+/// Where the probes sit: `counts` probes along x, y and z, `spacing` apart, the
+/// first at `origin`. Probe `(x, y, z)` has index `x + nx * (y + ny * z)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProbeGrid {
+    pub origin: Vec3,
+    pub spacing: f32,
+    pub counts: [u32; 3],
+}
+
+impl ProbeGrid {
+    /// A grid from `min` that reaches at least `max` on every axis.
+    pub fn over(min: Vec3, max: Vec3, spacing: f32) -> ProbeGrid {
+        let count = |lo: f32, hi: f32| ((hi - lo) / spacing).ceil() as u32 + 1;
+        ProbeGrid {
+            origin: min,
+            spacing,
+            counts: [
+                count(min.x, max.x),
+                count(min.y, max.y),
+                count(min.z, max.z),
+            ],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.counts.iter().map(|&n| n as usize).product()
+    }
+
+    /// The grid index of probe `i`.
+    fn index(&self, i: usize) -> [u32; 3] {
+        let [nx, ny, _] = self.counts.map(|n| n as usize);
+        [i % nx, (i / nx) % ny, i / (nx * ny)].map(|c| c as u32)
+    }
+
+    pub fn position(&self, i: usize) -> Vec3 {
+        let [x, y, z] = self.index(i).map(|c| c as f32);
+        self.origin + Vec3::new(x, y, z) * self.spacing
+    }
+}
+
+/// The baked probes, in grid order.
+pub struct ProbeVolume {
+    pub grid: ProbeGrid,
+    /// The light each probe sees, in nits, projected like `Environment::sh`.
+    pub sh: Vec<Sh9>,
+    /// `DEPTH_TEXELS` x `DEPTH_TEXELS` texels per probe, row by row: the mean and
+    /// the mean squared distance to the surfaces seen around that texel's direction.
+    pub depth: Vec<[f32; 2]>,
+    /// False for probes inside walls.
+    pub active: Vec<bool>,
+}
+
+impl ProbeVolume {
+    pub fn active_count(&self) -> usize {
+        self.active.iter().filter(|&&a| a).count()
+    }
+
+    /// Irradiance / π of probe `i` toward normal `n`, in nits, at least 0: what a
+    /// white Lambert surface there reflects.
+    pub fn irradiance(&self, i: usize, n: Vec3) -> [f32; 3] {
+        let c = environment::irradiance_coefficients(&self.sh[i]);
+        environment::eval_irradiance(&c, n).map(|e| e.max(0.0))
+    }
+}
+
+/// Bakes the probes of `grid` in `world` on all cores, `RAYS` rays each.
+pub fn bake(world: &World, grid: ProbeGrid) -> ProbeVolume {
+    let probes: Vec<usize> = (0..grid.len()).collect();
+    let baked = parallel::map(&probes, |&i| bake_probe(world, grid, i));
+    let mut volume = ProbeVolume {
+        grid,
+        sh: Vec::with_capacity(grid.len()),
+        depth: Vec::with_capacity(grid.len() * (DEPTH_TEXELS * DEPTH_TEXELS) as usize),
+        active: Vec::with_capacity(grid.len()),
+    };
+    for (sh, depth, active) in baked {
+        volume.sh.push(sh);
+        volume.depth.extend(depth);
+        volume.active.push(active);
+    }
+    volume
+}
+
+/// Bakes the probes of `scene` lit by `env` for the renderer, `spacing` apart over
+/// the fitted scene box, and prints the `Probes:` line. Its time includes building
+/// the path tracer (the `Path tracer:` line), all of which delays the first frame.
+pub fn bake_scene(scene: &Scene, env: &Environment, spacing: f32) -> ProbeVolume {
+    let start = Instant::now();
+    // In nits: the shader pre-exposes the probes' light each frame, like the sky's.
+    let world = World::new(scene, env, 1.0);
+    let fit = scene.fit_transform();
+    let (min, max) = scene.bounds();
+    let grid = ProbeGrid::over(fit.transform_point(min), fit.transform_point(max), spacing);
+    let volume = bake(&world, grid);
+    let [nx, ny, nz] = volume.grid.counts;
+    println!(
+        "Probes: {nx}x{ny}x{nz}, {} active, {RAYS} rays, baked in {:.0} ms",
+        volume.active_count(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    volume
+}
+
+/// One probe: its SH9, depth moments and whether it is active.
+fn bake_probe(world: &World, grid: ProbeGrid, i: usize) -> (Sh9, Vec<[f32; 2]>, bool) {
+    let p = grid.position(i);
+    let mut rng = Rng::new(SEED ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    // A Fibonacci sphere: even directions, turned by a random angle per probe so
+    // neighbouring probes do not miss the same thin objects.
+    let turn = rng.next_f32() * TAU;
+    let golden_angle = PI * (3.0 - 5f32.sqrt());
+    let max_distance = MAX_DISTANCE_SPACINGS * grid.spacing;
+    let weight = 4.0 * PI / RAYS as f32;
+    let mut sh = [[0f32; 3]; 9];
+    let mut back_faces = 0;
+    let mut rays = Vec::with_capacity(RAYS as usize);
+    for k in 0..RAYS {
+        let y = 1.0 - (k as f32 + 0.5) / RAYS as f32 * 2.0;
+        let r = (1.0 - y * y).max(0.0).sqrt();
+        let phi = k as f32 * golden_angle + turn;
+        let d = Vec3::new(r * phi.cos(), y, r * phi.sin());
+        let sample = world.probe_ray(p, d, &mut rng);
+        back_faces += usize::from(sample.back_face);
+        let light = [sample.radiance.x, sample.radiance.y, sample.radiance.z];
+        for (c, b) in sh.iter_mut().zip(environment::sh_basis(d)) {
+            for ch in 0..3 {
+                c[ch] += light[ch] * b * weight;
+            }
+        }
+        rays.push((d, sample.distance.min(max_distance)));
+    }
+    let depth = (0..DEPTH_TEXELS * DEPTH_TEXELS)
+        .map(|t| {
+            let dir = texel_direction(t % DEPTH_TEXELS, t / DEPTH_TEXELS, DEPTH_TEXELS);
+            // DDGI's cos^50 lobe around the texel's direction (x^50 = x^32 x^16 x^2).
+            let (mut mean, mut square, mut total) = (0f32, 0f32, 0f32);
+            for &(d, distance) in &rays {
+                let x = dir.dot(d).max(0.0);
+                let x2 = x * x;
+                let x16 = (x2 * x2) * (x2 * x2);
+                let w = x16 * x16 * x16 * x2;
+                mean += w * distance;
+                square += w * distance * distance;
+                total += w;
+            }
+            if total > 0.0 {
+                [mean / total, square / total]
+            } else {
+                [0.0, 0.0]
+            }
+        })
+        .collect();
+    let active = back_faces as f32 / RAYS as f32 <= BACK_FACE_LIMIT;
+    (sh, depth, active)
+}
+
+// --- The octahedral map: the sphere folded onto a square (as in DDGI).
+
+/// Direction `d` (length 1) to the square, both coordinates 0 to 1. The upper half
+/// (z >= 0) fills the inner diamond, the lower half folds out to the corners.
+/// `probe_oct` in shader.wgsl reads the atlases with it; this copy is for tests.
+#[cfg(test)]
+fn oct_encode(d: Vec3) -> [f32; 2] {
+    let l1 = d.x.abs() + d.y.abs() + d.z.abs();
+    let (x, y) = (d.x / l1, d.y / l1);
+    let (x, y) = if d.z < 0.0 {
+        ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y))
+    } else {
+        (x, y)
+    };
+    [x * 0.5 + 0.5, y * 0.5 + 0.5]
+}
+
+/// The inverse of `oct_encode`.
+fn oct_decode([u, v]: [f32; 2]) -> Vec3 {
+    let (x, y) = (u * 2.0 - 1.0, v * 2.0 - 1.0);
+    let z = 1.0 - x.abs() - y.abs();
+    let (x, y) = if z < 0.0 {
+        ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y))
+    } else {
+        (x, y)
+    };
+    Vec3::new(x, y, z).normalize()
+}
+
+/// 1 for 0 and above, as the shader's `select` (WGSL's `sign(0)` is 0).
+fn sign(x: f32) -> f32 {
+    if x >= 0.0 { 1.0 } else { -1.0 }
+}
+
+/// The direction at the centre of texel (`x`, `y`) of an `n` x `n` octahedral tile.
+fn texel_direction(x: u32, y: u32, n: u32) -> Vec3 {
+    oct_decode([(x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32])
+}
+
+/// The interior texel that border texel (`x`, `y`) repeats, for `x` and `y` from -1
+/// to `n`. Across an edge of the octahedral map the sphere continues mirrored: past
+/// the left or right edge the rows run backwards, past the top or bottom edge the
+/// columns do, and a corner meets the opposite corner.
+fn wrap_texel(x: i32, y: i32, n: i32) -> (usize, usize) {
+    let (mut x, mut y) = (x, y);
+    if x < 0 || x >= n {
+        x = x.clamp(0, n - 1);
+        y = n - 1 - y;
+    }
+    if y < 0 || y >= n {
+        y = y.clamp(0, n - 1);
+        x = n - 1 - x;
+    }
+    (x as usize, y as usize)
+}
+
+/// One probe's tile with its border: `(n + 2)` x `(n + 2)` values, row by row, from
+/// `n` x `n` interior values.
+fn bordered<T: Copy>(interior: &[T], n: u32) -> Vec<T> {
+    let n = n as i32;
+    (-1..=n)
+        .flat_map(|y| (-1..=n).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let (ix, iy) = wrap_texel(x, y, n);
+            interior[iy * n as usize + ix]
+        })
+        .collect()
+}
+
+/// The texels of a 2D array atlas: layer `z` holds the `nx` x `ny` tiles of the
+/// probes with grid index `z`, each `tile` texels square, made by `texels(probe)`.
+fn atlas<T: Copy + Default>(
+    grid: &ProbeGrid,
+    tile: u32,
+    texels: impl Fn(usize) -> Vec<T>,
+) -> Vec<T> {
+    let [nx, ny, nz] = grid.counts.map(|n| n as usize);
+    let tile = tile as usize;
+    let (width, height) = (nx * tile, ny * tile);
+    let mut out = vec![T::default(); width * height * nz];
+    for i in 0..grid.len() {
+        let [x, y, z] = grid.index(i).map(|c| c as usize);
+        for (k, value) in texels(i).into_iter().enumerate() {
+            let (tx, ty) = (k % tile, k / tile);
+            out[z * width * height + (y * tile + ty) * width + x * tile + tx] = value;
+        }
+    }
+    out
+}
+
+/// The irradiance atlas: per texel irradiance / π in nits and, in alpha, 1 for an
+/// active probe and 0 for one inside a wall.
+fn irradiance_atlas(volume: &ProbeVolume) -> Vec<[f32; 4]> {
+    let n = IRRADIANCE_TEXELS;
+    atlas(&volume.grid, n + 2, |i| {
+        let alpha = if volume.active[i] { 1.0 } else { 0.0 };
+        let interior: Vec<[f32; 4]> = (0..n * n)
+            .map(|t| {
+                let [r, g, b] = volume.irradiance(i, texel_direction(t % n, t / n, n));
+                [r, g, b, alpha]
+            })
+            .collect();
+        bordered(&interior, n)
+    })
+}
+
+/// The depth moment atlas.
+fn depth_atlas(volume: &ProbeVolume) -> Vec<[f32; 2]> {
+    let n = DEPTH_TEXELS;
+    let per_probe = (n * n) as usize;
+    atlas(&volume.grid, n + 2, |i| {
+        bordered(&volume.depth[i * per_probe..(i + 1) * per_probe], n)
+    })
+}
+
+/// The nearest half float to `x`, rounding ties to even, saturated at the largest
+/// finite half (65,504) instead of becoming infinite.
+fn f32_to_f16(x: f32) -> u16 {
+    let sign = ((x.to_bits() >> 16) & 0x8000) as u16;
+    let a = x.abs();
+    if a.is_nan() {
+        return sign | 0x7e00;
+    }
+    if a >= 65_520.0 {
+        return sign | 0x7bff;
+    }
+    // Below the smallest normal half, 2^-14: subnormals count steps of 2^-24.
+    if a < 6.103_515_6e-5 {
+        return sign | (a * 16_777_216.0).round() as u16;
+    }
+    let bits = a.to_bits();
+    let exponent = (bits >> 23) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    let mut h = ((exponent as u32) << 10) | (mantissa >> 13);
+    let rest = mantissa & 0x1fff;
+    // A carry out of the mantissa moves into the exponent, which is right.
+    if rest > 0x1000 || (rest == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h as u16
+}
+
+// --- The GPU part.
+
+/// What the shader's `probes` uniform holds. Must match `Probes` in shader.wgsl:
+/// 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ProbeParams {
+    origin: [f32; 3],
+    spacing: f32,
+    counts: [u32; 3],
+    /// `ProbeMode::as_u32`: 0 off, 1 plain, 2 DDGI.
+    mode: u32,
+    /// 1 / the size in texels of one layer of each atlas.
+    irradiance_texel: [f32; 2],
+    depth_texel: [f32; 2],
+}
+
+const _: () = assert!(size_of::<ProbeParams>() == 48);
+
+/// The probes on the GPU: the uniform and the two atlases, which bind group 0
+/// holds at bindings 5 to 7. With `--probes off` the atlases are 1 x 1 and the
+/// mode is 0.
+pub struct ProbeTextures {
+    pub params: wgpu::Buffer,
+    pub irradiance: wgpu::TextureView,
+    pub depth: wgpu::TextureView,
+}
+
+impl ProbeTextures {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<&ProbeVolume>,
+        mode: ProbeMode,
+    ) -> ProbeTextures {
+        let (grid, irradiance, depth) = match volume {
+            Some(v) => (v.grid, irradiance_atlas(v), depth_atlas(v)),
+            None => (
+                ProbeGrid {
+                    origin: Vec3::new(0.0, 0.0, 0.0),
+                    spacing: 1.0,
+                    counts: [1, 1, 1],
+                },
+                vec![[0.0; 4]],
+                vec![[0.0; 2]],
+            ),
+        };
+        let mode = if volume.is_some() {
+            mode
+        } else {
+            ProbeMode::Off
+        };
+        let [nx, ny, nz] = grid.counts;
+        let layer = |tile: u32| (nx * tile, ny * tile);
+        let (irradiance_size, depth_size) = if volume.is_some() {
+            (layer(IRRADIANCE_TEXELS + 2), layer(DEPTH_TEXELS + 2))
+        } else {
+            ((1, 1), (1, 1))
+        };
+        let upload = |label, (width, height): (u32, u32), format, halves: Vec<u16>| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: nz,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    bytemuck::cast_slice(&halves),
+                )
+                .create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                })
+        };
+        let to_halves = |values: &[f32]| values.iter().map(|&v| f32_to_f16(v)).collect();
+        let irradiance = upload(
+            "probe irradiance atlas",
+            irradiance_size,
+            wgpu::TextureFormat::Rgba16Float,
+            to_halves(irradiance.as_flattened()),
+        );
+        let depth = upload(
+            "probe depth atlas",
+            depth_size,
+            wgpu::TextureFormat::Rg16Float,
+            to_halves(depth.as_flattened()),
+        );
+        let texel = |(w, h): (u32, u32)| [1.0 / w as f32, 1.0 / h as f32];
+        let params = ProbeParams {
+            origin: [grid.origin.x, grid.origin.y, grid.origin.z],
+            spacing: grid.spacing,
+            counts: grid.counts,
+            mode: mode.as_u32(),
+            irradiance_texel: texel(irradiance_size),
+            depth_texel: texel(depth_size),
+        };
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("probe params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        ProbeTextures {
+            params,
+            irradiance,
+            depth,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{Instance, MaterialId, Mesh, MeshId};
+    use crate::vertex::Vertex;
+
+    fn empty_scene() -> Scene {
+        Scene {
+            meshes: vec![],
+            materials: vec![],
+            instances: vec![],
+            images: vec![],
+        }
+    }
+
+    /// A closed cube from -1 to 1 (3 units after the fit), its triangles facing
+    /// out, or in with `inward`.
+    fn cube(inward: bool) -> Scene {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] {
+                // The face's normal, and two directions along it whose cross product
+                // is that normal.
+                let mut n = [0.0; 3];
+                n[axis] = side;
+                let mut a = [0.0; 3];
+                let mut b = [0.0; 3];
+                a[(axis + 1) % 3] = 1.0;
+                b[(axis + 2) % 3] = side;
+                let first = vertices.len() as u32;
+                for (s, t) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    let position: [f32; 3] = std::array::from_fn(|k| n[k] + a[k] * s + b[k] * t);
+                    let normal = if inward { n.map(|c| -c) } else { n };
+                    vertices.push(Vertex {
+                        position,
+                        normal,
+                        uv: [0.0; 2],
+                        tangent: Vertex::NO_TANGENT,
+                    });
+                }
+                let quad = [0, 1, 2, 0, 2, 3].map(|k| first + k);
+                let quad = if inward {
+                    [quad[0], quad[2], quad[1], quad[3], quad[5], quad[4]]
+                } else {
+                    quad
+                };
+                indices.extend(quad);
+            }
+        }
+        let mut white = crate::scene::Material::plain([1.0; 4]);
+        white.metallic_factor = 0.0;
+        Scene {
+            meshes: vec![Mesh {
+                vertices,
+                indices,
+                material: MaterialId(0),
+            }],
+            materials: vec![white],
+            instances: vec![Instance {
+                mesh: MeshId(0),
+                transform: crate::math::Mat4::IDENTITY,
+            }],
+            images: vec![],
+        }
+    }
+
+    /// 3 x 3 x 3 probes 0.5 apart around the origin.
+    fn small_grid() -> ProbeGrid {
+        ProbeGrid {
+            origin: Vec3::new(-0.5, -0.5, -0.5),
+            spacing: 0.5,
+            counts: [3, 3, 3],
+        }
+    }
+
+    #[test]
+    fn grid_covers_the_box_and_numbers_probes_x_first() {
+        let g = ProbeGrid::over(Vec3::new(-1.5, -0.6, -1.0), Vec3::new(1.5, 0.7, 0.95), 0.1);
+        assert_eq!(g.counts, [31, 14, 21]);
+        assert_eq!(g.len(), 31 * 14 * 21);
+        let last = g.position(g.len() - 1);
+        assert!(last.x >= 1.5 - 1e-4 && last.y >= 0.7 - 1e-4 && last.z >= 0.95 - 1e-4);
+        assert_eq!(g.index(1), [1, 0, 0]);
+        assert_eq!(g.index(31), [0, 1, 0]);
+        assert_eq!(g.index(31 * 14), [0, 0, 1]);
+    }
+
+    #[test]
+    fn a_uniform_sky_without_geometry_gives_every_probe_the_skys_sh9() {
+        let scene = empty_scene();
+        let env = Environment::uniform(1000.0);
+        let world = World::new(&scene, &env, 1.0);
+        let volume = bake(&world, small_grid());
+        assert_eq!(volume.active_count(), 27);
+        for sh in &volume.sh {
+            for (k, (got, want)) in sh.iter().zip(&env.sh).enumerate() {
+                for ch in 0..3 {
+                    // Band 0 of a constant is exact for any even set of rays; the
+                    // other bands of a Fibonacci sphere are near 0.
+                    assert!(
+                        (got[ch] - want[ch]).abs() <= 1e-3 * env.sh[0][0],
+                        "coefficient {k}: {} vs {}",
+                        got[ch],
+                        want[ch]
+                    );
+                }
+            }
+        }
+        // Every texel of the depth moments sees the sky: the clamped distance.
+        let far = MAX_DISTANCE_SPACINGS * 0.5;
+        for m in &volume.depth {
+            assert!((m[0] - far).abs() < 1e-4 && (m[1] - far * far).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn a_closed_box_gives_zero_sky() {
+        // Triangles facing in: the probes inside see their fronts, lit by nothing.
+        let scene = cube(true);
+        let env = Environment::uniform(1000.0);
+        let world = World::new(&scene, &env, 1.0);
+        let volume = bake(&world, small_grid());
+        assert_eq!(volume.active_count(), 27);
+        for sh in &volume.sh {
+            assert!(sh.iter().flatten().all(|&c| c == 0.0), "{sh:?}");
+        }
+    }
+
+    #[test]
+    fn a_probe_inside_a_wall_is_inactive() {
+        // Triangles facing out: from inside every ray hits a back face, as from inside
+        // a solid wall. The same probes with the box turned inside out are active.
+        let env = Environment::uniform(1000.0);
+        let solid = cube(false);
+        let world = World::new(&solid, &env, 1.0);
+        assert_eq!(bake(&world, small_grid()).active_count(), 0);
+    }
+
+    #[test]
+    fn the_bake_is_deterministic() {
+        let scene = cube(true);
+        let env = Environment::uniform(1000.0);
+        let world = World::new(&scene, &env, 1.0);
+        // Probes half inside and half outside, so rays both escape and bounce.
+        let grid = ProbeGrid {
+            origin: Vec3::new(1.0, -1.0, -1.0),
+            spacing: 0.4,
+            counts: [3, 3, 2],
+        };
+        let a = bake(&world, grid);
+        let b = bake(&world, grid);
+        assert_eq!(a.sh, b.sh);
+        assert_eq!(a.depth, b.depth);
+        assert_eq!(a.active, b.active);
+        assert!(a.sh.iter().any(|sh| sh[0][0] > 0.0));
+    }
+
+    #[test]
+    fn octahedral_encode_and_decode_round_trip() {
+        let mut rng = Rng::new(3);
+        for k in 0..2000 {
+            let z = 1.0 - 2.0 * rng.next_f32();
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = TAU * rng.next_f32();
+            let d = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+            let [u, v] = oct_encode(d);
+            assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
+            let back = oct_decode([u, v]);
+            assert!(
+                (back - d).length() < 1e-5,
+                "direction {k}: {d:?} -> {back:?}"
+            );
+        }
+        // The axes and the poles.
+        for d in [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ] {
+            assert!((oct_decode(oct_encode(d)) - d).length() < 1e-6, "{d:?}");
+        }
+    }
+
+    /// A bilinear read of one bordered tile (`n` interior texels) toward `d`, as
+    /// the shader's sampler reads the atlas.
+    fn read_tile(tile: &[[f32; 3]], n: u32, d: Vec3) -> [f32; 3] {
+        let [u, v] = oct_encode(d);
+        let size = (n + 2) as usize;
+        // Texel coordinates in the bordered tile, minus the half texel to centres.
+        let fx = 1.0 + u * n as f32 - 0.5;
+        let fy = 1.0 + v * n as f32 - 0.5;
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let at = |x: usize, y: usize| tile[y * size + x];
+        std::array::from_fn(|c| {
+            let top = at(x0, y0)[c] + (at(x0 + 1, y0)[c] - at(x0, y0)[c]) * tx;
+            let bottom = at(x0, y0 + 1)[c] + (at(x0 + 1, y0 + 1)[c] - at(x0, y0 + 1)[c]) * tx;
+            top + (bottom - top) * ty
+        })
+    }
+
+    #[test]
+    fn atlas_reads_back_the_sh_irradiance() {
+        // A sky lit mostly from one side, with colour: irradiance that changes over
+        // the whole sphere, the hardest case for a small tile.
+        let mut sh = [[0f32; 3]; 9];
+        let light = Vec3::new(0.6, 0.48, -0.64);
+        for (k, b) in environment::sh_basis(light).iter().enumerate() {
+            sh[k] = [b * 4.0, b * 3.0, b * 2.0];
+        }
+        sh[0] = [sh[0][0] + 1.0, sh[0][1] + 1.0, sh[0][2] + 1.0];
+        let volume = ProbeVolume {
+            grid: ProbeGrid {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                spacing: 1.0,
+                counts: [1, 1, 1],
+            },
+            sh: vec![sh],
+            depth: vec![[0.0; 2]; (DEPTH_TEXELS * DEPTH_TEXELS) as usize],
+            active: vec![true],
+        };
+        let tile: Vec<[f32; 3]> = irradiance_atlas(&volume)
+            .iter()
+            .map(|&[r, g, b, _]| [r, g, b])
+            .collect();
+        let peak = volume.irradiance(0, light)[0];
+        let mut rng = Rng::new(5);
+        let (mut worst, mut total) = (0f32, 0f32);
+        let samples = 20_000;
+        for _ in 0..samples {
+            let z = 1.0 - 2.0 * rng.next_f32();
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = TAU * rng.next_f32();
+            let d = Vec3::new(r * phi.cos(), r * phi.sin(), z);
+            let want = volume.irradiance(0, d);
+            let got = read_tile(&tile, IRRADIANCE_TEXELS, d);
+            let error = (got[0] - want[0]).abs() / peak;
+            worst = worst.max(error);
+            total += error;
+        }
+        // A wrong border shows near the tile's edges as errors of 20% and more.
+        let mean = total / samples as f32;
+        assert!(
+            worst < 0.08 && mean < 0.017,
+            "error of the peak: worst {worst}, mean {mean}"
+        );
+    }
+
+    #[test]
+    fn half_floats_round_to_nearest_and_saturate() {
+        for x in [
+            0.0f32,
+            1.0,
+            0.5,
+            2.0,
+            1000.0,
+            65_504.0,
+            6.103_515_6e-5,
+            1e-6,
+            0.1234,
+        ] {
+            let back = crate::capture::f16_to_f32(f32_to_f16(x));
+            assert!((back - x).abs() <= x * 1.0 / 2048.0 + 6e-8, "{x} -> {back}");
+        }
+        assert_eq!(f32_to_f16(1.0), 0x3c00);
+        assert_eq!(f32_to_f16(-2.0), 0xc000);
+        // 1 + 1/2048 lies halfway between two halves: ties go to the even one, 1.
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_f16(1e9), 0x7bff);
+    }
+}

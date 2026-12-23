@@ -1,12 +1,14 @@
 // A shader is a small program that runs on the GPU.
-// This file has six of them:
+// This file has eight of them:
 // - two vertex shaders, which run once per corner (vertex) and say where it goes on
 //   screen: `vs_main` for the main pass and `vs_shadow` for the shadow pass, which
 //   draws the scene as the sun sees it (shadow.rs).
 // - four fragment shaders, which run once per pixel inside a triangle: `fs_depth`
 //   for the depth prepass, which writes no colour, `fs_opaque` for solid materials
 //   and `fs_masked` for materials with holes, which say its colour, and
-//   `fs_shadow_masked`, which cuts the holes in the shadow pass.
+//   `fs_shadow_masked`, which cuts the holes in the shadow pass. Two more,
+//   `fs_probes_debug` and `fs_probes_debug_masked`, stand in for the opaque and
+//   masked ones with `--probes-debug`.
 //
 // Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun, which
 // the shadow map blocks, and the sky (image-based lighting with the split sum:
@@ -81,6 +83,31 @@ var sky_specular: texture_cube<f32>;
 var dfg_table: texture_2d<f32>;
 @group(0) @binding(4)
 var sky_sampler: sampler;
+
+// The irradiance probe volume (probes.rs). Must match `ProbeParams` in probes.rs: 48
+// bytes.
+struct Probes {
+    // Probe (0, 0, 0), and the distance between neighbours, in world units.
+    origin: vec3<f32>,
+    spacing: f32,
+    // Probes along x, y and z.
+    counts: vec3<u32>,
+    // 0: no probes (the SH9 sky), 1: plain trilinear weights, 2: DDGI weights.
+    mode: u32,
+    // 1 / the size in texels of one layer of each atlas.
+    irradiance_texel: vec2<f32>,
+    depth_texel: vec2<f32>,
+};
+@group(0) @binding(5)
+var<uniform> probes: Probes;
+// Per probe an octahedral tile with a one-texel border, layer z holding the probes
+// with grid index z: irradiance / π in nits (rgb) and 1 for an active probe, 0 for
+// one inside a wall (a)...
+@group(0) @binding(6)
+var probe_irradiance_atlas: texture_2d_array<f32>;
+// ...and the mean and mean squared distance to the nearest surfaces (rg).
+@group(0) @binding(7)
+var probe_depth_atlas: texture_2d_array<f32>;
 
 // Group 1 is the material. renderer.rs sets a different group 1 for each material.
 // A texture the material lacks is a 1x1 white one, which leaves the factors as
@@ -261,6 +288,80 @@ fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(e, vec3<f32>(0.0));
 }
 
+// The interior sizes of the probe atlas tiles: `IRRADIANCE_TEXELS` and
+// `DEPTH_TEXELS` in probes.rs.
+const PROBE_IRRADIANCE_TEXELS: f32 = 8.0;
+const PROBE_DEPTH_TEXELS: f32 = 16.0;
+
+// Direction `d` (length 1) on the octahedral map, 0 to 1: a copy of `oct_encode` in
+// probes.rs, which built the atlases.
+fn probe_oct(d: vec3<f32>) -> vec2<f32> {
+    let r = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
+    // 1 for 0 and above (WGSL's `sign(0)` is 0).
+    let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), r >= vec2<f32>(0.0));
+    let folded = (1.0 - abs(r.yx)) * s;
+    return select(r, folded, d.z < 0.0) * 0.5 + 0.5;
+}
+
+// Where direction `d` of the probe in atlas column and row `tile` sits, in texture
+// coordinates of one atlas layer, for tiles of `interior` texels plus a border.
+fn probe_atlas_uv(tile: vec2<i32>, d: vec3<f32>, interior: f32, texel: vec2<f32>) -> vec2<f32> {
+    return (vec2<f32>(tile) * (interior + 2.0) + 1.0 + probe_oct(d) * interior) * texel;
+}
+
+// Irradiance / π in nits at surface point `p` with normal `n`, seen along `v`
+// (toward the camera), from the 8 probes around it. The plain mode blends them by
+// trilinear weights. The DDGI mode (Majercik et al. 2019) first moves the point off
+// the surface, then also weights each probe by how much it faces the point and by
+// a Chebyshev test of its depth moments, so probes behind a wall count (almost)
+// nothing, and skips probes inside walls. As the CPU prototype the phase 3 plan
+// scored, the weight is crushed after the trilinear factor.
+fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let ddgi = probes.mode == 2u;
+    let bias = select(vec3<f32>(0.0), (n * 0.2 + v * 0.8) * (0.3 * probes.spacing), ddgi);
+    let q = p + bias;
+    let g = (q - probes.origin) / probes.spacing;
+    let base = vec3<i32>(floor(g));
+    let t = g - floor(g);
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let corner = vec3<u32>(i, i >> 1u, i >> 2u) & vec3<u32>(1u);
+        let c = base + vec3<i32>(corner);
+        if any(c < vec3<i32>(0)) || any(c >= vec3<i32>(probes.counts)) {
+            continue;
+        }
+        let tri = select(1.0 - t, t, corner == vec3<u32>(1u));
+        var w = tri.x * tri.y * tri.z;
+        let irradiance = textureSampleLevel(probe_irradiance_atlas, sky_sampler,
+            probe_atlas_uv(c.xy, n, PROBE_IRRADIANCE_TEXELS, probes.irradiance_texel), c.z, 0.0);
+        if ddgi {
+            let probe_position = probes.origin + vec3<f32>(c) * probes.spacing;
+            let facing = (dot(normalize(probe_position - p), n) + 1.0) * 0.5;
+            var visibility = facing * facing + 0.2;
+            let to_point = q - probe_position;
+            let r = length(to_point);
+            let moments = textureSampleLevel(probe_depth_atlas, sky_sampler,
+                probe_atlas_uv(c.xy, to_point / max(r, 1e-6), PROBE_DEPTH_TEXELS, probes.depth_texel),
+                c.z, 0.0).rg;
+            if r > moments.x {
+                let variance = abs(moments.y - moments.x * moments.x);
+                let excess = r - moments.x;
+                let chebyshev = variance / (variance + excess * excess);
+                visibility *= max(chebyshev * chebyshev * chebyshev, 0.05);
+            }
+            w *= max(visibility, 1e-6);
+            if w < 0.2 {
+                w *= w * w / 0.04;
+            }
+            w *= irradiance.a;
+        }
+        sum += irradiance.rgb * w;
+        weight_sum += w;
+    }
+    return select(vec3<f32>(0.0), sum / weight_sum, weight_sum > 0.0);
+}
+
 // The colour of a surface point, lit by the sun and the sky. `front_facing` is false
 // on the back of a double-sided material, whose normal is then reversed.
 fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
@@ -364,4 +465,41 @@ fn fs_masked(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @lo
         discard;
     }
     return shade(in, color.rgb, front_facing);
+}
+
+// `--probes-debug`: a surface's diffuse sky and bounce light only, the term the
+// probes will light: (1 - metallic) (1 - specular albedo) base times irradiance / π,
+// from the probes, or from the SH9 sky with `--probes off`. Without occlusion
+// textures, as the path-traced reference components it is scored against.
+fn probes_debug(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
+    var n = shading_normal(in);
+    if !front_facing {
+        n = -n;
+    }
+    let mr = textureSample(metallic_roughness_texture, material_sampler, in.uv);
+    let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
+    let roughness = clamp(material.roughness * mr.g, 0.0, 1.0);
+    let v = normalize(frame.camera_position - in.world_position);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let dfg = textureSampleLevel(dfg_table, sky_sampler, vec2<f32>(n_dot_v, roughness), 0.0).rg;
+    let spec_dielectric = mix(dfg.x, dfg.y, 0.04);
+    var irradiance = sky_irradiance(n);
+    if probes.mode != 0u {
+        irradiance = probe_irradiance(in.world_position, n, v) * frame.exposure;
+    }
+    return vec4<f32>((1.0 - metallic) * (1.0 - spec_dielectric) * base * irradiance, 1.0);
+}
+
+@fragment
+fn fs_probes_debug(in: VertexOutput) -> @location(0) vec4<f32> {
+    return probes_debug(in, base_color(in).rgb, true);
+}
+
+@fragment
+fn fs_probes_debug_masked(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let color = base_color(in);
+    if color.a < material.alpha_cutoff {
+        discard;
+    }
+    return probes_debug(in, color.rgb, front_facing);
 }
