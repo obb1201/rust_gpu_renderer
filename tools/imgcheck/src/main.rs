@@ -20,6 +20,8 @@
 //! `Hdr`). `imgcheck tonemap <in.hdr> <out.png> [--exposure EV]` tone maps one as the
 //! renderer's AgX pass does, with the CPU copy in `src/tonemap.rs`.
 //! `imgcheck down <in.hdr> <out.hdr> N` averages each N x N block into one pixel.
+//! `imgcheck add <out.hdr> <a.hdr> <b.hdr>...` adds images of the same size pixel by
+//! pixel, for example light components of a reference render.
 //! `imgcheck autoev <in.hdr>` prints the luminance's log average and the exposure
 //! compensation that moves it to mid grey.
 //!
@@ -40,7 +42,7 @@ mod brdf {
     pub const DEFAULT_EV100: f32 = 15.0;
 }
 
-const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png|hdr> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>] | imgcheck tonemap <in.hdr> <out.png> [--exposure EV] | imgcheck down <in.hdr> <out.hdr> N | imgcheck autoev <in.hdr>";
+const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png|hdr> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>] | imgcheck tonemap <in.hdr> <out.png> [--exposure EV] | imgcheck down <in.hdr> <out.hdr> N | imgcheck autoev <in.hdr> | imgcheck add <out.hdr> <a.hdr> <b.hdr>...";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -58,6 +60,10 @@ enum Command {
         factor: u32,
     },
     AutoEv(PathBuf),
+    Add {
+        output: PathBuf,
+        inputs: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,6 +153,15 @@ fn main() -> ExitCode {
             let (log_average, ev) = autoev(&hdr);
             format!("{{\"logAverage\": {log_average:.6e}, \"ev\": {ev:.4}}}")
         }),
+        Command::Add { output, inputs } => inputs
+            .iter()
+            .map(|path| read_hdr(path))
+            .collect::<Result<Vec<Hdr>, String>>()
+            .and_then(|images| add(&images))
+            .and_then(|sum| {
+                write_hdr(output, &sum)?;
+                Ok(format!("{{\"saved\": \"{}\"}}", json_path(output)))
+            }),
     };
     match line {
         Ok(line) => {
@@ -195,7 +210,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             });
         }
         ("autoev", [input]) => return Ok(Command::AutoEv(input.into())),
-        ("tonemap" | "down" | "autoev", _) => {
+        ("add", [output, first, rest @ ..]) => {
+            return Ok(Command::Add {
+                output: output.into(),
+                inputs: std::iter::once(first)
+                    .chain(rest)
+                    .map(PathBuf::from)
+                    .collect(),
+            });
+        }
+        ("tonemap" | "down" | "autoev" | "add", _) => {
             return Err(format!("wrong arguments for '{command}'"));
         }
         _ => {}
@@ -653,6 +677,30 @@ fn tonemap(hdr: &Hdr, exposure_ev: f32) -> RgbImage {
     })
 }
 
+/// The pixel by pixel sum of `images`, which must all have one size.
+fn add(images: &[Hdr]) -> Result<Hdr, String> {
+    let (first, rest) = images.split_first().ok_or("no images to add")?;
+    let mut sum = Hdr {
+        width: first.width,
+        height: first.height,
+        pixels: first.pixels.clone(),
+    };
+    for image in rest {
+        if (image.width, image.height) != (sum.width, sum.height) {
+            return Err(format!(
+                "sizes differ: {}x{} and {}x{}",
+                sum.width, sum.height, image.width, image.height
+            ));
+        }
+        for (s, p) in sum.pixels.iter_mut().zip(&image.pixels) {
+            for (a, b) in s.iter_mut().zip(p) {
+                *a += b;
+            }
+        }
+    }
+    Ok(sum)
+}
+
 /// Each `factor` x `factor` block of pixels averaged into one.
 fn down(hdr: &Hdr, factor: u32) -> Result<Hdr, String> {
     if factor == 0 || !hdr.width.is_multiple_of(factor) || !hdr.height.is_multiple_of(factor) {
@@ -930,6 +978,25 @@ mod tests {
         );
         assert_eq!(down(&image, 1).unwrap(), image);
         assert!(down(&image, 3).is_err());
+    }
+
+    #[test]
+    fn add_sums_images_of_one_size() {
+        let parse =
+            |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let a = hdr(2, 1, |x, _| x as f32);
+        let b = hdr(2, 1, |_, _| 0.5);
+        let sum = add(&[a, b]).unwrap();
+        assert_eq!(sum.pixels, vec![[0.5, 0.5, 0.5, 2.0], [1.5, 1.5, 1.5, 2.0]]);
+        assert!(add(&[hdr(2, 1, |_, _| 0.0), hdr(1, 2, |_, _| 0.0)]).is_err());
+        assert_eq!(
+            parse(&["add", "s.hdr", "a.hdr", "b.hdr"]),
+            Ok(Command::Add {
+                output: "s.hdr".into(),
+                inputs: vec!["a.hdr".into(), "b.hdr".into()],
+            })
+        );
+        assert!(parse(&["add", "s.hdr"]).is_err());
     }
 
     #[test]
