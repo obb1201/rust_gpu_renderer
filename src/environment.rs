@@ -310,7 +310,7 @@ fn calibrate(found: &PhotoSun, rotation: f32, sun_lux: f32) -> (Sun, f32) {
 /// The real spherical harmonics of bands 0 to 2 at direction `d` (length 1). The
 /// shader's `sky_irradiance` uses the same order, with the constants folded into the
 /// coefficients by `irradiance_coefficients`.
-fn sh_basis(d: Vec3) -> [f32; 9] {
+pub fn sh_basis(d: Vec3) -> [f32; 9] {
     [
         0.282_095,
         0.488_603 * d.y,
@@ -388,9 +388,8 @@ pub fn irradiance_coefficients(sh: &Sh9) -> Sh9 {
 }
 
 /// A copy of `sky_irradiance` in shader.wgsl: irradiance / π at normal `n`, from
-/// `irradiance_coefficients`.
-#[cfg(test)]
-fn eval_irradiance(c: &Sh9, n: Vec3) -> [f32; 3] {
+/// `irradiance_coefficients`. The probe bake (probes.rs) evaluates its probes with it.
+pub fn eval_irradiance(c: &Sh9, n: Vec3) -> [f32; 3] {
     let terms = [
         1.0,
         n.y,

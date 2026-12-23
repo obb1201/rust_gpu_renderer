@@ -96,10 +96,10 @@ fn basis(n: Vec3) -> (Vec3, Vec3) {
 }
 
 /// PCG32 (O'Neill 2014): a small, fast random number generator.
-struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    fn new(seed: u64) -> Rng {
+    pub fn new(seed: u64) -> Rng {
         let mut r = Rng(seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407));
@@ -119,7 +119,7 @@ impl Rng {
     }
 
     /// A float in [0, 1).
-    fn next_f32(&mut self) -> f32 {
+    pub fn next_f32(&mut self) -> f32 {
         (self.next_u32() >> 8) as f32 * (1.0 / 16_777_216.0)
     }
 }
@@ -339,6 +339,11 @@ impl Bvh {
         tmax: f32,
         accept: &mut impl FnMut(&Hit) -> bool,
     ) -> Option<Hit> {
+        // A scene without triangles has one empty leaf, which the loop below would
+        // take for an inner node.
+        if self.tris.is_empty() {
+            return None;
+        }
         let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let mut best: Option<Hit> = None;
         let mut tbest = tmax;
@@ -411,6 +416,9 @@ impl Bvh {
         tmax: f32,
         accept: &mut impl FnMut(&Hit) -> bool,
     ) -> bool {
+        if self.tris.is_empty() {
+            return false;
+        }
         let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
         let mut stack = [0u32; 64];
         let mut sp = 1usize;
@@ -774,6 +782,11 @@ struct Sky {
     pixel_chance: Vec<f32>,
     /// The solid angle of one pixel in each row.
     row_solid_angle: Vec<f32>,
+    /// The photo averaged over blocks of about 5.6 degrees (`BLURRED_WIDTH` x
+    /// `BLURRED_HEIGHT` pixels), for probe rays.
+    blurred: Vec<Vec3>,
+    blurred_width: usize,
+    blurred_height: usize,
 }
 
 impl Sky {
@@ -815,6 +828,13 @@ impl Sky {
             rows_so_far += row_total;
             marginal[y] = (rows_so_far / total) as f32;
         }
+        let (blurred_width, blurred_height) = (w.min(BLURRED_WIDTH), h.min(BLURRED_HEIGHT));
+        let blurred = blur(
+            &radiance,
+            (w, h),
+            &row_solid_angle,
+            (blurred_width, blurred_height),
+        );
         let (rotation_sin, rotation_cos) = env.rotation.to_radians().sin_cos();
         Sky {
             width: w,
@@ -826,6 +846,9 @@ impl Sky {
             conditional,
             pixel_chance: weights.iter().map(|&wt| (wt / total) as f32).collect(),
             row_solid_angle,
+            blurred,
+            blurred_width,
+            blurred_height,
         }
     }
 
@@ -853,6 +876,29 @@ impl Sky {
     /// The radiance along `d`, from the pixel it falls in: what the pdf describes.
     fn radiance(&self, d: Vec3) -> Vec3 {
         self.radiance[self.pixel(d)]
+    }
+
+    /// The radiance along `d` from the blurred photo, read bilinearly: what one of
+    /// a probe's `probes::RAYS` rays stands for, a cone of about 0.05 sr. A ray that
+    /// read single pixels would now and then hit the bright ring around the cut-out
+    /// sun (up to 2.8e7 nits) and make its probe ten times too bright.
+    fn radiance_blurred(&self, d: Vec3) -> Vec3 {
+        let (fx, fy) = self.photo_coords(d);
+        let fx = fx * self.blurred_width as f32 / self.width as f32 - 0.5;
+        let fy = fy * self.blurred_height as f32 / self.height as f32 - 0.5;
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let at = |x: i64, y: i64| {
+            let x = x.rem_euclid(self.blurred_width as i64) as usize;
+            let y = y.clamp(0, self.blurred_height as i64 - 1) as usize;
+            self.blurred[y * self.blurred_width + x]
+        };
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        lerp(
+            lerp(at(x0, y0), at(x0 + 1, y0), tx),
+            lerp(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx),
+            ty,
+        )
     }
 
     /// The radiance along `d`, read bilinearly, for what the camera sees directly.
@@ -904,6 +950,37 @@ impl Sky {
     }
 }
 
+/// The size of the blurred sky probe rays read: 5.6 degree pixels, about the width
+/// of one ray's share of the sphere.
+const BLURRED_WIDTH: usize = 64;
+const BLURRED_HEIGHT: usize = 32;
+
+/// `radiance` (`width` x `height`, rows of `row_solid_angle` each) averaged over
+/// blocks into `blurred_width` x `blurred_height` pixels, each pixel weighted by its
+/// solid angle.
+fn blur(
+    radiance: &[Vec3],
+    (width, height): (usize, usize),
+    row_solid_angle: &[f32],
+    (blurred_width, blurred_height): (usize, usize),
+) -> Vec<Vec3> {
+    let block = |i: usize, n: usize, of: usize| i * n / of..(i + 1) * n / of;
+    let mut out = Vec::with_capacity(blurred_width * blurred_height);
+    for by in 0..blurred_height {
+        for bx in 0..blurred_width {
+            let (mut sum, mut total) = (ZERO, 0f32);
+            for y in block(by, height, blurred_height) {
+                for x in block(bx, width, blurred_width) {
+                    sum += radiance[y * width + x] * row_solid_angle[y];
+                    total += row_solid_angle[y];
+                }
+            }
+            out.push(sum / total);
+        }
+    }
+    out
+}
+
 /// The sun, pre-exposed.
 struct SunLight {
     direction: Vec3,
@@ -937,6 +1014,18 @@ pub struct Render {
     /// it differs from a `--capture` only by integration (texture filtering, SH9,
     /// split sum, the shadow map).
     pub emul: Vec<Vec3>,
+}
+
+/// What a probe ray finds (`World::probe_ray`).
+pub struct ProbeSample {
+    /// The light arriving along the ray: the sky where it escapes, else what leaves
+    /// the surface it hits.
+    pub radiance: Vec3,
+    /// How far the ray went: infinity where it escapes.
+    pub distance: f32,
+    /// It hit the back of a solid (not masked) triangle, as a ray from inside a wall
+    /// does.
+    pub back_face: bool,
 }
 
 /// The scene ready for tracing: its triangles in a BVH, its materials, the sky and
@@ -1221,6 +1310,28 @@ impl<'a> World<'a> {
                 }
                 throughput = throughput / q;
             }
+        }
+    }
+
+    /// The light that reaches `origin` from direction `d` (length 1), for the probe
+    /// bake (probes.rs): the blurred sky without the sun where the ray escapes (the
+    /// shader adds the sun itself), else a path of up to `MAX_DEPTH` surfaces from the
+    /// hit.
+    pub fn probe_ray(&self, origin: Vec3, d: Vec3, rng: &mut Rng) -> ProbeSample {
+        let Some(hit) = self.trace(origin, d, 0.0, false) else {
+            return ProbeSample {
+                radiance: self.sky.radiance_blurred(d),
+                distance: f32::INFINITY,
+                back_face: false,
+            };
+        };
+        let material = &self.scene.materials[self.attrs[hit.tri as usize].material as usize];
+        let radiance = self.path(self.surface(origin, d, &hit), rng);
+        ProbeSample {
+            // A rare NaN (a degenerate triangle) would spoil the probe.
+            radiance: if is_finite(radiance) { radiance } else { ZERO },
+            distance: hit.t,
+            back_face: !hit.front && material.alpha == AlphaMode::Opaque,
         }
     }
 
@@ -1525,6 +1636,32 @@ mod tests {
             .filter(|_| sky.pixel(sky.sample(&mut rng).0) == hot)
             .count();
         assert!(on_hot >= 9_900, "{on_hot} of 10000");
+    }
+
+    // Probe rays read the blurred sky: it must keep the photo's power (each block's
+    // mean times the block's solid angle) and leave a constant sky as it is.
+    #[test]
+    fn the_blurred_sky_keeps_the_power_of_each_block() {
+        let (w, h) = (8, 4);
+        let rows = [0.1, 0.3, 0.3, 0.1];
+        let mut radiance = vec![splat(1.0); w * h];
+        let out = blur(&radiance, (w, h), &rows, (2, 2));
+        assert!(out.iter().all(|&c| (c - splat(1.0)).length() < 1e-6));
+
+        radiance[w + 5] = splat(1000.0);
+        let out = blur(&radiance, (w, h), &rows, (2, 2));
+        let power =
+            |pixels: &[Vec3], x: std::ops::Range<usize>, y: std::ops::Range<usize>| -> f32 {
+                y.flat_map(|y| x.clone().map(move |x| (x, y)))
+                    .map(|(x, y)| pixels[y * w + x].x * rows[y])
+                    .sum()
+            };
+        // The hot pixel's block (x 4 to 7, y 0 and 1) has 4 pixels in each row.
+        let block_solid_angle = 4.0 * (rows[0] + rows[1]);
+        let want = power(&radiance, 4..8, 0..2);
+        assert!((out[1].x * block_solid_angle - want).abs() < 1e-3 * want);
+        assert!((out[0] - splat(1.0)).length() < 1e-6);
+        assert!((out[2] - splat(1.0)).length() < 1e-6);
     }
 
     /// The reflected share of uniform white light, by sampling the surface's lobes:
