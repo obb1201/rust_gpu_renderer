@@ -4,11 +4,11 @@ Goal: close the largest measured gap between our Sponza and a path-traced ground
 
 This file plans phase 3 of [the engine plan](engine-plan.md). It uses the format of [phase 2](phase-2-plan.md). Every number in it was measured on 2026-12-23 on this machine (RTX 3090, driver 617.24, wgpu 30.0.1, Ryzen 7 5800 with 16 threads), unless it is marked as an estimate.
 
-**The measurements say the roadmap's phase 3 is the wrong next step.** The roadmap's phase 3 is cascaded shadow maps plus clustered shading for hundreds of lights. Against a path-traced reference, better sun shadows remove at most 0.008 mean FLIP. Local lights remove nothing, because Sponza has none. Missing global illumination costs 0.47 at the golden pose. So this plan proposes a different phase 3: a probe volume for sky light and bounced light, plus automatic exposure. This is a proposal waiting for the operator, see [Open questions for the operator](#open-questions-for-the-operator). Nothing is dropped from the roadmap. Shadows and many lights move later, with the numbers below.
+**The measurements say the roadmap's phase 3 is the wrong next step.** The roadmap's phase 3 is cascaded shadow maps plus clustered shading for hundreds of lights. Against a path-traced reference, better sun shadows remove at most 0.008 mean FLIP. Local lights remove nothing, because Sponza has none. Missing global illumination costs 0.47 at the golden pose. So this plan makes phase 3 a probe volume for sky light and bounced light, plus automatic exposure. The operator accepted this on 2026-12-23, see [Operator decisions](#operator-decisions-2026-12-23). Nothing is dropped from the roadmap. Shadows and many lights move later, with the numbers below.
 
 ## What changes
 
-At the end of phase 3, if the operator accepts the reorder:
+At the end of phase 3:
 
 - An irradiance probe volume replaces the unoccluded SH9 sky light. It is baked on the CPU when the scene loads, with a path tracer over the scene's triangles. Each probe holds sky light with its visibility and light bounced from sunlit and skylit surfaces, over several bounces. The arcades stop glowing with sky light they cannot see. Shaded areas get warm light bounced from the sunlit floor.
 - Sky reflections are scaled by how much light the probes see compared with the open sky, so reflections under the arcades darken too.
@@ -302,17 +302,23 @@ Why: after 3.2 the interior is 3 to 8 EV darker at EV100 15 (table above). UE5's
 
 ## Later work these numbers move
 
-Each line below is waiting for the operator (question 1).
+The operator accepted these moves on 2026-12-23 (decision 1).
 
 - **Phase 4 keeps** TAA (needed for motion and to denoise GTAO and PCSS; still-image gain 0.015 to 0.032; prototype 0.19 to 0.21 ms), GTAO on top of probes (gain 0.01 to 0.05; 0.4 to 1.1 ms), bloom and SSR. Auto exposure moves to 3.3.
 - **Cascaded shadows and PCSS** move after phase 4 as a polish item: at most 0.008 removed, for 0.19 to 0.53 ms.
 - **Clustered shading for many lights** waits for a scene with lights (question 4).
 
-## Operator decisions
+## Operator decisions (2026-12-23)
 
-None yet. See the next section.
+The operator answered the five questions below and picked the recommended option each time.
 
-## Open questions for the operator
+1. **Roadmap: GI first.** Phase 3 is the probe volume and automatic exposure. Cascaded shadows and PCSS move after phase 4. Many lights wait for a scene with lights.
+2. **Baked at load now, live updates later.** The probes are baked when the scene loads, on both backends. The probe layout stays the one DDGI updates, so live updates can be added when a moving sun or moving objects are wanted.
+3. **Auto exposure in phase 3** (PR 3.3), as in UE5's default look.
+4. **Many lights wait** for a scene with authored lights.
+5. **Load time: up to 2.5 s more** before the first frame. If that feels slow in the window, a later change shows the scene with SH9 lighting first and swaps in the probes when the bake finishes.
+
+## Open questions for the operator (answered)
 
 1. **Reorder the roadmap?**
    - Options:
