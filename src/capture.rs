@@ -294,11 +294,14 @@ pub fn reference(
 /// Each frame waits for the GPU to finish before the next one starts. That is slower
 /// than a real app, but it means every frame's timestamps can be read at once, and the
 /// CPU time covers the whole frame, from `draw` until the GPU is done.
+///
+/// With `heater`, a `Heater` dispatch runs after each frame is done and timed, so the
+/// GPU holds its clock between frames even while other programs load the CPU.
 pub fn bench(
     scene: &Scene,
     frames: u32,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    heater: bool,
     camera: &Camera,
     tone: Tone,
     env: &Environment,
@@ -309,6 +312,14 @@ pub fn bench(
         gpu_label,
         ..
     } = open_offscreen(scene, width, height, tone, env)?;
+    let heater = heater.then(|| Heater::new(&renderer.device));
+    let wait = |renderer: &Renderer| {
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|e| format!("waiting for the GPU failed: {e}"))
+    };
 
     let mut cpu_ms = Vec::with_capacity(frames as usize);
     let mut gpu_times: Vec<GpuFrameTimes> = Vec::with_capacity(frames as usize);
@@ -316,12 +327,13 @@ pub fn bench(
         let start = Instant::now();
         renderer.draw(&view, camera);
         // Block until the GPU has finished this frame, and the timestamp buffer is mapped.
-        renderer
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| format!("waiting for the GPU failed: {e}"))?;
+        wait(&renderer)?;
         let cpu = start.elapsed().as_secs_f64() * 1000.0;
         let gpu = renderer.gpu_times();
+        if let Some(heater) = &heater {
+            heater.run(&renderer.device, &renderer.queue);
+            wait(&renderer)?;
+        }
 
         if i < WARM_UP_FRAMES {
             continue;
@@ -357,6 +369,78 @@ fn stats_text(samples: &[f64]) -> Result<String, String> {
         "median {:.4} p95 {:.4} max {:.4}",
         s.median, s.p95, s.max
     ))
+}
+
+/// How many times each heater thread runs its 4 multiply-adds. 20,000 keeps the RTX
+/// 3090 busy for about 1 ms per frame, which held its clock in the phase 3 prototype.
+const HEATER_ITERATIONS: u32 = 20_000;
+const HEATER_WORKGROUPS: u32 = 4096;
+
+/// A compute pass that only does arithmetic, run between bench frames and outside
+/// every timed pass. Without it the GPU drops to idle clocks between frames when
+/// the CPU is busy with other work, and the same exe read anything from 0.49 to
+/// 7.65 ms per frame in the phase 3 prototype.
+struct Heater {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+}
+
+impl Heater {
+    fn new(device: &wgpu::Device) -> Heater {
+        // The write that can't happen keeps the compiler from removing the loop.
+        let source = format!(
+            "@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
+             @compute @workgroup_size(64)
+             fn heat(@builtin(global_invocation_id) id: vec3<u32>) {{
+                 var a = f32(buf[0] & 1u) + f32(id.x) * 1e-7;
+                 var b = a + 0.5; var c = a + 0.25; var d = a + 0.125;
+                 for (var i = 0u; i < {HEATER_ITERATIONS}u; i++) {{
+                     a = fma(a, 0.9999, 0.0001); b = fma(b, 0.9999, 0.0001);
+                     c = fma(c, 0.9999, 0.0001); d = fma(d, 0.9999, 0.0001);
+                 }}
+                 if a + b + c + d == 12345.0 {{ buf[1] = id.x; }}
+             }}"
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("heater"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("heater"),
+            layout: None,
+            module: &module,
+            entry_point: Some("heat"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("heater"),
+            size: 256,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("heater"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            }],
+        });
+        println!("Bench heater: {HEATER_ITERATIONS} iterations after each frame");
+        Heater { pipeline, group }
+    }
+
+    fn run(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(HEATER_WORKGROUPS, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+    }
 }
 
 #[cfg(test)]

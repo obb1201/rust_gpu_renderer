@@ -34,7 +34,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -133,6 +133,8 @@ enum Mode {
         frames: u32,
         width: u32,
         height: u32,
+        /// Run the GPU heater after each frame (`--no-heater` turns it off).
+        heater: bool,
     },
 }
 
@@ -147,6 +149,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut spp: Option<u32> = None;
     let mut size: Option<(u32, u32)> = None;
     let mut frames: Option<u32> = None;
+    let mut no_heater = false;
     let mut grid: Option<u32> = None;
     let mut camera = Camera::default_view();
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
@@ -163,6 +166,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .filter(|v| !v.starts_with("--"))
                 .ok_or(format!("{flag} needs a value"))
         };
+        if flag == "--no-heater" {
+            no_heater = true;
+            continue;
+        }
         match flag.as_str() {
             "--capture" => png = Some(PathBuf::from(value()?)),
             "--capture-hdr" => hdr = Some(parse_path_with(value()?, "--capture-hdr", "hdr")?),
@@ -188,6 +195,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if spp.is_some() && reference.is_none() {
         return Err("--spp only works with --reference".to_string());
     }
+    if no_heater && frames.is_none() {
+        return Err("--no-heater only works with --bench".to_string());
+    }
     let capture = png.is_some() || hdr.is_some();
     let modes = [capture, frames.is_some(), reference.is_some()];
     if modes.iter().filter(|&&on| on).count() > 1 {
@@ -208,6 +218,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             frames,
             width,
             height,
+            heater: !no_heater,
         }
     } else if let Some(out) = reference {
         Mode::Reference {
@@ -783,12 +794,12 @@ fn run_bench(
     scene: &Scene,
     env: &Environment,
     frames: u32,
-    width: u32,
-    height: u32,
+    (width, height): (u32, u32),
+    heater: bool,
     camera: &Camera,
     tone: Tone,
 ) {
-    if let Err(e) = capture::bench(scene, frames, width, height, camera, tone, env) {
+    if let Err(e) = capture::bench(scene, frames, (width, height), heater, camera, tone, env) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -856,7 +867,8 @@ fn main() {
             frames,
             width,
             height,
-        } => run_bench(&scene, &env, frames, width, height, &camera, tone),
+            heater,
+        } => run_bench(&scene, &env, frames, (width, height), heater, &camera, tone),
     }
 }
 
@@ -956,6 +968,7 @@ mod tests {
                     frames: 10,
                     width: 800,
                     height: 600,
+                    heater: true,
                 },
                 grid: Some(32),
                 camera: Camera::default_view(),
@@ -1031,6 +1044,7 @@ mod tests {
                 frames: 600,
                 width: 800,
                 height: 600,
+                heater: true,
             })
         );
     }
@@ -1043,8 +1057,25 @@ mod tests {
                 frames: 10,
                 width: 2560,
                 height: 1440,
+                heater: true,
             })
         );
+    }
+
+    #[test]
+    fn no_heater_turns_the_bench_heater_off() {
+        assert_eq!(
+            parse(&["--no-heater", "--bench", "10"]),
+            Ok(Mode::Bench {
+                frames: 10,
+                width: 800,
+                height: 600,
+                heater: false,
+            })
+        );
+        assert!(parse(&["--no-heater"]).is_err());
+        assert!(parse(&["--capture", "a.png", "--no-heater"]).is_err());
+        assert!(parse(&["--reference", "r.png", "--no-heater"]).is_err());
     }
 
     #[test]
