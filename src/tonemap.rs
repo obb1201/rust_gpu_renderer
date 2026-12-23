@@ -66,6 +66,84 @@ impl ToneCurve {
             ToneCurve::AgX => 3,
         }
     }
+
+    /// The curve on the CPU, a copy of `tonemap.wgsl` (keep the two in step): linear
+    /// HDR colour in, linear colour from 0 to 1 out. `--reference` tone maps with it,
+    /// and `imgcheck tonemap` includes this file.
+    #[allow(clippy::excessive_precision)]
+    pub fn apply(self, c: [f32; 3]) -> [f32; 3] {
+        match self {
+            ToneCurve::None => c.map(|x| x.clamp(0.0, 1.0)),
+            ToneCurve::Reinhard => c.map(|x| x / (1.0 + x)),
+            ToneCurve::AcesFitted => {
+                let v = mat3_mul(ACES_INPUT, c).map(|x| {
+                    let a = x * (x + 0.0245786) - 0.000090537;
+                    let b = x * (0.983729 * x + 0.4329510) + 0.238081;
+                    a / b
+                });
+                mat3_mul(ACES_OUTPUT, v).map(|x| x.clamp(0.0, 1.0))
+            }
+            ToneCurve::AgX => {
+                let v = mat3_mul(AGX_INSET, c).map(|x| {
+                    let x = (x.max(1e-10).log2().clamp(AGX_MIN_EV, AGX_MAX_EV) - AGX_MIN_EV)
+                        / (AGX_MAX_EV - AGX_MIN_EV);
+                    let x2 = x * x;
+                    let x4 = x2 * x2;
+                    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
+                        + 0.4298 * x2
+                        + 0.1191 * x
+                        - 0.00232
+                });
+                mat3_mul(AGX_OUTSET, v).map(|x| x.max(0.0).powf(2.2))
+            }
+        }
+    }
+}
+
+// The matrices of tonemap.wgsl, column by column as WGSL's `mat3x3` takes them,
+// with all the digits the shader has.
+#[allow(clippy::excessive_precision)]
+const ACES_INPUT: [[f32; 3]; 3] = [
+    [0.59719, 0.07600, 0.02840],
+    [0.35458, 0.90834, 0.13383],
+    [0.04823, 0.01566, 0.83777],
+];
+#[allow(clippy::excessive_precision)]
+const ACES_OUTPUT: [[f32; 3]; 3] = [
+    [1.60475, -0.10208, -0.00327],
+    [-0.53108, 1.10813, -0.07276],
+    [-0.07367, -0.00605, 1.07602],
+];
+#[allow(clippy::excessive_precision)]
+const AGX_INSET: [[f32; 3]; 3] = [
+    [0.842479062253094, 0.0423282422610123, 0.0423756549057051],
+    [0.0784335999999992, 0.878468636469772, 0.0784336],
+    [0.0792237451477643, 0.0791661274605434, 0.879142973793104],
+];
+#[allow(clippy::excessive_precision)]
+const AGX_OUTSET: [[f32; 3]; 3] = [
+    [1.19687900512017, -0.0528968517574562, -0.0529716355144438],
+    [-0.0980208811401368, 1.15190312990417, -0.0980434501171241],
+    [-0.0990297440797205, -0.0989611768448433, 1.15107367264116],
+];
+const AGX_MIN_EV: f32 = -12.47393;
+const AGX_MAX_EV: f32 = 4.026069;
+
+/// `m * v` for a matrix stored as columns, as WGSL multiplies.
+fn mat3_mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|row| m[0][row] * v[0] + m[1][row] * v[1] + m[2][row] * v[2])
+}
+
+/// A linear value from 0 to 1 as an 8-bit sRGB code, as an `Rgba8UnormSrgb`
+/// texture stores it.
+pub fn srgb_encode(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
 }
 
 /// How bright the image is and which curve maps it to the screen. `Copy` because it
@@ -82,6 +160,15 @@ pub struct Tone {
     /// mapping pass. Each +1 doubles the light before the curve, each -1 halves it.
     /// 0 leaves it as it is.
     pub exposure_ev: f32,
+}
+
+impl Tone {
+    /// What the tone mapping pass makes of a pre-exposed HDR colour: the
+    /// compensation, then the curve. Linear, from 0 to 1.
+    pub fn map(&self, c: [f32; 3]) -> [f32; 3] {
+        let k = self.exposure_ev.exp2();
+        self.curve.apply(c.map(|x| x * k))
+    }
 }
 
 impl Default for Tone {
@@ -142,6 +229,51 @@ mod tests {
         assert_eq!(tone.curve, ToneCurve::AgX);
         assert_eq!(tone.ev100, 15.0);
         assert_eq!(tone.exposure_ev, 0.0);
+    }
+
+    #[test]
+    fn cpu_curves_give_the_known_values() {
+        assert_eq!(ToneCurve::None.apply([-1.0, 0.25, 3.0]), [0.0, 0.25, 1.0]);
+        assert_eq!(ToneCurve::Reinhard.apply([1.0, 0.0, 3.0]), [0.5, 0.0, 0.75]);
+        // ACES and AgX map black near black, grey to mid grey and very bright to
+        // (nearly) white, and every result stays in 0..1.
+        for curve in [ToneCurve::AcesFitted, ToneCurve::AgX] {
+            let black = curve.apply([0.0; 3]);
+            let grey = curve.apply([0.18; 3]);
+            let bright = curve.apply([1000.0; 3]);
+            assert!(
+                black.iter().all(|&x| (0.0..0.01).contains(&x)),
+                "{curve:?} {black:?}"
+            );
+            assert!(
+                grey.iter().all(|&x| (0.1..0.3).contains(&x)),
+                "{curve:?} {grey:?}"
+            );
+            assert!(
+                bright.iter().all(|&x| (0.9..=1.0).contains(&x)),
+                "{curve:?} {bright:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exposure_doubles_the_light_before_the_curve() {
+        let tone = Tone {
+            curve: ToneCurve::None,
+            exposure_ev: 1.0,
+            ..Tone::default()
+        };
+        assert_eq!(tone.map([0.25, 0.5, 0.75]), [0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn srgb_encode_matches_the_srgb_curve() {
+        assert_eq!(srgb_encode(0.0), 0);
+        assert_eq!(srgb_encode(1.0), 255);
+        assert_eq!(srgb_encode(2.0), 255);
+        // Linear 0.5 is sRGB 0.7354, code 187.5 rounded.
+        assert_eq!(srgb_encode(0.5), 188);
+        assert_eq!(srgb_encode(0.002), 7);
     }
 
     #[test]

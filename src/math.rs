@@ -9,7 +9,7 @@
 //!   (OpenGL uses -1 to 1, so OpenGL formulas from tutorials are slightly different.)
 //! - Column-major: a matrix is stored as 4 columns. WGSL's `mat4x4<f32>` reads it the same way.
 
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
 /// A 3D vector (a point or a direction).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +91,38 @@ impl Mul<f32> for Vec3 {
 
     fn mul(self, s: f32) -> Vec3 {
         Vec3::new(self.x * s, self.y * s, self.z * s)
+    }
+}
+
+// `a * b` for two vectors multiplies each part by its partner. The path tracer uses
+// it for colours: light times a surface's reflectance, channel by channel.
+impl Mul for Vec3 {
+    type Output = Vec3;
+
+    fn mul(self, other: Vec3) -> Vec3 {
+        Vec3::new(self.x * other.x, self.y * other.y, self.z * other.z)
+    }
+}
+
+impl Div<f32> for Vec3 {
+    type Output = Vec3;
+
+    fn div(self, s: f32) -> Vec3 {
+        self * (1.0 / s)
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Vec3;
+
+    fn neg(self) -> Vec3 {
+        Vec3::new(-self.x, -self.y, -self.z)
+    }
+}
+
+impl AddAssign for Vec3 {
+    fn add_assign(&mut self, other: Vec3) {
+        *self = *self + other;
     }
 }
 
@@ -234,6 +266,17 @@ impl Mat4 {
             c[0][2] * p.x + c[1][2] * p.y + c[2][2] * p.z + c[3][2],
         )
     }
+
+    /// Like `transform_point`, but for a direction (`w = 0`): translation does not
+    /// move it. The vertex shader turns normals and tangents the same way.
+    pub fn transform_vector(&self, d: Vec3) -> Vec3 {
+        let c = &self.cols;
+        Vec3::new(
+            c[0][0] * d.x + c[1][0] * d.y + c[2][0] * d.z,
+            c[0][1] * d.x + c[1][1] * d.y + c[2][1] * d.z,
+            c[0][2] * d.x + c[1][2] * d.y + c[2][2] * d.z,
+        )
+    }
 }
 
 // `a * b` means "do `b` first, then `a`". So `proj * view * model` moves a point
@@ -304,6 +347,27 @@ mod tests {
         // The identity leaves a point exactly where it was.
         let p = Vec3::new(0.3, -7.25, 1e-3);
         assert_eq!(Mat4::IDENTITY.transform_point(p), p);
+    }
+
+    #[test]
+    fn transform_vector_scales_but_does_not_move() {
+        let m = Mat4::translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::scale(2.0);
+        assert_eq!(
+            m.transform_vector(Vec3::new(1.0, -1.0, 0.5)),
+            Vec3::new(2.0, -2.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn vector_operators_work_per_part() {
+        let a = Vec3::new(1.0, -2.0, 4.0);
+        let b = Vec3::new(0.5, 3.0, -1.0);
+        assert_eq!(a * b, Vec3::new(0.5, -6.0, -4.0));
+        assert_eq!(a / 2.0, Vec3::new(0.5, -1.0, 2.0));
+        assert_eq!(-a, Vec3::new(-1.0, 2.0, -4.0));
+        let mut c = a;
+        c += b;
+        assert_eq!(c, Vec3::new(1.5, 1.0, 3.0));
     }
 
     #[test]

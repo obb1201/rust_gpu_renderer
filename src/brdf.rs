@@ -102,22 +102,22 @@ impl Default for Sun {
     }
 }
 
-// --- A copy of the BRDF in shader.wgsl (glTF 2.0 Appendix B), for the tests.
+// --- A copy of the BRDF in shader.wgsl (glTF 2.0 Appendix B).
+
+// The path tracer (`trace.rs`) shades with these functions, so it reflects light
+// exactly as the shader does.
 
 /// The smallest GGX alpha. glTF's Appendix B says never to use 0, where `D`
 /// becomes a spike of infinite height.
-#[cfg(test)]
-const MIN_ALPHA: f32 = 0.002;
+pub const MIN_ALPHA: f32 = 0.002;
 
 /// GGX alpha from perceptual roughness: `roughness²`, kept above `MIN_ALPHA`.
-#[cfg(test)]
-fn alpha(roughness: f32) -> f32 {
+pub fn alpha(roughness: f32) -> f32 {
     (roughness * roughness).max(MIN_ALPHA)
 }
 
 /// The GGX normal distribution `D` (Appendix B.3.2).
-#[cfg(test)]
-fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
+pub fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let f = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
     a2 / (std::f32::consts::PI * f * f)
@@ -125,18 +125,53 @@ fn d_ggx(n_dot_h: f32, alpha: f32) -> f32 {
 
 /// The height-correlated Smith visibility `V` (Appendix B.3.2), which already
 /// holds the `1 / (4 N·L N·V)` of the microfacet BRDF.
-#[cfg(test)]
-fn v_smith(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+pub fn v_smith(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let gv = n_dot_l * (n_dot_v * n_dot_v * (1.0 - a2) + a2).sqrt();
     let gl = n_dot_v * (n_dot_l * n_dot_l * (1.0 - a2) + a2).sqrt();
     0.5 / (gv + gl)
 }
 
+/// `(1 - x)^5`, the weight in Schlick's Fresnel (Appendix B.3.4), kept at 0 above 1.
+pub fn schlick_weight(x: f32) -> f32 {
+    let m = (1.0 - x).max(0.0);
+    let m2 = m * m;
+    m2 * m2 * m
+}
+
 /// Schlick's Fresnel (Appendix B.3.4).
 #[cfg(test)]
 fn fresnel(f0: f32, v_dot_h: f32) -> f32 {
     f0 + (1.0 - f0) * (1.0 - v_dot_h).powi(5)
+}
+
+/// Point `i` of `n` of the Hammersley set: evenly spread points in the unit square.
+pub fn hammersley(i: u32, n: u32) -> (f32, f32) {
+    (i as f32 / n as f32, i.reverse_bits() as f32 / 2f32.powi(32))
+}
+
+/// DFG1 and DFG2 as `dfg_table` in environment.wgsl computes them, with `samples`
+/// GGX samples: the share of uniform light the specular lobe reflects is
+/// `mix(DFG1, DFG2, f0)`.
+pub fn dfg(n_dot_v: f32, roughness: f32, samples: u32) -> (f32, f32) {
+    let a = alpha(roughness);
+    let v = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
+    let (mut dfg1, mut dfg2) = (0.0, 0.0);
+    for i in 0..samples {
+        let (u1, u2) = hammersley(i, samples);
+        let phi = 2.0 * std::f32::consts::PI * u1;
+        let cos_t = ((1.0 - u2) / (1.0 + (a * a - 1.0) * u2)).sqrt();
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let h = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
+        let v_dot_h = v.dot(h);
+        let l = h * (2.0 * v_dot_h) - v;
+        if l.z > 0.0 && v_dot_h > 0.0 {
+            let g = v_smith(n_dot_v, l.z, a) * 4.0 * l.z * v_dot_h / h.z;
+            dfg1 += g * (1.0 - v_dot_h).powi(5);
+            dfg2 += g;
+        }
+    }
+    (dfg1 / samples as f32, dfg2 / samples as f32)
 }
 
 #[cfg(test)]
@@ -172,11 +207,6 @@ mod tests {
         assert_eq!(alpha(0.5), 0.25);
         assert_eq!(alpha(1.0), 1.0);
         assert_eq!(alpha(0.0), MIN_ALPHA);
-    }
-
-    /// Point `i` of `n` of the Hammersley set: evenly spread points in the unit square.
-    fn hammersley(i: u32, n: u32) -> (f32, f32) {
-        (i as f32 / n as f32, i.reverse_bits() as f32 / 2f32.powi(32))
     }
 
     /// The share of uniform white light (radiance 1) that a surface with base colour
@@ -241,29 +271,6 @@ mod tests {
         let metal = furnace_sphere_mean(1.0, true);
         assert!(close(dielectric, 1.022, 0.005), "dielectric {dielectric}");
         assert!(close(metal, 0.394, 0.01), "metal {metal}");
-    }
-
-    /// DFG1 and DFG2 as `dfg_table` in environment.wgsl computes them: the share of
-    /// uniform light the specular lobe reflects is `mix(DFG1, DFG2, f0)`.
-    fn dfg(n_dot_v: f32, roughness: f32, samples: u32) -> (f32, f32) {
-        let a = alpha(roughness);
-        let v = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
-        let (mut dfg1, mut dfg2) = (0.0, 0.0);
-        for i in 0..samples {
-            let (u1, u2) = hammersley(i, samples);
-            let phi = 2.0 * PI * u1;
-            let cos_t = ((1.0 - u2) / (1.0 + (a * a - 1.0) * u2)).sqrt();
-            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-            let h = Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t);
-            let v_dot_h = v.dot(h);
-            let l = h * (2.0 * v_dot_h) - v;
-            if l.z > 0.0 && v_dot_h > 0.0 {
-                let g = v_smith(n_dot_v, l.z, a) * 4.0 * l.z * v_dot_h / h.z;
-                dfg1 += g * (1.0 - v_dot_h).powi(5);
-                dfg2 += g;
-            }
-        }
-        (dfg1 / samples as f32, dfg2 / samples as f32)
     }
 
     /// The sky term of `shade` in shader.wgsl under a uniform sky of 1, for base

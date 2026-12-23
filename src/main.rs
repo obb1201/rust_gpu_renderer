@@ -12,6 +12,7 @@ mod scene;
 mod shadow;
 mod timing;
 mod tonemap;
+mod trace;
 mod vertex;
 
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--size WxH] | --bench <frames> [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -112,11 +113,20 @@ impl SceneFile {
 enum Mode {
     /// Open a window and draw the model (no arguments).
     Window,
-    /// Draw one frame into a PNG file, without a window.
+    /// Draw one frame, without a window, into a PNG file (`--capture`), into a raw
+    /// HDR file before tone mapping (`--capture-hdr`), or both. At least one is set.
     Capture {
+        png: Option<PathBuf>,
+        hdr: Option<PathBuf>,
+        width: u32,
+        height: u32,
+    },
+    /// Render one frame with the CPU path tracer (`--reference`), without a GPU.
+    Reference {
         out: PathBuf,
         width: u32,
         height: u32,
+        spp: u32,
     },
     /// Draw many frames without a window and print how long they took.
     Bench {
@@ -131,7 +141,10 @@ enum Mode {
 /// All checks on the arguments happen here, so the rest of the program can trust
 /// the values. Returns a short message saying what is wrong if an argument is bad.
 fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut out: Option<PathBuf> = None;
+    let mut png: Option<PathBuf> = None;
+    let mut hdr: Option<PathBuf> = None;
+    let mut reference: Option<PathBuf> = None;
+    let mut spp: Option<u32> = None;
     let mut size: Option<(u32, u32)> = None;
     let mut frames: Option<u32> = None;
     let mut grid: Option<u32> = None;
@@ -151,7 +164,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 .ok_or(format!("{flag} needs a value"))
         };
         match flag.as_str() {
-            "--capture" => out = Some(PathBuf::from(value()?)),
+            "--capture" => png = Some(PathBuf::from(value()?)),
+            "--capture-hdr" => hdr = Some(parse_path_with(value()?, "--capture-hdr", "hdr")?),
+            "--reference" => reference = Some(parse_path_with(value()?, "--reference", "png")?),
+            "--spp" => spp = Some(parse_spp(value()?)?),
             "--size" => size = Some(parse_size(value()?)?),
             "--bench" => frames = Some(parse_frames(value()?)?),
             "--grid" => grid = Some(parse_grid(value()?)?),
@@ -169,20 +185,42 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
 
     let (width, height) = size.unwrap_or((800, 600));
-    // Matching on a tuple checks every combination of the two mode flags in one place.
-    let mode = match (out, frames) {
-        (Some(_), Some(_)) => Err("--capture and --bench can't be used together".to_string()),
-        (Some(out), None) => Ok(Mode::Capture { out, width, height }),
-        (None, Some(frames)) => Ok(Mode::Bench {
+    if spp.is_some() && reference.is_none() {
+        return Err("--spp only works with --reference".to_string());
+    }
+    let capture = png.is_some() || hdr.is_some();
+    let modes = [capture, frames.is_some(), reference.is_some()];
+    if modes.iter().filter(|&&on| on).count() > 1 {
+        return Err(
+            "--capture (or --capture-hdr), --bench and --reference can't be used together"
+                .to_string(),
+        );
+    }
+    let mode = if capture {
+        Mode::Capture {
+            png,
+            hdr,
+            width,
+            height,
+        }
+    } else if let Some(frames) = frames {
+        Mode::Bench {
             frames,
             width,
             height,
-        }),
-        (None, None) if size.is_some() => {
-            Err("--size only works with --capture or --bench".to_string())
         }
-        (None, None) => Ok(Mode::Window),
-    }?;
+    } else if let Some(out) = reference {
+        Mode::Reference {
+            out,
+            width,
+            height,
+            spp: spp.unwrap_or(DEFAULT_SPP),
+        }
+    } else if size.is_some() {
+        return Err("--size only works with --capture, --bench or --reference".to_string());
+    } else {
+        Mode::Window
+    };
     Ok(Args {
         mode,
         grid,
@@ -356,6 +394,29 @@ fn parse_grid(text: &str) -> Result<u32, String> {
         _ => Err(format!(
             "bad --grid '{text}', expected a number from 1 to {MAX_GRID}"
         )),
+    }
+}
+
+/// Samples per pixel of `--reference` without `--spp`: a quick, noisy look. The
+/// phase 3 reference renders use 1024.
+const DEFAULT_SPP: u32 = 64;
+
+/// Reads a sample count like "1024". Must be at least 1.
+fn parse_spp(text: &str) -> Result<u32, String> {
+    match text.parse::<u32>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "bad --spp '{text}', expected samples per pixel like 1024"
+        )),
+    }
+}
+
+/// Reads an output path that must end in `.extension` (in any case).
+fn parse_path_with(text: &str, flag: &str, extension: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(text);
+    match path.extension() {
+        Some(e) if e.eq_ignore_ascii_case(extension) => Ok(path),
+        _ => Err(format!("bad {flag} '{text}', expected a .{extension} file")),
     }
 }
 
@@ -682,16 +743,37 @@ fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone) {
 fn run_capture(
     scene: &Scene,
     env: &Environment,
-    out: &Path,
-    width: u32,
-    height: u32,
+    outputs: (Option<&Path>, Option<&Path>),
+    size: (u32, u32),
     camera: &Camera,
     tone: Tone,
 ) {
-    match capture::capture(scene, out, width, height, camera, tone, env) {
-        Ok(()) => println!("Saved {} ({width}x{height})", out.display()),
+    let (png, hdr) = outputs;
+    if let Err(e) = capture::capture(scene, png, hdr, size, camera, tone, env) {
+        eprintln!("capture failed: {e}");
+        std::process::exit(1);
+    }
+    for path in [png, hdr].into_iter().flatten() {
+        println!("Saved {} ({}x{})", path.display(), size.0, size.1);
+    }
+}
+
+fn run_reference(
+    scene: &Scene,
+    env: &Environment,
+    out: &Path,
+    size: (u32, u32),
+    spp: u32,
+    camera: &Camera,
+    tone: Tone,
+) {
+    match capture::reference(scene, out, size, spp, camera, tone, env) {
+        Ok(written) => {
+            let names: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+            println!("Saved {} ({}x{})", names.join(", "), size.0, size.1);
+        }
         Err(e) => {
-            eprintln!("capture failed: {e}");
+            eprintln!("reference failed: {e}");
             std::process::exit(1);
         }
     }
@@ -751,9 +833,25 @@ fn main() {
 
     match mode {
         Mode::Window => run_window(scene, env, camera, tone),
-        Mode::Capture { out, width, height } => {
-            run_capture(&scene, &env, &out, width, height, &camera, tone)
-        }
+        Mode::Capture {
+            png,
+            hdr,
+            width,
+            height,
+        } => run_capture(
+            &scene,
+            &env,
+            (png.as_deref(), hdr.as_deref()),
+            (width, height),
+            &camera,
+            tone,
+        ),
+        Mode::Reference {
+            out,
+            width,
+            height,
+            spp,
+        } => run_reference(&scene, &env, &out, (width, height), spp, &camera, tone),
         Mode::Bench {
             frames,
             width,
@@ -839,7 +937,8 @@ mod tests {
             parse_all(&["--capture", "a.png", "--grid", "1"]),
             Ok(Args {
                 mode: Mode::Capture {
-                    out: PathBuf::from("a.png"),
+                    png: Some(PathBuf::from("a.png")),
+                    hdr: None,
                     width: 800,
                     height: 600,
                 },
@@ -883,7 +982,8 @@ mod tests {
         assert_eq!(
             parse(&["--capture", "a.png"]),
             Ok(Mode::Capture {
-                out: PathBuf::from("a.png"),
+                png: Some(PathBuf::from("a.png")),
+                hdr: None,
                 width: 800,
                 height: 600,
             })
@@ -895,7 +995,8 @@ mod tests {
         assert_eq!(
             parse(&["--size", "320x200", "--capture", "a.png"]),
             Ok(Mode::Capture {
-                out: PathBuf::from("a.png"),
+                png: Some(PathBuf::from("a.png")),
+                hdr: None,
                 width: 320,
                 height: 200,
             })
@@ -954,6 +1055,70 @@ mod tests {
         assert!(parse(&["--bench", "ten"]).is_err());
         assert!(parse(&["--bench", "10", "--capture", "a.png"]).is_err());
         assert!(parse(&["--capture", "a.png", "--bench", "10"]).is_err());
+    }
+
+    #[test]
+    fn capture_hdr_works_alone_or_with_capture() {
+        assert_eq!(
+            parse(&["--capture-hdr", "a.HDR", "--size", "640x360"]),
+            Ok(Mode::Capture {
+                png: None,
+                hdr: Some(PathBuf::from("a.HDR")),
+                width: 640,
+                height: 360,
+            })
+        );
+        assert_eq!(
+            parse(&["--capture", "a.png", "--capture-hdr", "a.hdr"]),
+            Ok(Mode::Capture {
+                png: Some(PathBuf::from("a.png")),
+                hdr: Some(PathBuf::from("a.hdr")),
+                width: 800,
+                height: 600,
+            })
+        );
+    }
+
+    #[test]
+    fn reference_reads_its_samples_and_size() {
+        assert_eq!(
+            parse(&["--reference", "r.png", "--spp", "1024", "--size", "640x360"]),
+            Ok(Mode::Reference {
+                out: PathBuf::from("r.png"),
+                width: 640,
+                height: 360,
+                spp: 1024,
+            })
+        );
+        assert_eq!(
+            parse(&["--reference", "r.png"]),
+            Ok(Mode::Reference {
+                out: PathBuf::from("r.png"),
+                width: 800,
+                height: 600,
+                spp: DEFAULT_SPP,
+            })
+        );
+    }
+
+    #[test]
+    fn bad_capture_hdr_and_reference_args_are_errors() {
+        for args in [
+            &["--capture-hdr"][..],
+            &["--capture-hdr", "a.png"],
+            &["--reference"],
+            &["--reference", "r.hdr"],
+            &["--reference", "r.png", "--spp", "0"],
+            &["--reference", "r.png", "--spp", "many"],
+            &["--spp", "16"],
+            &["--capture", "a.png", "--spp", "16"],
+            &["--reference", "r.png", "--capture", "a.png"],
+            &["--reference", "r.png", "--capture-hdr", "a.hdr"],
+            &["--reference", "r.png", "--bench", "10"],
+            &["--capture-hdr", "a.hdr", "--bench", "10"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

@@ -1,20 +1,25 @@
 //! The offscreen modes, which open no window:
-//! - capture: draws one frame into an offscreen texture and saves it as a PNG.
+//! - capture: draws one frame into an offscreen texture and saves it as a PNG, and
+//!   with `--capture-hdr` the frame before tone mapping as raw HDR.
 //! - bench: draws many frames into an offscreen texture and prints how long they took.
+//! - reference: renders one frame with the CPU path tracer (`trace.rs`), no GPU.
 //!
 //! The same flags give the same picture on every run. Later changes compare against
 //! such pictures (golden images in `tests/golden/`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
+use crate::brdf;
 use crate::camera::Camera;
 use crate::environment::Environment;
+use crate::math::Vec3;
 use crate::renderer::{self, Renderer};
 use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
-use crate::tonemap::Tone;
+use crate::tonemap::{self, Tone};
+use crate::trace;
 
 // 8 bits per channel, red-green-blue-alpha in that order, which is the byte order a
 // PNG wants. "Srgb" means the GPU turns the shader's linear colours into sRGB when it
@@ -82,12 +87,14 @@ fn open_offscreen(
 }
 
 /// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
-/// mapped with `tone` and lit by the sky `env` and its sun, and saves it to `path` as a PNG.
+/// mapped with `tone` and lit by the sky `env` and its sun. Saves it to `png` as a
+/// PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for each one
+/// that is given.
 pub fn capture(
     scene: &Scene,
-    path: &Path,
-    width: u32,
-    height: u32,
+    png: Option<&Path>,
+    hdr: Option<&Path>,
+    (width, height): (u32, u32),
     camera: &Camera,
     tone: Tone,
     env: &Environment,
@@ -98,11 +105,50 @@ pub fn capture(
         view,
         ..
     } = open_offscreen(scene, width, height, tone, env)?;
+    renderer.draw(&view, camera);
 
+    if let Some(path) = png {
+        let pixels = read_texture(&renderer, &texture, BYTES_PER_PIXEL)?;
+        image::save_buffer_with_format(
+            path,
+            &pixels,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    }
+    if let Some(path) = hdr {
+        // Rgba16Float: 4 half floats per pixel.
+        let bytes = read_texture(&renderer, renderer.hdr_texture(), 8)?;
+        let pixels: Vec<[f32; 4]> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&h| f16_to_f32(u16::from_le_bytes(h)))
+            .collect::<Vec<f32>>()
+            .as_chunks::<4>()
+            .0
+            .to_vec();
+        write_hdr(path, width, height, &pixels)?;
+    }
+    Ok(())
+}
+
+/// Copies `texture` (one mip, the renderer's size) into memory the CPU can read and
+/// returns its rows, tightly packed, `bytes_per_pixel` bytes per pixel. Waits for the
+/// GPU, so it runs after every draw submitted before it.
+fn read_texture(
+    renderer: &Renderer,
+    texture: &wgpu::Texture,
+    bytes_per_pixel: u32,
+) -> Result<Vec<u8>, String> {
+    let size = texture.size();
     // When the GPU copies a texture into a buffer, each row in the buffer must start
     // at a multiple of 256 bytes (COPY_BYTES_PER_ROW_ALIGNMENT). So we pad each row
     // up to that size, and remove the padding again after reading the buffer.
-    let unpadded_bytes_per_row = width * BYTES_PER_PIXEL;
+    let unpadded_bytes_per_row = size.width * bytes_per_pixel;
     let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
         * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
@@ -111,15 +157,13 @@ pub fn capture(
     // MAP_READ means the CPU may map (read) it, COPY_DST means we may copy into it.
     let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("capture readback buffer"),
-        size: padded_bytes_per_row as u64 * height as u64,
+        size: padded_bytes_per_row as u64 * size.height as u64,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
 
-    renderer.draw(&view, camera);
-
-    // Copy the image into the buffer. The queue runs work in the order it was
-    // submitted, so this copy runs after the draw above.
+    // The queue runs work in the order it was submitted, so this copy runs after
+    // the draw.
     let mut encoder = renderer
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -132,10 +176,10 @@ pub fn capture(
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_bytes_per_row),
-                rows_per_image: Some(height),
+                rows_per_image: Some(size.height),
             },
         },
-        texture.size(),
+        size,
     );
     renderer.queue.submit([encoder.finish()]);
 
@@ -159,7 +203,7 @@ pub fn capture(
         .map_err(|e| format!("failed to map the readback buffer: {e}"))?;
 
     // Copy the rows out of the mapped buffer, leaving out each row's padding.
-    let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
+    let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * size.height) as usize);
     {
         // `mapped` borrows the buffer's memory. The block ends that borrow,
         // because the buffer can't be unmapped while we still look at it.
@@ -171,16 +215,75 @@ pub fn capture(
         }
     }
     readback.unmap();
+    Ok(pixels)
+}
 
+/// A 16-bit IEEE half float as an f32 (exact: every half is an f32).
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let mantissa = f32::from(h & 0x3ff);
+    match exponent {
+        // Subnormal: no hidden 1 bit.
+        0 => sign * mantissa * 2f32.powi(-24),
+        31 if mantissa == 0.0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        _ => sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
+/// Writes a raw HDR image: width and height as little-endian u32, then RGBA as
+/// little-endian f32, row by row from the top. Not the Radiance format of `--env`:
+/// the phase 3 tools (`imgcheck tonemap`, `down`, `autoev`) read this one.
+fn write_hdr(path: &Path, width: u32, height: u32, pixels: &[[f32; 4]]) -> Result<(), String> {
+    let mut bytes = Vec::with_capacity(8 + pixels.len() * 16);
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    for value in pixels.iter().flatten() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Renders `scene` with the CPU path tracer at `width` x `height` pixels and `spp`
+/// samples per pixel, seen from `camera` and lit by `env` and its sun, pre-exposed
+/// with `tone.ev100`. Writes three files and returns their paths: `out` (a PNG tone
+/// mapped with `tone`), `out` with the extension `.hdr` (all light, raw HDR) and
+/// with `.emul.hdr` (the renderer's light model, `trace::Render::emul`).
+pub fn reference(
+    scene: &Scene,
+    out: &Path,
+    (width, height): (u32, u32),
+    spp: u32,
+    camera: &Camera,
+    tone: Tone,
+    env: &Environment,
+) -> Result<Vec<PathBuf>, String> {
+    let world = trace::World::new(scene, env, brdf::exposure(tone.ev100));
+    let render = world.render(camera, width, height, spp);
+    let rgba =
+        |light: &[Vec3]| -> Vec<[f32; 4]> { light.iter().map(|c| [c.x, c.y, c.z, 1.0]).collect() };
+    let (hdr, emul) = (out.with_extension("hdr"), out.with_extension("emul.hdr"));
+    write_hdr(&hdr, width, height, &rgba(&render.full))?;
+    write_hdr(&emul, width, height, &rgba(&render.emul))?;
+    let png: Vec<u8> = render
+        .full
+        .iter()
+        .flat_map(|c| {
+            let [r, g, b] = tone.map([c.x, c.y, c.z]).map(tonemap::srgb_encode);
+            [r, g, b, 255]
+        })
+        .collect();
     image::save_buffer_with_format(
-        path,
-        &pixels,
+        out,
+        &png,
         width,
         height,
         image::ExtendedColorType::Rgba8,
         image::ImageFormat::Png,
     )
-    .map_err(|e| format!("failed to write {}: {e}", path.display()))
+    .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+    Ok(vec![out.to_path_buf(), hdr, emul])
 }
 
 /// Draws `frames` frames of `scene`, `width` x `height` pixels, seen from `camera` and
@@ -254,4 +357,33 @@ fn stats_text(samples: &[f64]) -> Result<String, String> {
         "median {:.4} p95 {:.4} max {:.4}",
         s.median, s.p95, s.max
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_floats_convert_exactly() {
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x3555), 0.333_251_95);
+        assert_eq!(f16_to_f32(0x7bff), 65504.0);
+        assert_eq!(f16_to_f32(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn write_hdr_writes_the_size_then_little_endian_floats() {
+        let path = std::env::temp_dir().join(format!("write_hdr_test_{}.hdr", std::process::id()));
+        write_hdr(&path, 2, 1, &[[1.0, 2.0, 3.0, 4.0], [0.5, 0.0, -1.0, 1.0]]).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes.len(), 8 + 2 * 16);
+        assert_eq!(&bytes[0..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&bytes[8..12], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &(-1.0f32).to_le_bytes());
+    }
 }

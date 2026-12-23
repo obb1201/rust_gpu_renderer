@@ -73,7 +73,7 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 // The camera's vertical field of view, in degrees.
-const FOV_Y_DEGREES: f32 = 45.0;
+pub const FOV_Y_DEGREES: f32 = 45.0;
 
 // The names of the render passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes.
@@ -367,13 +367,10 @@ impl Renderer {
         // textures are queued that wait (and the time it prints) covers only the sky.
         let sky = SkyPass::new(&device, &queue, env, HDR_FORMAT, DEPTH_FORMAT)?;
 
-        // Scenes come in any size and position. Move the centre of the scene's box to
-        // the origin, then scale it so its longest side is 3 units.
+        let fit_model = scene.fit_transform();
         let (min, max) = scene.bounds();
-        let center = (min + max) * 0.5;
         let size = max - min;
         let longest = size.x.max(size.y).max(size.z);
-        let fit_model = Mat4::scale(3.0 / longest) * Mat4::translation(center * -1.0);
 
         // The sun's shadow map covers the scene's box after the fit above. The fit
         // only moves and scales evenly, so the box stays a box.
@@ -763,6 +760,12 @@ impl Renderer {
             height,
             timer,
         })
+    }
+
+    /// The HDR texture the main pass draws into (`Rgba16Float`, pre-exposed linear
+    /// light): the frame before tone mapping, which `--capture-hdr` reads back.
+    pub fn hdr_texture(&self) -> &wgpu::Texture {
+        self.hdr_view.texture()
     }
 
     /// The current tone mapping settings.
@@ -1302,7 +1305,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
 
 /// Makes the HDR colour texture of the given size, and returns a view of it.
 /// RENDER_ATTACHMENT: the main pass draws into it. TEXTURE_BINDING: the tone mapping
-/// pass reads it.
+/// pass reads it. COPY_SRC: `--capture-hdr` reads it back.
 fn create_hdr_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("hdr texture"),
@@ -1315,7 +1318,9 @@ fn create_hdr_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Text
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())

@@ -221,6 +221,17 @@ impl Scene {
         (min, max)
     }
 
+    /// Moves the centre of the scene's box to the origin and scales it so its
+    /// longest side is 3 units. Scenes come in any size and position; the renderer
+    /// and the path tracer both draw them fitted this way.
+    pub fn fit_transform(&self) -> Mat4 {
+        let (min, max) = self.bounds();
+        let center = (min + max) * 0.5;
+        let size = max - min;
+        let longest = size.x.max(size.y).max(size.z);
+        Mat4::scale(3.0 / longest) * Mat4::translation(center * -1.0)
+    }
+
     /// Replaces all instances with `n` x `n` copies of mesh 0, in rows on the X/Z
     /// (ground) plane, with the middle of the grid at the origin.
     ///
@@ -299,6 +310,20 @@ mod tests {
         assert_eq!(
             scene.bounds(),
             (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(12.0, 4.0, 6.0))
+        );
+    }
+
+    #[test]
+    fn fit_transform_centres_the_box_and_makes_its_longest_side_3() {
+        // The box goes from (-1, 0, 0) to (1, 2, 3): centre (0, 1, 1.5), longest side 3.
+        let fit = one_triangle_scene().fit_transform();
+        assert_eq!(
+            fit.transform_point(Vec3::new(0.0, 1.0, 1.5)),
+            Vec3::new(0.0, 0.0, 0.0)
+        );
+        assert_eq!(
+            fit.transform_point(Vec3::new(1.0, 2.0, 3.0)),
+            Vec3::new(1.0, 1.0, 1.5)
         );
     }
 

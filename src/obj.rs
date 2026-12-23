@@ -194,7 +194,7 @@ fn compute_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
         let [a, b, c] = triangle.map(|i| i as usize);
         let face_normal = (positions[b] - positions[a]).cross(positions[c] - positions[a]);
         for i in [a, b, c] {
-            sums[shared[i]] = sums[shared[i]] + face_normal;
+            sums[shared[i]] += face_normal;
         }
     }
 

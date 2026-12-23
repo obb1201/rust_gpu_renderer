@@ -140,7 +140,7 @@ impl Camera {
         // 16.7 ms, 144 FPS is 6.9 ms), so moving a fixed amount per frame would make
         // the camera faster on a faster PC. Multiplying by the frame time keeps the
         // speed in units per second, whatever the frame rate.
-        self.position = self.position + direction * (speed * dt_seconds);
+        self.position += direction * (speed * dt_seconds);
     }
 }
 

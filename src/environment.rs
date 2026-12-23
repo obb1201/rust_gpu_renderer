@@ -282,7 +282,7 @@ fn cut_out_sun(width: u32, height: u32, rgb: &mut [f32], threshold: f32) -> Opti
             excess[c] = (p[c] - fill[c]).max(0.0) * solid_angle;
             illuminance_rgb[c] += excess[c];
         }
-        weighted = weighted + d * luminance(excess);
+        weighted += d * luminance(excess);
         rgb[3 * i..3 * i + 3].copy_from_slice(&fill);
     }
     Some(PhotoSun {
@@ -406,7 +406,7 @@ fn eval_irradiance(c: &Sh9, n: Vec3) -> [f32; 3] {
 }
 
 /// Cosine of the sun disc's angular radius.
-fn sun_disc_cos_radius() -> f32 {
+pub fn sun_disc_cos_radius() -> f32 {
     (SUN_DIAMETER_DEGREES / 2.0).to_radians().cos()
 }
 
@@ -418,7 +418,7 @@ fn in_sun_disc(view: Vec3, sun: Vec3) -> bool {
 }
 
 /// The radiance in nits that spreads `lux` evenly over the sun disc.
-fn sun_disc_radiance(lux: f32) -> f32 {
+pub fn sun_disc_radiance(lux: f32) -> f32 {
     let solid_angle = std::f32::consts::TAU * (1.0 - sun_disc_cos_radius());
     lux / solid_angle
 }
@@ -428,7 +428,7 @@ fn sun_disc_radiance(lux: f32) -> f32 {
 /// The most the sun disc may add to a pixel, after pre-exposure. At EV100 15 a
 /// 100,000 lux sun gives about 37,800. A lower EV100 would push it past the half
 /// float's 65,504, which turns into infinity and breaks bloom and tone mapping.
-const SUN_DISC_MAX: f32 = 60_000.0;
+pub const SUN_DISC_MAX: f32 = 60_000.0;
 
 /// What the sky pass reads, per frame. Must match `Sky` in environment.wgsl.
 #[repr(C)]
