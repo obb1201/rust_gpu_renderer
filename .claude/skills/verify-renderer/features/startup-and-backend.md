@@ -35,3 +35,4 @@ Preconditions:
 - `launch` sets `WGPU_BACKEND` only for the renderer it starts. Your own shell's `WGPU_BACKEND` doesn't matter, and the helper doesn't change it.
 - A backend that can't start shows up as `NOT READY`, with a panic message in `stderr.txt` (for example `no GPU adapter found`). Report that as a failure of that backend. Don't fall back to another one.
 - The backend name in the title is Rust's `Debug` spelling: `Vulkan`, `Dx12`, `Gl`.
+- Since PR 3.1 the window opens only after the probe bake: about 7 s for the teapot in the debug exe. The stdout line `Probes: ... baked in X ms` comes before the title shows FPS.

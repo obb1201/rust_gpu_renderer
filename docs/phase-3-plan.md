@@ -254,23 +254,52 @@ Why: 3.1 needs ray tracing on the CPU to bake probes, and every GI PR needs a gr
 
 Why: rank 1 and 2. Probes are the only measured technique that captures sky visibility and bounce light, and the bake costs 1.6 s on the CPU.
 
-- [ ] Depends on: 3.0.
-- [ ] Files: new `src/probes.rs`, `src/trace.rs`, `src/main.rs`, `src/renderer.rs` (upload only).
-- [ ] Change:
-  - **Grid:** over the fitted scene box at 0.1 spacing, 31 x 14 x 20 for Sponza.
-  - **Bake:** at load on all cores, 256 Fibonacci-sphere rays per probe, each continuing as a path to at most 10 bounces. Each probe stores SH9 irradiance / π (the band factors folded in, as `irradiance_coefficients`) and 16x16 octahedral depth moments. Probes with more than 25% back-face hits are marked inactive.
-  - **Upload:** the textures the shader will read. The shader does not read them yet.
-  - **Flags:** `--probes off|plain|ddgi` (default `ddgi` once 3.2 lands) and `--probe-spacing`.
-  - **Startup line:** `Probes: 31x14x20, 7174 active, 256 rays, baked in X ms`.
-- [ ] Result you see: the same pictures, and the new startup line.
-- [ ] Unit:
-  - a uniform sky with no geometry gives every probe the sky's SH9;
-  - a closed box gives zero sky;
-  - a probe inside a wall is inactive;
-  - the octahedral encode and decode round-trip;
-  - the bake is deterministic for a fixed seed.
-- [ ] Live: a debug capture `--probes-debug` draws each pixel's probe irradiance. Score it against the reference's diffuse indirect plus visible-sky light (`kd_vis + id_*`), then compare with the prototype's score at the same pose. It may be at most 0.01 worse.
-- [ ] Perf: bake at most 2.5 s wall time in a release build on this machine (prototype: 1.6 s). Start-to-first-frame grows by at most that. Frame unchanged.
+- [x] Depends on: 3.0. Branch `engine/p3.1-probe-bake` from `engine/phase3` (`4bd5fdc`).
+- [x] Files: new `src/probes.rs`, `src/trace.rs`, `src/main.rs`, `src/renderer.rs` (upload only). **Changed: also `src/shader.wgsl`** (the probe bindings and a debug view that only `--probes-debug` runs; the normal fragment shaders do not read the probes), **`src/capture.rs`** (passes the probes to `Renderer::new`), **`src/environment.rs`** (`sh_basis` and `eval_irradiance` are public, so the bake reuses them) and **`tools/imgcheck`** (a new `add` command, to sum the reference's light components for the live check).
+- [x] Change: built as described, with these details.
+  - **Grid:** probe (0, 0, 0) at the fitted box's low corner, `ceil(extent / spacing) + 1` probes per axis: 31 x 14 x 20 for Sponza, as the prototype.
+  - **Bake** (`probes::bake_scene`): a `trace::World` in nits (exposure 1; the shader pre-exposes), then each probe on all cores: 256 Fibonacci-sphere directions turned by a random angle per probe, each through the new `World::probe_ray` (a path of up to 10 bounces from the hit). SH9 of irradiance / π as `irradiance_coefficients` gives it, 16x16 depth moments (mean and mean square of the hit distance, clamped to 1.5 spacings, weighted by cos^50 around each texel), inactive above 25% back-face hits. Seeded by probe index, so two bakes are identical. **Changed: a ray that escapes reads the sky photo blurred to 64x32 blocks** (5.6 degrees, about one ray's share of the sphere, power kept per block). Reading single pixels, as the prototype did, now and then hit the bright ring around the cut-out sun (up to 2.8e7 nits): the prototype's brightest probe is 8.1 (pre-exposed) where its neighbours read 0.5 to 0.8. With the blur ours is 1.2. It does not lower the ordinary noise (below).
+  - **Upload** (`probes::ProbeTextures`), group 0 bindings 5 to 7: a 48-byte `ProbeParams` uniform and two 2D-array atlases, layer z holding the probes of grid index z, one tile per probe with a mirrored one-texel border so bilinear filtering wraps correctly across the octahedral seams. Irradiance: `Rgba16Float`, 8x8 octahedral texels of irradiance / π (evaluated from the SH9 at each texel's direction), the active flag in alpha (310 x 140 x 20). Depth moments: `Rg16Float`, 16x16 (558 x 252 x 20). 18.2 MB in all. Why this layout, for 3.2's 0.35 ms budget: DDGI reads one bilinear irradiance fetch and one bilinear depth fetch per probe, 16 per pixel, against the prototype layout's 64 (7 SH9 point loads plus one depth fetch per probe), and the active flag rides in the irradiance fetch. Plain mode reads the same irradiance atlas (8 fetches). It also keeps the DDGI storage that live updates would need later (decision 2). Measured with `--probes-debug` at the golden pose (2560x1440, main pass, median of 3 runs): DDGI adds **0.264 ms** on Vulkan (0.2365 to 0.5007) and 0.272 ms on DX12 (0.2540 to 0.5263), against 0.61 and 0.63 ms for the prototype layout; plain adds 0.125 and 0.127 ms (the prototype's 3D-texture plain: 0.090). Both inside 0.35 ms, measured in the debug shader, so 3.2 must still measure it in `shade`. 8x8 rather than 6x6 interior texels: read back against the exact SH, the mean error is 1.6% of the peak (worst 7.6%, at the octahedral fold) against 2.6% (worst 13.5%).
+  - **Flags:** `--probes off|plain|ddgi` (default `ddgi`; anything but `off` bakes), `--probe-spacing S` (**changed: limited to 0.05 to 3**; at 0.05 Sponza has 61 x 27 x 38 probes and bakes in 11.5 s) and **added `--probes-debug`**: the opaque and masked pipelines draw only `(1 - metallic)(1 - specular albedo) base` times the probe irradiance (plain or DDGI weights, as the prototype's CPU code; the SH9 sky with `--probes off`), on black, without the sky and occlusion textures, like the reference components it is scored against. None of them works with `--reference`.
+  - **Startup line:** `Probes: 31x14x20, 7173 active, 256 rays, baked in X ms`. **Changed: 7173, not 7174** (our seed; the prototype's other seeds give 7171 to 7175), and X includes building the tracer (its `Path tracer:` line), because all of it delays the first frame.
+- [x] Result you see: the same pictures, and the new startup line. Release captures of the teapot (800x600), the golden pose (1280x720) and the arcade (2560x1440) are byte-identical to the parent's on Vulkan and DX12, and the debug Vulkan captures are byte-identical to both goldens (`compare -MaxFraction 0`: 0 changed, 0 different pixels).
+- [x] Unit: all five, plus more. A uniform 1000-nit sky with no geometry gives every probe the sky's SH9 within 1e-3 of L00, and every depth texel the clamped distance; a closed box facing in gives zero; a closed box facing out makes the probes inside it inactive (passes the 25% limit; a limit of 2 fails the test); two bakes are identical; the octahedral map round-trips; the irradiance atlas read bilinearly against the SH (worst 8%, mean 1.7% of the peak; dropping the border's flip fails it at 15%); the grid's size and numbering; half-float rounding; the blurred sky keeps each block's power; the new flags and their errors. A scene without triangles no longer panics in the BVH. 157 renderer tests (147 before) and 27 `imgcheck` tests (26) pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+- [ ] Live: **met at 5 of 6 poses, missed at the plants pose by 0.013 to 0.023 (DDGI, auto-exposed).** `--probes-debug --capture-hdr` at 2560x1440, boxed down by 4, against the reference's `kd_vis + id_sun1 + id_sunN + id_sky1 + id_skyN` (640x360), mean FLIP at EV100 15 and auto-exposed (the reference's EV), next to the prototype's probe images on the same reference. Seed 1, Vulkan (DX12 within 0.0004 of Vulkan everywhere), ours / prototype:
+
+  | Pose | DDGI EV15 | DDGI auto | plain EV15 | plain auto |
+  |---|---|---|---|---|
+  | golden | 0.0480 / 0.0452 | 0.2594 / 0.2508 | 0.0449 / 0.0424 | 0.3105 / 0.3104 |
+  | default | 0.0068 / 0.0066 | 0.0015 / 0.0017 | 0.0155 / 0.0168 | 0.0055 / 0.0074 |
+  | arcade | 0.0084 / 0.0030 | 0.4343 / 0.3445 | 0.0160 / 0.0050 | 0.5232 / 0.4279 |
+  | floor | 0.1176 / 0.1080 | 0.2881 / 0.2525 | 0.1020 / 0.1058 | 0.3024 / 0.3179 |
+  | atrium | 0.0340 / 0.0284 | 0.2690 / 0.2462 | 0.0293 / 0.0286 | 0.3046 / 0.3013 |
+  | plants | 0.0520 / 0.0370 | 0.3245 / 0.2616 | 0.0408 / 0.0307 | 0.3262 / 0.2809 |
+
+  One seed is not a fair test: 256 rays leave each probe noisy. Between two prototype seeds (7 and 8) the median probe differs by 7.5% and one probe in ten by more than a factor of 2; our seeds differ the same way. The prototype's own arcade auto-exposed score moves from 0.345 to 0.563 with its seed, 20 times the 0.01 margin. So both bakes ran with five seeds (ours 1 to 5, the prototype's 7 to 11), mean of the five, ours / prototype (auto-exposed range of the five in brackets):
+
+  | Pose | DDGI EV15 | DDGI auto | plain EV15 | plain auto |
+  |---|---|---|---|---|
+  | golden | 0.0424 / 0.0456 | 0.2535 (0.247 to 0.259) / 0.2477 (0.241 to 0.258) | 0.0421 / 0.0431 | 0.3069 / 0.3079 |
+  | default | 0.0068 / 0.0069 | 0.0015 / 0.0017 | 0.0156 / 0.0166 | 0.0055 / 0.0073 |
+  | arcade | 0.0043 / 0.0034 | 0.4174 (0.387 to 0.451) / 0.4299 (0.345 to 0.563) | 0.0078 / 0.0051 | 0.4895 / 0.5003 |
+  | floor | 0.1018 / 0.1082 | 0.2551 (0.238 to 0.288) / 0.2588 (0.252 to 0.270) | 0.0982 / 0.0988 | 0.3044 / 0.3095 |
+  | atrium | 0.0315 / 0.0319 | 0.2588 (0.248 to 0.269) / 0.2497 (0.246 to 0.257) | 0.0274 / 0.0273 | 0.2913 / 0.2915 |
+  | plants | 0.0402 / 0.0369 | **0.2850** (0.268 to 0.324) / 0.2623 (0.252 to 0.273) | 0.0308 / 0.0282 | **0.2788** / 0.2673 |
+
+  Within 0.01 everywhere except the plants pose: DDGI auto-exposed +0.023 (+0.013 without seed 1, the worst), plain auto-exposed +0.0115 (0.000 without seed 1). Without seed 1 plain agrees there, so the probe data matches; the remaining DDGI gap is in the visibility weights or the G-buffer they get (ours rasterised with mipmaps, the prototype's traced at full texture resolution). Storing the depth moments as 32-bit floats changed no score (tested), so half-float precision is not it. Seed 1 stays: it was chosen before any score, and picking the best-scoring seed would hide the noise. 3.2 scores the whole frame against the reference with its own margin of 0.02.
+- [x] Perf: within all three limits. Release builds, Sponza, 5 alternating runs of the parent (`engine/phase3`, `4bd5fdc`, separate worktree) and this PR.
+  - **Bake:** the `Probes:` time (tracer build included; it reads 400 to 499 ms) is 1.80 to 1.87 s in 9 of 10 runs and 2.10 s once (DX12 run 4); medians 1.815 s on Vulkan and 1.865 s on DX12. Limit 2.5 s. Earlier single runs read 1.57 to 1.75 s.
+  - **Start to first frame** (wall time of a `--capture` at 2560x1440, golden pose, which ends after one frame is saved), median of 5: Vulkan 0.999 s to 2.949 s (**+1.95 s**), DX12 1.444 s to 3.377 s (**+1.93 s**). Limit +2.5 s. The extra 0.1 s over the bake is building and uploading the atlases.
+  - **Frame unchanged:** byte-identical captures (above), and the bench at 2560x1440, 600 frames, heater on in both (median of the run medians in ms, range in brackets):
+
+  | Backend | Pose | GPU frame: parent | PR | main pass: parent, PR | CPU frame: parent, PR |
+  |---|---|---|---|---|---|
+  | Vulkan | golden | 0.4987 (0.4946 to 0.5038) | 0.5007 (0.4936 to 0.5028) | 0.3123, 0.3123 | 0.870, 0.864 |
+  | DX12 | golden | 0.5028 (0.5018 to 0.5038) | 0.5018 (0.5007 to 0.5028) | 0.3328, 0.3328 | 1.014, 0.921 |
+  | Vulkan | default | 0.2959 (0.2959 to 0.2959) | 0.2959 (0.2949 to 0.2970) | 0.1157, 0.1157 | 0.674, 0.648 |
+  | DX12 | default | 0.2826 (0.2826 to 0.2847) | 0.2836 (0.2836 to 0.2847) | 0.1188, 0.1198 | 0.841, 0.826 |
+
+  The shadow pass reads 0.131 to 0.134 ms in both. **In a debug build the bake is slow**: about 10 s for Sponza and 7 s for the teapot, so `cargo run` and the debug captures of `verify.ps1` start that much later (`--probes off` skips it while the frame does not read the probes). `verify.ps1 furnace` (Vulkan) and `shadow` (DX12) still pass: 1.0000 for all 12 spheres; 0.368 and 1.000. `verify.ps1 imports` passes (no new DLLs). The release exe grew by 6,144 bytes, from 33,213,952 (parent, built in the worktree) to 33,220,096.
 
 ## 3.2 `probe-gi`: light the scene from the probes
 
@@ -383,3 +412,8 @@ All under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/ph
 - Anti-aliasing: `aa/`.
 - Shadow scores: `val/`.
 - GPU benches: `gpuproto_out/bench/summary_*.md`, with scripts in `gpuproto/proto_scripts/`.
+
+3.1's checks are under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p31/`:
+
+- Probe scores: `scripts/score.sh <exe> <backend> <out> ddgi|plain [flags]` captures the six poses with `--probes-debug`, sums the reference components with `imgcheck add`, and scores ours and the prototype's images. Seed 1: `ddgi_vk_blur/`, `plain_vk_blur/`, `ddgi_dx12/`, `plain_dx12/`; other seeds: `ddgi_vk_s<n>/`, `plain_vk_s<n>/` (a temporary seed override, not in the code), and the prototype's `proto<seed>/`; all scores in `seeds.txt`.
+- Perf: `perf.csv` (`scripts/perf.sh`), `startup.csv` (`scripts/startup.sh`), `readcost.csv`.
