@@ -22,10 +22,11 @@ At the end of phase 3:
 | 3.0 `trace-core` | trunk | new `src/trace.rs` (BVH, path tracer), `src/main.rs`, `src/capture.rs`, `src/renderer.rs` (HDR readback only), `tools/imgcheck/`, `.claude/skills/verify-renderer/` | no |
 | 3.1 `probe-bake` | 3.0 | new `src/probes.rs`, `src/trace.rs`, `src/main.rs`, `src/renderer.rs` (upload only) | no |
 | 3.2 `probe-gi` | 3.1 | `src/shader.wgsl`, `src/renderer.rs`, `src/probes.rs`, `tests/golden/` | **yes**, the look changes |
-| 3.3 `auto-exposure` | 3.2 | new compute shader, `src/renderer.rs`, `src/tonemap.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/` | **yes**, the look changes |
+| 3.2b `probe-denoise` | 3.2 | `src/probes.rs`, `src/trace.rs`, `tests/golden/` | **yes**, the look changes |
+| 3.3 `auto-exposure` | 3.2b | new compute shader, `src/renderer.rs`, `src/tonemap.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/` | **yes**, the look changes |
 
 ```text
-3.0 trace-core -> 3.1 probe-bake -> 3.2 probe-gi -> 3.3 auto-exposure
+3.0 trace-core -> 3.1 probe-bake -> 3.2 probe-gi -> 3.2b probe-denoise -> 3.3 auto-exposure
 ```
 
 Every PR also updates `docs/CHANGELOG.md` and, where the layout changes, the "Code layout" part of `CLAUDE.md`.
@@ -359,11 +360,26 @@ Why: this is where the image changes. In the prototype it takes the golden pose 
 - **Recommendation: (c).** The misses are inside the seed spread (up to 0.04 at the plants pose), so more rays buy back the limits but not the look, and (b) costs 1.4 s of load time on every start. 3.3's auto exposure opens the interior by 4 to 10 EV, which is where the noise shows, so the noise work belongs before it.
 - **Answer (operator, 2026-12-24): (c).** Keep 256 rays and the load-time limit, and add a PR before 3.3 that lowers the probe noise at the same bake cost (3.2b `probe-denoise`).
 
+## 3.2b `probe-denoise`: less noise in the probes at the same bake cost
+
+Why: 3.3 opens the interior by 4 to 10 EV, and at +9.75 EV the arcade shows the probe noise as bluish and dark blotches on the floor and vaults that the reference lacks (3.2 review set, `06_arcade_auto.png`). More rays soften the blotches but do not remove them, and 512 rays already break the load-time limit (decision 5). The operator chose to lower the noise at the same bake cost (3.2's question, answer (c)).
+
+- [ ] Depends on: 3.2. Branch `engine/p3.2b-probe-denoise` from `engine/phase3` (`9a849d6`).
+- [ ] Files: `src/probes.rs`, `src/trace.rs`, `tests/golden/`. The shader only if the measurements justify it.
+- [ ] Change: picked by measurement, not by guess. Candidates, alone or combined: (a) reuse the probes for the bounces after the first hit (DDGI's multi-bounce: each probe ray's hit gets the sun and its own emission plus the previous pass's probe irradiance there, iterated a few times, instead of a random path of up to 10 bounces); (b) better sampling of what the rays hit (next-event estimation, stratification); (c) a spatial filter across neighbouring probes after the bake that does not leak light through walls; (d) anything else with a clear measured win. The PR reports each candidate's noise, bake time and reference scores, and its arcade auto-exposed image next to 3.2's and the reference.
+- [ ] Result you see: the arcade and the other inside poses, auto-exposed, without the blotches; the same overall light as 3.2.
+- [ ] Unit: a uniform sky without geometry still gives every probe the sky's SH9; a closed box still gives zero; two bakes are identical; whatever the winner adds (for example: the multi-bounce iteration converges in a white furnace-like scene).
+- [ ] Live, noise: the **seed spread**, `|ln(a / b)|` of each probe's irradiance between two bakes that differ only in the seed (1 and 2), over the probes active in both; about the relative difference when small, and 0.69 for a factor of 2. Two numbers, the median and the 90th percentile. Both must be at most half of 3.2's (what 4 times the rays would give, if the noise falls as one over the square root of the rays).
+- [ ] Live, reference: `verify.ps1 reference` on both backends (cached reference): the 3.2 limits (prototype + 0.02), and no pose worse than 3.2 by more than the reference's noise (`-BaseScores` with 3.2's `scores.json`, 0.015). DX12 within 0.005 of Vulkan.
+- [ ] Live, others: `verify.ps1 furnace` on both backends (1% and 3%), `verify.ps1 shadow`, both goldens recaptured, and `--probes off` still byte-identical to the 2.7 goldens.
+- [ ] Perf: the bake no slower than 3.2's (median of 5, release) and start to first frame within decision 5 (+2.5 s); the main pass within the phase 1 rule against 3.2 (5 alternating runs, heater on).
+- [ ] Review: you look at the arcade and the other poses auto-exposed, 3.2 against 3.2b against the reference.
+
 ## 3.3 `auto-exposure`: expose for the scene
 
 Why: after 3.2 the interior is 3 to 8 EV darker at EV100 15 (table above). UE5's default look includes histogram auto exposure. Moved forward from phase 4, if the operator agrees (question 3).
 
-- [ ] Depends on: 3.2.
+- [ ] Depends on: 3.2b.
 - [ ] Files: new `src/exposure.wgsl`, `src/renderer.rs`, `src/tonemap.rs`, `src/main.rs`, `src/capture.rs`, `tests/golden/`.
 - [ ] Change:
   - **Metering:** a compute pass builds a 64-bin log-luminance histogram of the HDR target, takes the mean of a middle percentile band, and moves the exposure toward its target at a set speed up and down, within a clamp range. The band, speeds and range start from UE5's defaults (from memory about 10% to 90%, 3 EV/s up and 1 EV/s down; the PR checks them against UE5's documentation). The renderer then pre-exposes with last frame's value, keeping lights inside `Rgba16Float`.
