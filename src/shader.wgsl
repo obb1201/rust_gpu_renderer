@@ -13,10 +13,12 @@
 // Shading follows glTF 2.0 Appendix B (metallic-roughness), lit by one sun, which
 // the shadow map blocks, and the sky (image-based lighting with the split sum:
 // environment.rs builds the prefiltered cube, the DFG table and the SH9
-// coefficients). Light values arrive
+// coefficients). The probe volume (probes.rs) replaces the SH9 sky's diffuse
+// light with the sky each point can see plus bounced light, and scales the sky
+// reflection to match. Light values arrive
 // pre-exposed (see brdf.rs), so the result is close to 1 for a sunlit white
-// surface. brdf.rs has a CPU copy of the BRDF functions for tests: keep the two in
-// step.
+// surface. brdf.rs has a CPU copy of the BRDF functions for tests, and probes.rs
+// one of `probe_irradiance`: keep them in step.
 
 // What one draw (one instance of a mesh) needs. Must match `DrawData` in renderer.rs:
 // two mat4x4, 128 bytes.
@@ -418,13 +420,25 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
 
     // The sky, with the split sum (Karis 2013): the specular lobe reflects `spec` of
     // the prefiltered sky in the mirror direction, and the diffuse layer gets what
-    // the lobe leaves, `1 - spec`, of the SH9 sky light. Occlusion darkens only the
-    // sky term.
+    // the lobe leaves, `1 - spec`, of the sky light. Occlusion darkens only the sky
+    // term. With probes, the diffuse layer gets the probes' light instead of the
+    // unoccluded SH9 sky: the sky each point can see plus the light bounced to it.
+    // The reflection is scaled by how much of the open sky's light the probes see
+    // there (Lagarde and de Rousiers 2014, 4.9.4), so it darkens under a roof too.
+    // The clamp keeps a few bright bounce probes from making reflections glow.
     let r = reflect(-v, n);
     let level = roughness * SKY_LEVELS_MAX;
     let prefiltered = textureSampleLevel(sky_specular, sky_sampler, r, level).rgb * frame.stored_to_hdr;
-    let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * sky_irradiance(n);
-    let sky_specular_light = spec * energy * prefiltered;
+    let open_sky = sky_irradiance(n);
+    var diffuse_light = open_sky;
+    var reflection_scale = vec3<f32>(1.0);
+    if probes.mode != 0u {
+        diffuse_light = probe_irradiance(in.world_position, n, v) * frame.exposure;
+        let ratio = clamp(diffuse_light / max(open_sky, vec3<f32>(1e-8)), vec3<f32>(0.0), vec3<f32>(4.0));
+        reflection_scale = select(vec3<f32>(0.0), ratio, open_sky > vec3<f32>(1e-8));
+    }
+    let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * diffuse_light;
+    let sky_specular_light = spec * energy * prefiltered * reflection_scale;
     let occlusion_texel = textureSample(occlusion_texture, material_sampler, in.uv).r;
     let occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
     let ambient = (sky_diffuse + sky_specular_light) * occlusion;

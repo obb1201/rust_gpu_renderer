@@ -353,7 +353,8 @@ impl Renderer {
     /// The tone mapping starts at `Tone::default()`. Change it with `set_tone`.
     /// `env` is the sky drawn behind the scene, and its sun lights the scene. A sky
     /// without a sun (`--env uniform:<nits>`) gives no sunlight. `probes` are
-    /// uploaded for the shader (which reads them only with `probes.debug` so far).
+    /// uploaded for the shader, which lights the scene from them unless their mode is
+    /// `Off`.
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,

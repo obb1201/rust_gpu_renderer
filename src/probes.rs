@@ -69,8 +69,9 @@ const MAX_DISTANCE_SPACINGS: f32 = 1.5;
 /// The seed of every bake. The same scene, sky and grid give the same probes.
 const SEED: u64 = 1;
 
-/// Which light the shader takes its diffuse sky light from (`--probes`). PR 3.2
-/// makes the shader read the probes; until then only `--probes-debug` does.
+/// Which light the shader takes its diffuse sky light from (`--probes`), and what
+/// scales its sky reflection: nothing with `Off`, the probes' share of the open
+/// sky's light otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProbeMode {
     /// No probes and no bake: the sky's SH9 light, unoccluded.
@@ -778,6 +779,375 @@ mod tests {
             worst < 0.08 && mean < 0.017,
             "error of the peak: worst {worst}, mean {mean}"
         );
+    }
+
+    /// One atlas as the GPU holds and reads it: half floats, one layer per grid z,
+    /// read bilinearly with clamp to edge, as `sky_sampler` does.
+    struct CpuAtlas {
+        width: usize,
+        height: usize,
+        texels: Vec<[f32; 4]>,
+    }
+
+    impl CpuAtlas {
+        fn new(grid: &ProbeGrid, tile: u32, texels: Vec<[f32; 4]>) -> CpuAtlas {
+            let half = |x: f32| crate::capture::f16_to_f32(f32_to_f16(x));
+            CpuAtlas {
+                width: (grid.counts[0] * tile) as usize,
+                height: (grid.counts[1] * tile) as usize,
+                texels: texels.into_iter().map(|t| t.map(half)).collect(),
+            }
+        }
+
+        fn irradiance(volume: &ProbeVolume) -> CpuAtlas {
+            CpuAtlas::new(
+                &volume.grid,
+                IRRADIANCE_TEXELS + 2,
+                irradiance_atlas(volume),
+            )
+        }
+
+        fn depth(volume: &ProbeVolume) -> CpuAtlas {
+            let texels = depth_atlas(volume)
+                .iter()
+                .map(|&[m, s]| [m, s, 0.0, 0.0])
+                .collect();
+            CpuAtlas::new(&volume.grid, DEPTH_TEXELS + 2, texels)
+        }
+
+        fn sample(&self, [u, v]: [f32; 2], layer: usize) -> [f32; 4] {
+            let (w, h) = (self.width as i64, self.height as i64);
+            let fx = u * w as f32 - 0.5;
+            let fy = v * h as f32 - 0.5;
+            let (x0, y0) = (fx.floor(), fy.floor());
+            let (tx, ty) = (fx - x0, fy - y0);
+            let at = |x: i64, y: i64| {
+                let (x, y) = (x.clamp(0, w - 1), y.clamp(0, h - 1));
+                self.texels[layer * self.width * self.height + (y * w + x) as usize]
+            };
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            std::array::from_fn(|c| {
+                let top = at(x0, y0)[c] + (at(x0 + 1, y0)[c] - at(x0, y0)[c]) * tx;
+                let bottom = at(x0, y0 + 1)[c] + (at(x0 + 1, y0 + 1)[c] - at(x0, y0 + 1)[c]) * tx;
+                top + (bottom - top) * ty
+            })
+        }
+
+        /// `probe_atlas_uv` in shader.wgsl.
+        fn uv(&self, tile: [i32; 3], d: Vec3, interior: u32) -> [f32; 2] {
+            let [u, v] = oct_encode(d);
+            let n = interior as f32;
+            [
+                (tile[0] as f32 * (n + 2.0) + 1.0 + u * n) / self.width as f32,
+                (tile[1] as f32 * (n + 2.0) + 1.0 + v * n) / self.height as f32,
+            ]
+        }
+    }
+
+    /// A CPU copy of `probe_irradiance` in shader.wgsl: irradiance / π in nits at
+    /// `p` with normal `n`, seen along `v`, from the 8 probes around it.
+    fn probe_irradiance(
+        grid: &ProbeGrid,
+        irradiance: &CpuAtlas,
+        depth: &CpuAtlas,
+        mode: ProbeMode,
+        p: Vec3,
+        n: Vec3,
+        v: Vec3,
+    ) -> [f32; 3] {
+        let ddgi = mode == ProbeMode::Ddgi;
+        let bias = if ddgi {
+            (n * 0.2 + v * 0.8) * (0.3 * grid.spacing)
+        } else {
+            Vec3::new(0.0, 0.0, 0.0)
+        };
+        let q = p + bias;
+        let g = (q - grid.origin) / grid.spacing;
+        let g = [g.x, g.y, g.z];
+        let (mut sum, mut weight_sum) = ([0f32; 3], 0f32);
+        for i in 0..8 {
+            let corner = [i & 1, (i >> 1) & 1, (i >> 2) & 1];
+            let c: [i32; 3] = std::array::from_fn(|k| g[k].floor() as i32 + corner[k]);
+            if (0..3).any(|k| c[k] < 0 || c[k] >= grid.counts[k] as i32) {
+                continue;
+            }
+            let mut w: f32 = (0..3)
+                .map(|k| {
+                    let t = g[k] - g[k].floor();
+                    if corner[k] == 1 { t } else { 1.0 - t }
+                })
+                .product();
+            let e = irradiance.sample(irradiance.uv(c, n, IRRADIANCE_TEXELS), c[2] as usize);
+            if ddgi {
+                let probe =
+                    grid.origin + Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) * grid.spacing;
+                let facing = ((probe - p).normalize().dot(n) + 1.0) * 0.5;
+                let mut visibility = facing * facing + 0.2;
+                let to_point = q - probe;
+                let r = to_point.length();
+                let [mean, square, ..] = depth.sample(
+                    depth.uv(c, to_point / r.max(1e-6), DEPTH_TEXELS),
+                    c[2] as usize,
+                );
+                if r > mean {
+                    let variance = (square - mean * mean).abs();
+                    let chebyshev = variance / (variance + (r - mean) * (r - mean));
+                    visibility *= (chebyshev * chebyshev * chebyshev).max(0.05);
+                }
+                w *= visibility.max(1e-6);
+                if w < 0.2 {
+                    w *= w * w / 0.04;
+                }
+                w *= e[3];
+            }
+            for ch in 0..3 {
+                sum[ch] += e[ch] * w;
+            }
+            weight_sum += w;
+        }
+        if weight_sum > 0.0 {
+            sum.map(|s| s / weight_sum)
+        } else {
+            [0.0; 3]
+        }
+    }
+
+    fn random_direction(rng: &mut Rng) -> Vec3 {
+        let z = 1.0 - 2.0 * rng.next_f32();
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let phi = TAU * rng.next_f32();
+        Vec3::new(r * phi.cos(), r * phi.sin(), z)
+    }
+
+    #[test]
+    fn probes_in_a_uniform_sky_light_like_the_sky() {
+        // The shader's diffuse light is the probes' irradiance and its reflection
+        // scale is that over the sky's irradiance: both must leave today's shading
+        // as it is when every probe sees the open sky.
+        let scene = empty_scene();
+        let env = Environment::uniform(1000.0);
+        let world = World::new(&scene, &env, 1.0);
+        let volume = bake(&world, small_grid());
+        let (irradiance, depth) = (CpuAtlas::irradiance(&volume), CpuAtlas::depth(&volume));
+        let sky = environment::irradiance_coefficients(&env.sh);
+        let mut rng = Rng::new(9);
+        for mode in [ProbeMode::Plain, ProbeMode::Ddgi] {
+            for k in 0..500 {
+                let p = Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32())
+                    - Vec3::new(0.5, 0.5, 0.5);
+                let (n, v) = (random_direction(&mut rng), random_direction(&mut rng));
+                let got = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v);
+                let want = environment::eval_irradiance(&sky, n);
+                for ch in 0..3 {
+                    let ratio = got[ch] / want[ch];
+                    // Half floats keep 11 bits, and the bake's SH9 is within 1e-3.
+                    assert!(
+                        (ratio - 1.0).abs() < 2e-3,
+                        "{mode:?} point {k}: ratio {ratio}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Probes with random light, depth moments and inactive ones, so every branch of
+    /// the weights runs: 4 x 3 x 3 probes 0.5 apart.
+    fn random_volume(rng: &mut Rng) -> ProbeVolume {
+        let grid = ProbeGrid {
+            origin: Vec3::new(-1.0, -0.5, -0.5),
+            spacing: 0.5,
+            counts: [4, 3, 3],
+        };
+        let sh = (0..grid.len())
+            .map(|_| {
+                std::array::from_fn(|k| {
+                    let scale = if k == 0 { 4.0 } else { 1.0 };
+                    std::array::from_fn(|_| scale * (rng.next_f32() - 0.3))
+                })
+            })
+            .collect();
+        // Distances that change smoothly with direction, as real walls give: the
+        // GPU's bilinear weights have only 8 fractional bits, and texels that jump
+        // at random make the cubed Chebyshev term amplify that to several percent.
+        let mut depth = Vec::new();
+        for _ in 0..grid.len() {
+            let axis = random_direction(rng);
+            let near = 0.3 + 0.2 * rng.next_f32();
+            let variance = 0.01 * rng.next_f32();
+            for t in 0..DEPTH_TEXELS * DEPTH_TEXELS {
+                let d = texel_direction(t % DEPTH_TEXELS, t / DEPTH_TEXELS, DEPTH_TEXELS);
+                let mean = near + 0.25 * d.dot(axis);
+                depth.push([mean, mean * mean + variance]);
+            }
+        }
+        let active = (0..grid.len()).map(|_| rng.next_f32() > 0.2).collect();
+        ProbeVolume {
+            grid,
+            sh,
+            depth,
+            active,
+        }
+    }
+
+    /// Runs the shader's `probe_irradiance` on the GPU for each `(p, n, v)`, or
+    /// `None` without a GPU.
+    fn gpu_probe_irradiance(
+        volume: &ProbeVolume,
+        mode: ProbeMode,
+        queries: &[[Vec3; 3]],
+    ) -> Option<Vec<[f32; 3]>> {
+        let instance = crate::renderer::create_instance();
+        let gpu = pollster::block_on(crate::renderer::open_gpu(&instance, None)).ok()?;
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let source = format!(
+            "{}\n{}",
+            include_str!("shader.wgsl"),
+            r#"
+@group(0) @binding(8) var<storage, read> queries: array<mat3x4<f32>>;
+@group(0) @binding(9) var<storage, read_write> answers: array<vec4<f32>>;
+@compute @workgroup_size(64)
+fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&queries) {
+        let q = queries[id.x];
+        answers[id.x] = vec4<f32>(probe_irradiance(q[0].xyz, q[1].xyz, q[2].xyz), 0.0);
+    }
+}
+"#
+        );
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("probe test"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("probe test"),
+            layout: None,
+            module: &module,
+            entry_point: Some("probe_test"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let textures = ProbeTextures::new(device, queue, Some(volume), mode);
+        // The sky's sampler (environment.rs): linear, clamp to edge.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let input: Vec<f32> = queries
+            .iter()
+            .flat_map(|q| q.iter().flat_map(|d| [d.x, d.y, d.z, 0.0]))
+            .collect();
+        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&input),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let size = (queries.len() * 16) as u64;
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: textures.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&textures.irradiance),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&textures.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups((queries.len() as u32).div_ceil(64), 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, size);
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mapped = readback.get_mapped_range(..).unwrap();
+        let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        Some(values.iter().map(|&[r, g, b, _]| [r, g, b]).collect())
+    }
+
+    #[test]
+    fn the_shader_weights_probes_as_the_cpu_copy() {
+        let mut rng = Rng::new(11);
+        let volume = random_volume(&mut rng);
+        let (irradiance, depth) = (CpuAtlas::irradiance(&volume), CpuAtlas::depth(&volume));
+        // Points over the grid and a little past its edges, where probes drop out.
+        let queries: Vec<[Vec3; 3]> = (0..4096)
+            .map(|_| {
+                let p = Vec3::new(
+                    -1.1 + 1.7 * rng.next_f32(),
+                    -0.6 + 1.2 * rng.next_f32(),
+                    -0.6 + 1.2 * rng.next_f32(),
+                );
+                [p, random_direction(&mut rng), random_direction(&mut rng)]
+            })
+            .collect();
+        for mode in [ProbeMode::Plain, ProbeMode::Ddgi] {
+            let Some(gpu) = gpu_probe_irradiance(&volume, mode, &queries) else {
+                eprintln!("no GPU: skipped");
+                return;
+            };
+            let mut errors: Vec<f32> = queries
+                .iter()
+                .zip(&gpu)
+                .map(|(&[p, n, v], got)| {
+                    let want = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v);
+                    let peak = want.iter().fold(0.05f32, |m, &x| m.max(x));
+                    (0..3)
+                        .map(|ch| (got[ch] - want[ch]).abs() / peak)
+                        .fold(0.0, f32::max)
+                })
+                .collect();
+            errors.sort_by(f32::total_cmp);
+            let median = errors[errors.len() / 2];
+            let p99 = errors[errors.len() * 99 / 100];
+            println!(
+                "{mode:?}: median {median}, p99 {p99}, worst {}",
+                errors[errors.len() - 1]
+            );
+            // A mutation of any one constant of the DDGI weights (0.2, 0.05, 0.04, 0.3)
+            // makes p99 0.08 to 0.8.
+            assert!(
+                median < 1e-3 && p99 < 0.02,
+                "{mode:?}: median {median}, p99 {p99}"
+            );
+        }
     }
 
     #[test]
