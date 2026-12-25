@@ -33,6 +33,7 @@
 //! instead of the prototype's 8, see `IRRADIANCE_TEXELS`.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use wgpu::util::DeviceExt;
@@ -372,11 +373,14 @@ fn bake_with(world: &World, grid: ProbeGrid, seed: u64, passes: u32) -> ProbeVol
         active: traced.iter().map(|t| t.active).collect(),
     };
     // The probes that light each hit depend only on the depth moments, so they are
-    // found once; each pass then only reads the light of the last.
+    // found once; each pass then only reads the light of the last. Each probe's
+    // traced hits are freed as soon as they are packed, so the two copies (over a
+    // gigabyte each at spacing 0.05) are not held at once.
+    let traced: Vec<Mutex<Vec<(Vec3, Bounce)>>> =
+        traced.into_iter().map(|t| Mutex::new(t.bounces)).collect();
     let bounces: Vec<Vec<PackedBounce>> = parallel::map(&probes, |&i| {
-        traced[i]
-            .bounces
-            .iter()
+        let hits = std::mem::take(&mut *traced[i].lock().unwrap());
+        hits.iter()
             .map(|(d, b)| PackedBounce::new(*d, b, volume.lookup(b.point, b.normal, -*d)))
             .collect()
     });
