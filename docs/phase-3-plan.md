@@ -305,23 +305,58 @@ Why: rank 1 and 2. Probes are the only measured technique that captures sky visi
 
 Why: this is where the image changes. In the prototype it takes the golden pose from 0.482 to 0.078 (EV15) and from 0.772 to 0.312 (auto-exposed).
 
-- [ ] Depends on: 3.1.
-- [ ] Files: `src/shader.wgsl`, `src/renderer.rs`, `src/probes.rs`, `tests/golden/`.
-- [ ] Change:
-  - **Diffuse:** the sky diffuse term `(1 - metallic)(1 - specular albedo) · base · sky_irradiance(n)` takes its irradiance from the probes instead: 8 probes, DDGI weights, bias `(0.2 n + 0.8 v) · 0.3 · spacing`.
-  - **Specular:** the sky reflection is multiplied by `clamp(probe irradiance / sky_irradiance(n), 0, 4)` per channel.
+- [x] Depends on: 3.1. Branch `engine/p3.2-probe-gi` from `engine/phase3` (`28531be`).
+- [x] Files: `src/shader.wgsl`, `src/renderer.rs` (a doc comment only), `src/probes.rs`, `tests/golden/`. **Changed: also `.claude/skills/verify-renderer/`**: `verify.ps1 shadow` captures the exe under test with `--probes off`, see the live box.
+- [x] Change: built as described, with these details.
+  - **Diffuse:** with `--probes plain` or `ddgi` (default `ddgi`), `shade` takes the diffuse sky term's irradiance from 3.1's `probe_irradiance(p, n, v)` times `exposure` (the probes are stored in nits) instead of `sky_irradiance(n)`. The probe read needed no rebuild: 3.1's octahedral atlases already read one bilinear irradiance fetch and one depth fetch per probe.
+  - **Specular:** the sky reflection is multiplied by `clamp(E / sky_irradiance(n), 0, 4)` per channel, `E` the probe irradiance; 0 where the SH9 sky gives no light (below 1e-8), as the prototype's `ratio` did.
   - **Occlusion texture:** still scales both terms.
-  - **Shader shape:** first rebuild the probe read so it fits **0.35 ms** of main pass at the golden pose, against 0.61 ms measured for the prototype layout. Try an octahedral irradiance atlas (one bilinear fetch per probe) and packing the depth moments next to it. If DDGI weights cannot fit 0.35 ms, use plain trilinear SH9 (0.09 ms). It scored better at the golden pose and worse at the arcade, floor and default poses. Record both scores and costs.
-- [ ] Result you see: the arcades in shade, warm bounce light from the sunlit floor on the columns and curtains, darker reflections under the roofs. At EV100 15 the inside is much darker than today (see 3.3).
-- [ ] Unit: the uniform-sky probe test from 3.1 gives today's shading exactly (ratio 1). The CPU copy of the weights matches the shader's.
-- [ ] Live, reference:
-  - `verify.ps1 reference`: every pose at most its prototype score plus 0.02 at EV15 and auto-exposed (golden 0.098 and 0.332, arcade 0.025 and 0.412, floor 0.101 and 0.227, atrium 0.119 and 0.366, plants 0.101 and 0.367, default 0.027 and 0.028);
-  - no pose worse than today;
-  - DX12 against Vulkan at most 0.02.
-- [ ] Live, furnace: the furnace still reads 1.000 within 1%; probes in a uniform sky with white spheres must not darken them.
-- [ ] Live, goldens: recapture both.
-- [ ] Perf: main pass at most +0.35 ms at the golden pose on both backends (prototype DDGI 0.61, plain 0.09). The frame stays under the 2.0 ms phase budget.
-- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference.
+  - **`--probes off`:** the branch is on the `probes.mode` uniform, and mode 0 keeps `sky_irradiance(n)` and a scale of 1. Its Vulkan debug captures are byte-identical to both 2.7 goldens (`cmp` of the PNG files), so `off` is exactly today's shading. It costs 0.008 ms (Vulkan) and 0.013 ms (DX12) of main pass against the parent (perf table).
+  - **DDGI, not plain:** DDGI fits 0.35 ms (perf box), so it stays the default. Plain stays as `--probes plain`.
+- [x] Result you see: the arcades in shade, bounce light from the sunlit floor on the columns, curtains and vaults, darker reflections under the roofs. At EV100 15 the inside is much darker than today (the golden image's arcades and far end are nearly black; see 3.3). Auto-exposed, the arcade at +9.75 EV shows the probe noise as soft blotches on the floor and walls (review set, `06_arcade_auto.png`). The teapot changes little (golden FLIP 0.0075): it stands in the open, so its probes see the sky.
+- [x] Unit: both, in `probes.rs`. **Ratio 1:** a uniform 1000-nit sky with no geometry, baked on 3 x 3 x 3 probes and read through a CPU copy of `probe_irradiance` from half-float atlases, gives the sky's irradiance at 500 random points and normals within 2e-3, in both modes, so the diffuse light equals today's and the reflection scale is 1. **CPU copy against the shader:** the test appends a compute entry point to `shader.wgsl` that calls the shader's own `probe_irradiance`, runs it on the GPU over 4096 random points (including past the grid's edges) on 4 x 3 x 3 probes with random SH9, smooth random depth moments and 20% inactive probes, and compares with the CPU copy: plain median error 2.5e-4 of the peak, p99 1.1e-3; DDGI median 3.1e-4, p99 0.0095 (worst 0.073), on Vulkan and DX12 alike; limits median 1e-3 and p99 0.02. The GPU's bilinear weights have 8 fractional bits, which the cubed Chebyshev term amplifies; with depth moments that jump at random between texels the DDGI p99 reached 0.014, so the test uses moments that change smoothly with direction, as walls give. Mutation check: changing any one DDGI constant in the CPU copy (facing 0.2 to 0.25, crush 0.04 to 0.05, bias 0.3 to 0.25, Chebyshev floor 0.05 to 0.06) makes p99 0.08 to 0.84. The test skips without a GPU. 159 renderer tests (157 before) and 27 `imgcheck` tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+- [ ] Live, reference: **two of three met; the first met at 6 of 12 scores (DDGI).** `verify.ps1 reference` against the cached reference (`target/reference/`, 3.0's 1024-sample renders), mean FLIP at 640x360, EV15 and auto-exposed, limit in brackets; the last column is today (the parent, `28531be`):
+
+  | Pose | DDGI Vulkan | DDGI DX12 | plain Vulkan | plain DX12 | today, Vulkan |
+  |---|---|---|---|---|---|
+  | golden | 0.0861 (0.098), 0.3198 (0.332) | 0.0865, 0.3200 | 0.0652, 0.3170 | 0.0654, 0.3171 | 0.4731, 0.7675 |
+  | default | 0.0124 (0.027), 0.0133 (0.028) | 0.0123, 0.0131 | 0.0203, 0.0216 | 0.0202, 0.0216 | 0.0146, 0.0157 |
+  | arcade | 0.0109 (0.025), **0.4242** (0.412) | 0.0110, 0.4241 | 0.0206, **0.4962** | 0.0206, 0.4961 | 0.6644, 0.9248 |
+  | floor | **0.1021** (0.101), **0.2455** (0.227) | 0.1021, 0.2448 | 0.0785, **0.2522** | 0.0784, 0.2518 | 0.4788, 0.6323 |
+  | atrium | 0.1045 (0.119), **0.3695** (0.366) | 0.1068, 0.3695 | 0.0839, 0.3383 | 0.0859, 0.3383 | 0.4199, 0.7234 |
+  | plants | **0.1148** (0.101), **0.4067** (0.367) | 0.1168, 0.4068 | 0.0928, **0.3957** | 0.0948, 0.3960 | 0.4119, 0.7645 |
+
+  - **Within prototype + 0.02:** DDGI misses arcade auto by 0.012, floor by 0.001 and 0.019, atrium auto by 0.004, plants by 0.014 and 0.040. Plain misses arcade auto by 0.084, floor auto by 0.025 and plants auto by 0.029.
+  - **No pose worse than today:** met by both modes; every score drops, the inside poses by 0.31 to 0.65 (`verify.ps1 reference -BaseScores` with 3.0's scores passes on both backends).
+  - **DX12 against Vulkan:** at most 0.0023 (atrium EV15). Met.
+  - **Why the misses: mostly probe noise, as 3.1 found.** The limits are one prototype bake; 256 rays leave each probe noisy (3.1: the median probe differs by 7.5% between seeds), and seed 1 is our worst seed here too. Five seeds (a temporary `SEED` override, not in the code), DDGI Vulkan, mean of the five, auto range in brackets: golden 0.0799 and 0.3154 (0.308 to 0.321), default 0.0124 and 0.0133, arcade 0.0069 and **0.4289** (0.407 to 0.450), floor 0.0857 and 0.2154 (0.205 to 0.246), atrium 0.0998 and 0.3637 (0.356 to 0.370), plants 0.0966 and **0.3823** (0.371 to 0.407). With seeds 2 to 5 only the arcade auto (two of four seeds) and plants auto miss. Plain, the same five: golden 0.0615 and 0.3124, default 0.0203 and 0.0217, arcade 0.0114 and 0.4813, floor 0.0790 and 0.2573, atrium 0.0796 and 0.3331, plants 0.0786 and 0.3674.
+  - **More rays** (temporary `RAYS` override, seed 1, DDGI Vulkan): 512 rays bake in 3.27 s instead of 1.8 s and score golden 0.0748 and 0.3050, default 0.0124 and 0.0133, arcade 0.0054 and 0.3315, floor 0.0853 and 0.2194, atrium 0.0984 and 0.3573, plants 0.0996 and **0.3799**: all within the limits except plants auto (+0.013). 1024 rays (6.6 s): golden 0.0743 and 0.3019, default 0.0123 and 0.0131, arcade 0.0063 and 0.3500, floor 0.0720 and 0.1989, atrium 0.1004 and 0.3598, plants 0.0986 and 0.3812. So the plants auto gap (+0.013 to +0.014) stays without noise, as the 3.1 live box found for the diffuse term alone; the rest is noise. 512 rays would put the load time over the operator's 2.5 s (decision 5), so this PR keeps 256 and asks (question below).
+- [x] Live, furnace: met. `verify.ps1 furnace` with the probes (a 31 x 11 x 6 volume, 1636 active, around the 12 white spheres): dielectrics 0.9938 to 1.0018, metals 0.9982 to 1.0024, identical on Vulkan and DX12 (worst 0.62% and 0.24%; limits 1% and 3%). Today's 1.0000 everywhere comes back with `--probes off`.
+- [x] Live, shadow: met with `--probes off`. **Changed: `verify.ps1 shadow` now captures the exe under test with `--probes off`.** With the probes it failed: the sunlit floor patch keeps only 0.783 of its 2.6 light (limit 0.9) and the arcade floor 0.0002, because the probes take away the sky light the atrium floor cannot see, while the sun reaches the patch as before (3.2 changes only the sky term). With `--probes off`, the 2.7 frame: 0.3679 and 1.0000 on Vulkan, 0.3678 and 0.9998 on DX12, as in 2.7.
+- [x] Live, goldens: recaptured both (Vulkan debug). Against the 2.7 goldens: Sponza mean FLIP 0.445 (88% of pixels changed), teapot 0.0075. DX12 against the new goldens: teapot 14 pixels (FLIP 3e-6), Sponza 0.0046. A second Vulkan capture is byte-identical to the new Sponza golden (the bake is deterministic).
+- [x] Perf: within both limits. Release builds, Sponza, golden pose, 2560x1440, 600 frames, heater on, 5 alternating runs of the parent (`28531be`, separate worktree) and this PR with `ddgi`, `plain` and `off`, medians of the run medians in ms (range in brackets):
+
+  | Backend | Build | GPU frame | main pass | shadow pass | CPU frame |
+  |---|---|---|---|---|---|
+  | Vulkan | parent | 0.5038 (0.4956 to 0.5079) | 0.3154 (0.3092 to 0.3174) | 0.1352 | 0.796 |
+  | Vulkan | DDGI | 0.8192 (0.8018 to 0.8233) | 0.6287 (0.6154 to 0.6318), **+0.313** | 0.1352 | 1.112 |
+  | Vulkan | plain | 0.6820 (0.6707 to 0.6851) | 0.4936 (0.4844 to 0.4946), +0.178 | 0.1352 | 0.977 |
+  | Vulkan | off | 0.5151 (0.5089 to 0.5181) | 0.3236 (0.3205 to 0.3267), +0.008 | 0.1362 | 0.809 |
+  | DX12 | parent | 0.5038 (0.5028 to 0.5048) | 0.3338 (0.3328 to 0.3348) | 0.1341 | 0.927 |
+  | DX12 | DDGI | 0.8325 (0.8315 to 0.8325) | 0.6615 (0.6605 to 0.6615), **+0.328** | 0.1352 | 1.252 |
+  | DX12 | plain | 0.6892 (0.6892 to 0.6892) | 0.5192 (0.5192 to 0.5192), +0.185 | 0.1352 | 1.110 |
+  | DX12 | off | 0.5171 (0.5161 to 0.5181) | 0.3471 (0.3461 to 0.3482), +0.013 | 0.1341 | 0.937 |
+
+  DDGI adds 0.313 and 0.328 ms of main pass (limit 0.35), plain 0.178 and 0.185. Both read more than the 3.1 debug view measured (DDGI 0.264 and 0.272, plain 0.125 and 0.127), inferred to be because `shade` already holds more live values than the debug shader, so fewer pixels run at once to hide the fetch latency (not profiled). The whole frame is 0.82 and 0.83 ms, under the 2.0 ms phase budget. The CPU frame grows by as much as the GPU frame because bench waits for the GPU after each frame. The tonemap pass reads 0.032 to 0.034 ms in every run. Load time does not change: the bake is 3.1's. `verify.ps1 imports` passes (no new DLLs); the release exe is 33,221,120 bytes, the same as the parent's (the shader text is the only change that reaches it).
+- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference. The set is in `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p32/review/` (`index.txt` lists the files): one montage per pose and exposure (before, after, reference), a 2560x1440 golden-pose pair at both exposures, and `options/` with DDGI at 256 and 512 rays, plain, and the reference side by side.
+
+**Open question for the operator (3.2): probe noise.**
+
+- Options:
+  - (a) Keep 256 rays (this PR): bake 1.8 s, load time +1.95 s. The reference limits miss at the arcade, floor, atrium and plants poses by 0.001 to 0.040, and the auto-exposed arcade shows soft blotches.
+  - (b) 512 rays: bake 3.27 s (one run), so load time about +3.4 s, over decision 5's 2.5 s. Meets every limit except plants auto (+0.013, which 1024 rays do not fix either). The blotches move and soften but stay visible at +9.75 EV (`options/arcade_auto_options.png`).
+  - (c) Keep 256 rays now and lower the noise at the same bake cost in a follow-up before 3.3 shows the interior auto-exposed, for example by tracing several paths from each probe ray's first hit, or by decision 5(b) (show SH9 lighting first and swap in a longer bake when it finishes).
+- **Recommendation: (c).** The misses are inside the seed spread (up to 0.04 at the plants pose), so more rays buy back the limits but not the look, and (b) costs 1.4 s of load time on every start. 3.3's auto exposure opens the interior by 4 to 10 EV, which is where the noise shows, so the noise work belongs before it.
 
 ## 3.3 `auto-exposure`: expose for the scene
 
@@ -417,3 +452,9 @@ All under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/ph
 
 - Probe scores: `scripts/score.sh <exe> <backend> <out> ddgi|plain [flags]` captures the six poses with `--probes-debug`, sums the reference components with `imgcheck add`, and scores ours and the prototype's images. Seed 1: `ddgi_vk_blur/`, `plain_vk_blur/`, `ddgi_dx12/`, `plain_dx12/`; other seeds: `ddgi_vk_s<n>/`, `plain_vk_s<n>/` (a temporary seed override, not in the code), and the prototype's `proto<seed>/`; all scores in `seeds.txt`.
 - Perf: `perf.csv` (`scripts/perf.sh`), `startup.csv` (`scripts/startup.sh`), `readcost.csv`.
+
+3.2's checks are under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p32/`:
+
+- Reference scores: `scripts/score.sh <exe> <backend> <out> [flags]` captures the six poses as `verify.ps1 reference` does, with any exe. `scores/<mode>_<backend>/` for seed 1 (`ddgi_vk`, `plain_vk`, `ddgi_dx12`, `plain_dx12`, `parent_vk`, `parent_dx12`), `scores/<mode>_vk_s<n>/` for seeds 2 to 5 and `scores/<mode>_vk_r512/`, `_r1024/` for more rays (temporary overrides, not in the code). The official runs are `target/verify/20261224-182002-reference-vulkan-7231/` and `20261224-184455-reference-dx12-727/`.
+- Perf: `perf/perf.csv` (`scripts/perf.sh`, logs in `perf/perf_logs/`, `perf/summarize.sh`).
+- Review set: `review/` (`index.txt`).
