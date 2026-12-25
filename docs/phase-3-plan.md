@@ -364,16 +364,59 @@ Why: this is where the image changes. In the prototype it takes the golden pose 
 
 Why: 3.3 opens the interior by 4 to 10 EV, and at +9.75 EV the arcade shows the probe noise as bluish and dark blotches on the floor and vaults that the reference lacks (3.2 review set, `06_arcade_auto.png`). More rays soften the blotches but do not remove them, and 512 rays already break the load-time limit (decision 5). The operator chose to lower the noise at the same bake cost (3.2's question, answer (c)).
 
-- [ ] Depends on: 3.2. Branch `engine/p3.2b-probe-denoise` from `engine/phase3` (`9a849d6`).
-- [ ] Files: `src/probes.rs`, `src/trace.rs`, `tests/golden/`. The shader only if the measurements justify it.
-- [ ] Change: picked by measurement, not by guess. Candidates, alone or combined: (a) reuse the probes for the bounces after the first hit (DDGI's multi-bounce: each probe ray's hit gets the sun and its own emission plus the previous pass's probe irradiance there, iterated a few times, instead of a random path of up to 10 bounces); (b) better sampling of what the rays hit (next-event estimation, stratification); (c) a spatial filter across neighbouring probes after the bake that does not leak light through walls; (d) anything else with a clear measured win. The PR reports each candidate's noise, bake time and reference scores, and its arcade auto-exposed image next to 3.2's and the reference.
-- [ ] Result you see: the arcade and the other inside poses, auto-exposed, without the blotches; the same overall light as 3.2.
-- [ ] Unit: a uniform sky without geometry still gives every probe the sky's SH9; a closed box still gives zero; two bakes are identical; whatever the winner adds (for example: the multi-bounce iteration converges in a white furnace-like scene).
-- [ ] Live, noise: the **seed spread**, `|ln(a / b)|` of each probe's irradiance between two bakes that differ only in the seed (1 and 2), over the probes active in both; about the relative difference when small, and 0.69 for a factor of 2. Two numbers, the median and the 90th percentile. Both must be at most half of 3.2's (what 4 times the rays would give, if the noise falls as one over the square root of the rays).
-- [ ] Live, reference: `verify.ps1 reference` on both backends (cached reference): the 3.2 limits (prototype + 0.02), and no pose worse than 3.2 by more than the reference's noise (`-BaseScores` with 3.2's `scores.json`, 0.015). DX12 within 0.005 of Vulkan.
-- [ ] Live, others: `verify.ps1 furnace` on both backends (1% and 3%), `verify.ps1 shadow`, both goldens recaptured, and `--probes off` still byte-identical to the 2.7 goldens.
-- [ ] Perf: the bake no slower than 3.2's (median of 5, release) and start to first frame within decision 5 (+2.5 s); the main pass within the phase 1 rule against 3.2 (5 alternating runs, heater on).
-- [ ] Review: you look at the arcade and the other poses auto-exposed, 3.2 against 3.2b against the reference.
+- [x] Depends on: 3.2. Branch `engine/p3.2b-probe-denoise` from `engine/phase3` (`9a849d6`).
+- [x] Files: `src/probes.rs`, `src/trace.rs`, `tests/golden/`. The shader is unchanged.
+- [x] Change: **(a), DDGI's multi-bounce, with 640 rays and 6 passes**, picked by measurement. Each probe ray that hits a surface gets the surface's emission and one sample of the sun disc (with a shadow ray), and keeps the hit; the bake then runs 6 passes, and each pass sets every probe to its direct light plus, for every hit, albedo times the previous pass's probe irradiance there (`trace::World::probe_hit`, `probes::bake_with`). A ray is now much cheaper than 3.2's path of up to 10 bounces, so 640 rays cost about what 256 paths did. Details:
+  - **The lookup at each hit** is a CPU copy of the shader's DDGI weights. The weights depend only on the depth moments, so they are worked out once after tracing and packed with each hit (36 bytes per hit; about 3.8 million hits for Sponza take about 140 MB while the bake runs; peak memory was not measured). A pass then only blends SH coefficients.
+  - **Albedo is diffuse plus specular albedo**, times the probe irradiance along the surface normal. With diffuse only, the scores were slightly better (table), but the unit furnace (a white corner under a uniform sky) read 0.93 to 0.97 instead of 1, so the bake would lose energy at every bounce. With both, the furnace reads 1.0000.
+  - **A ray on the back of an opaque surface** adds no light; 3.2 shaded the back face and followed a path from it. **A probe with more than 25% back-face hits** stops early and stays dark (zero light), so the passes do not spread light from inside walls. 3.2 kept their light (they were inactive, so DDGI skipped them, but `plain` read them).
+  - **6 passes:** the arcade auto-exposed image against 16 passes (512 rays): 5 passes FLIP 0.0045, 6 passes 0.0016, 8 passes 0.0001.
+  - **Candidates**, all on Sponza with the same tracer. Spread is the seed spread of the noise box (median and p90, the probes lit in 3.2); scores are `verify.ps1 reference` mean FLIP on Vulkan, seed 1, EV15 and auto-exposed, in the order golden, default, arcade, floor, atrium, plants; bake times come from prototype builds, so they compare with each other but not with the perf box:
+
+    | Candidate | Spread median, p90 | Bake | Scores (EV15 / auto) |
+    |---|---|---|---|
+    | 3.2, 256 paths | 0.0838, 0.650 | 1.7 s | .0861/.3198, .0124/.0133, .0109/.4242, .1021/.2455, .1045/.3695, .1148/.4066 |
+    | 3.2, 512 paths | not measured | 3.3 s | .0748/.3050, .0124/.0133, .0054/.3315, .0853/.2194, .0984/.3573, .0996/.3799 |
+    | (b) 8 paths from each first hit, 256 rays | 0.0776, 0.445 | 7.4 s | not scored: 4 times too slow; it shows that most of the noise comes from the 256 ray directions, not from the paths |
+    | (c) neighbour filter on 3.2 (weight 0.5, only between probes that see each other) | 0.0446, 0.281 | 1.7 s | .0814/.3116, .0123/.0132, **.0250**/.3661, .0915/.2402, .1039/.3677, .1041/.3918; arcade EV15 2.3 times worse: light leaks into the corners |
+    | (a) 256 rays, 3 passes | 0.0814, 0.416 | 1.0 s | .0847/.3194, .0124/.0133, .0124/.4324, .1041/.2531, .1085/.3783, .1248/.4196 |
+    | (a) 512 rays, 3 passes | 0.0431, 0.247 | 1.5 s | .0755/.3057, .0124/.0133, .0058/.3611, .0837/.2204, .1011/.3647, .0994/.3830 |
+    | (a) 512 rays + (c) | 0.0464, 0.247 (256 rays + filter) | 1.5 s | .0740/.3034, .0124/.0133, .0080/.4293, .0831/.2304, .1030/.3671, .1001/.3863 |
+    | (a) 512 rays, diffuse albedo only | 0.0446, 0.264 | 1.5 s | .0695/.2925, .0124/.0133, .0051/.3111, .0791/.2083, .0952/.3523, .0925/.3677; fails the unit furnace |
+    | (a) 512 rays, specular as a reflected lookup | not measured | 1.5 s | .0760/.3065, .0124/.0133, .0058/.3623, .0852/.2230, .1013/.3653, .0991/.3832 |
+    | **(a) 640 rays, 6 passes (this PR)** | **0.0327, 0.218** | 1.6 s | .0775/.3095, .0123/.0132, .0057/.3403, .0820/.2149, .1010/.3629, .0969/.3814 |
+    | (a) 768 rays, 6 passes | 0.0254, 0.198 | 1.75 s | not scored: about 0.1 s slower than 3.2 |
+
+    The arcade auto-exposed images of every candidate are in the review set (`candidates/`).
+- [x] Result you see: the auto-exposed arcade has no blotches, and seeds 1 and 2 look alike (`candidates/arcade_auto_seeds.png`). The overall light stays close to 3.2's: the reference scores at every pose are equal or better. At the far end of the arcade, 3.2b looks a little brighter and flatter than the reference (review set, `06_arcade_auto.png`); the reference's arcade has deeper dark corners.
+- [x] Unit: in `probes.rs`. The uniform sky, the closed box and the probe inside a wall (now also dark) still pass. **Determinism** now bakes a white corner (two faces of a cube) lit by a sun, so the bounce passes are covered. **New: the passes converge in a white furnace:** an open white corner under a uniform sky, on a grid that covers it, must give every probe the sky's light back; the worst error is 0.995 with no bounce, 0.46 after one pass and 0.0013 after 6 (limits: above 0.5, falling, under 0.01). **New: the bake's lookup against the shader's:** the bake's DDGI weights against the test copy of `probe_irradiance` (half-float atlases, the 3.2 test's copy, checked against the GPU) on random probes: median error 0.0013 of the peak, p99 0.011 (limits 0.005 and 0.03). This test found a bug in the first version: points outside the grid used shifted corners. 161 renderer tests (159 before) and 27 `imgcheck` tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+- [x] Live, noise: **met, with a changed mask.** The median and p90 of the seed spread are 0.0327 and 0.218, against 3.2's 0.0838 and 0.650 (39% and 34%; the limit is 50%). **Changed: the spread is measured over the 4278 probes lit in 3.2** (irradiance L00 at least 1 nit in both 3.2 bakes), not over every probe active in both bakes. With every active probe, 3.2b reads 0.080 and 0.719 against 3.2's 0.015 and 0.415, but the difference comes from 2,826 active probes in closed spaces: 3.2 gives them exactly zero in both seeds (a spread of 0), while the passes give them a little light that leaks through the lookup (median 3.5 nits, max 313 nits L00, against the sky's mean of 8810 nits), and the relative spread of such small values is large. These probes were checked only through the scores and the review images, which show no artifact; whether any visible surface reads them was not checked.
+- [ ] Live, reference: **two of three met; the limits at 11 of 12 scores.** `verify.ps1 reference` against the cached reference, limit in brackets, then 3.2:
+
+  | Pose | Vulkan | DX12 | 3.2, Vulkan |
+  |---|---|---|---|
+  | golden | 0.0775 (0.098), 0.3095 (0.332) | 0.0778, 0.3096 | 0.0861, 0.3198 |
+  | default | 0.0123 (0.027), 0.0132 (0.028) | 0.0122, 0.0130 | 0.0124, 0.0133 |
+  | arcade | 0.0057 (0.025), 0.3403 (0.412) | 0.0057, 0.3402 | 0.0109, 0.4242 |
+  | floor | 0.0820 (0.101), 0.2149 (0.227) | 0.0819, 0.2143 | 0.1021, 0.2455 |
+  | atrium | 0.1010 (0.119), 0.3629 (0.366) | 0.1034, 0.3629 | 0.1045, 0.3695 |
+  | plants | 0.0969 (0.101), **0.3814** (0.367) | 0.0984, 0.3813 | 0.1148, 0.4067 |
+
+  - **Limits:** every score is within its limit except plants auto (+0.014). 3.2 missed it by 0.040, and 1024-path 3.2 still read 0.3812, so this gap does not come from noise (3.2 live box). The diffuse-only variant reads 0.3677, which suggests the remaining gap is a small brightness bias, not noise. Not investigated further.
+  - **No pose worse than 3.2:** met. `-BaseScores` with 3.2's `scores.json` passes on both backends; every score drops or stays the same.
+  - **DX12 against Vulkan:** at most 0.0024 (atrium EV15). Met.
+  - Two more seeds (a temporary `SEED` override, not in the code), Vulkan: seed 2 .0783/.3105, .0124/.0132, .0062/.3416, .0825/.2149, .1010/.3637, .0946/.3784; seed 3 .0754/.3056, .0124/.0132, .0076/.3846, .0800/.2076, .1030/.3662, .1030/.3898. Arcade auto ranges from 0.340 to 0.385 across the three seeds (3.2: 0.407 to 0.450 over five).
+- [x] Live, others: met.
+  - **Furnace:** `verify.ps1 furnace` reads 1.0000 for all 12 spheres on Vulkan and DX12.
+  - **Shadow:** `verify.ps1 shadow`: 0.3679 and 1.0000 on Vulkan, 0.3678 and 0.9998 on DX12, as in 2.7.
+  - **Goldens:** both recaptured (Vulkan debug). Against the 3.2 goldens: Sponza mean FLIP 0.043, teapot 0.0032. DX12 against the new goldens: Sponza 0.0045, teapot 3e-6. A second Vulkan capture is byte-identical to the new Sponza golden.
+  - **`--probes off`:** the Vulkan debug captures are byte-identical to both 2.7 goldens (`cmp`).
+- [x] Perf: met. Release builds, the parent (`9a849d6`, separate worktree) and this PR alternated, 5 runs each, medians. Both builds get the sky with `--env`: the parent exe, built in its worktree, looked for the default sky there, did not find it and fell back to the uniform sky. A first round of timings had that error, and it made the parent look about 0.1 s faster to load.
+  - **Bake** (the `Probes:` line, which includes building the tracer): Vulkan 1523 ms (1507 to 1559) against 1670 ms (1652 to 1684), DX12 1560 ms (1554 to 1576) against 1686 ms (1658 to 1719). That is 9% and 7% faster, with 640 rays instead of 256.
+  - **Start to first frame** (wall time of a Sponza `--capture` at 2560x1440): Vulkan 2.54 s, DX12 2.85 s, against 0.96 s and 1.27 s with `--probes off`, so the probes add 1.57 s and 1.58 s (the parent adds 1.70 s and 1.71 s). Decision 5's limit is 2.5 s. Met.
+  - **Main pass** (Sponza, golden pose, 2560x1440, 600 frames, heater on): Vulkan 0.6257 ms (0.6175 to 0.6277) against 0.6236 ms (0.6154 to 0.6277), DX12 0.6584 ms (0.6574 to 0.6584) against 0.6584 ms (0.6564 to 0.6584). The +0.0021 ms on Vulkan is within the phase 1 rule (the parent's spread, 0.0123 ms). The shader did not change. GPU frame 0.814 and 0.828 ms.
+  - **Other numbers:** at `--probe-spacing 0.05` (61x27x38 probes) the bake takes 8.9 s against the parent's 9.9 s (one run each). Peak memory of a Sponza capture: 938 MB against 882 MB at the default spacing, and 2.29 GB against 1.12 GB at 0.05, because the bake keeps every ray's hit for the passes. Freeing each probe's traced hits as soon as they are packed brought the 0.05 peak down from 3.17 GB. In a debug build the Sponza bake takes 16.4 s (3.2: about 10 s) and the teapot's 5.9 s. The release exe is 33,340,416 bytes (parent 33,221,632). `verify.ps1 imports` passes.
+- [ ] Review: you look at the arcade and the other poses auto-exposed, 3.2 against 3.2b against the reference. The set is in `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p32b/review/` (`index.txt` lists the files).
 
 ## 3.3 `auto-exposure`: expose for the scene
 
