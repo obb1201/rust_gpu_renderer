@@ -855,12 +855,13 @@ switch ($Command) {
             @{ Name = 'arcade_floor'; Camera = '0.6,-0.45,0.45,-90,-5'; Rect = '480,460,480,240' },
             @{ Name = 'floor_patch'; Camera = '1,-0.35,0,-90,5'; Rect = '420,655,180,60' }
         )
-        function Measure-Shadow([string]$ExeToRun, [string]$Tag) {
+        # $More adds flags for one exe only: an older -BaseExe may not know them.
+        function Measure-Shadow([string]$ExeToRun, [string]$Tag, [string[]]$More = @()) {
             $means = @{}
             foreach ($c in $checks) {
                 $png = Join-Path $runDir "$Tag-$($c.Name).png"
                 $exeArgs = @('--capture', "`"$png`"", '--size', '1280x720', '--scene', "`"$scene`"", '--camera', $c.Camera,
-                    '--tonemap', 'none', '--exposure', '-1')
+                    '--tonemap', 'none', '--exposure', '-1') + $More
                 $p = Start-Process -FilePath $ExeToRun -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
                     -RedirectStandardOutput (Join-Path $runDir "$Tag-$($c.Name)-stdout.txt") -RedirectStandardError (Join-Path $runDir "$Tag-$($c.Name)-stderr.txt")
                 if ($p.ExitCode -ne 0) { throw "$Tag capture of $($c.Name) failed ($($p.ExitCode))" }
@@ -871,7 +872,9 @@ switch ($Command) {
             }
             $means
         }
-        $after = Measure-Shadow $Exe 'after'
+        # Since 3.2 the probes also take away sky light the floor can't see (the sunlit patch keeps 78% of
+        # its 2.6 light), so the shadow map is measured with --probes off, the 2.7 frame.
+        $after = Measure-Shadow $Exe 'after' @('--probes', 'off')
         # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
         $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
         $arcade = $after.arcade_floor / $before.arcade_floor
