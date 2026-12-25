@@ -357,6 +357,7 @@ Why: this is where the image changes. In the prototype it takes the golden pose 
   - (b) 512 rays: bake 3.27 s (one run), so load time about +3.4 s, over decision 5's 2.5 s. Meets every limit except plants auto (+0.013, which 1024 rays do not fix either). The blotches move and soften but stay visible at +9.75 EV (`options/arcade_auto_options.png`).
   - (c) Keep 256 rays now and lower the noise at the same bake cost in a follow-up before 3.3 shows the interior auto-exposed, for example by tracing several paths from each probe ray's first hit, or by decision 5(b) (show SH9 lighting first and swap in a longer bake when it finishes).
 - **Recommendation: (c).** The misses are inside the seed spread (up to 0.04 at the plants pose), so more rays buy back the limits but not the look, and (b) costs 1.4 s of load time on every start. 3.3's auto exposure opens the interior by 4 to 10 EV, which is where the noise shows, so the noise work belongs before it.
+- **Answer (operator, 2026-12-24): (c).** Keep 256 rays and the load-time limit, and add a PR before 3.3 that lowers the probe noise at the same bake cost (3.2b `probe-denoise`).
 
 ## 3.3 `auto-exposure`: expose for the scene
 
