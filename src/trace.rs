@@ -1016,16 +1016,28 @@ pub struct Render {
     pub emul: Vec<Vec3>,
 }
 
-/// What a probe ray finds (`World::probe_ray`).
-pub struct ProbeSample {
-    /// The light arriving along the ray: the sky where it escapes, else what leaves
-    /// the surface it hits.
-    pub radiance: Vec3,
+/// What a probe ray finds (`World::probe_hit`).
+pub struct ProbeHit {
     /// How far the ray went: infinity where it escapes.
     pub distance: f32,
     /// It hit the back of a solid (not masked) triangle, as a ray from inside a wall
     /// does.
     pub back_face: bool,
+    /// The light arriving along the ray that does not come from the probes: the sky
+    /// where it escapes, else the hit surface's emission and the sun it reflects.
+    pub direct: Vec3,
+    /// The front face it hit, which also reflects the probes' light.
+    pub bounce: Option<Bounce>,
+}
+
+/// A surface a probe ray hit.
+pub struct Bounce {
+    pub point: Vec3,
+    /// The shading normal, on the side the ray came from.
+    pub normal: Vec3,
+    /// The share of light from all around that it reflects, both lobes (model B):
+    /// what it reflects of the probes' irradiance.
+    pub albedo: Vec3,
 }
 
 /// The scene ready for tracing: its triangles in a BVH, its materials, the sky and
@@ -1313,25 +1325,51 @@ impl<'a> World<'a> {
         }
     }
 
-    /// The light that reaches `origin` from direction `d` (length 1), for the probe
-    /// bake (probes.rs): the blurred sky without the sun where the ray escapes (the
-    /// shader adds the sun itself), else a path of up to `MAX_DEPTH` surfaces from the
-    /// hit.
-    pub fn probe_ray(&self, origin: Vec3, d: Vec3, rng: &mut Rng) -> ProbeSample {
+    /// What a probe ray from `origin` along `d` (length 1) finds, for the probe bake
+    /// (probes.rs): where it escapes, the blurred sky without the sun (the shader adds
+    /// the sun itself); on a front face, the light that leaves it toward the probe
+    /// from its emission and the sun (one sample of the disc), plus what the bake
+    /// needs to add the light it reflects from the probes; on the back of a solid
+    /// triangle (inside a wall), nothing.
+    pub fn probe_hit(&self, origin: Vec3, d: Vec3, rng: &mut Rng) -> ProbeHit {
         let Some(hit) = self.trace(origin, d, 0.0, false) else {
-            return ProbeSample {
-                radiance: self.sky.radiance_blurred(d),
+            return ProbeHit {
                 distance: f32::INFINITY,
                 back_face: false,
+                direct: self.sky.radiance_blurred(d),
+                bounce: None,
             };
         };
         let material = &self.scene.materials[self.attrs[hit.tri as usize].material as usize];
-        let radiance = self.path(self.surface(origin, d, &hit), rng);
-        ProbeSample {
-            // A rare NaN (a degenerate triangle) would spoil the probe.
-            radiance: if is_finite(radiance) { radiance } else { ZERO },
+        if !hit.front && material.alpha == AlphaMode::Opaque {
+            return ProbeHit {
+                distance: hit.t,
+                back_face: true,
+                direct: ZERO,
+                bounce: None,
+            };
+        }
+        let s = self.surface(origin, d, &hit);
+        let mut direct = s.emissive;
+        if let Some(sun) = &self.sun {
+            let l = sun.sample_disc(rng);
+            let cos = s.n.dot(l);
+            if cos > 0.0 && self.visible(&s, l) {
+                direct += (s.diff_a(l) + s.spec(l)) * sun.irradiance * cos;
+            }
+        }
+        let albedo = s.diff_albedo + s.spec_albedo;
+        // A rare NaN (a degenerate triangle) would spoil the probe.
+        let finite = is_finite(direct) && is_finite(albedo) && is_finite(s.n);
+        ProbeHit {
             distance: hit.t,
-            back_face: !hit.front && material.alpha == AlphaMode::Opaque,
+            back_face: false,
+            direct: if finite { direct } else { ZERO },
+            bounce: finite.then_some(Bounce {
+                point: s.p,
+                normal: s.n,
+                albedo,
+            }),
         }
     }
 

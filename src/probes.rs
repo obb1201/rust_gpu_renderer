@@ -3,18 +3,24 @@
 //!
 //! A probe is a point that records the light arriving from every direction. The
 //! bake (`bake`) traces `RAYS` rays from each probe with the path tracer
-//! (`trace::World::probe_ray`): where a ray escapes it sees the sky, where it hits a
-//! surface it sees the light leaving that surface, sun and sky over up to 10
-//! bounces. Each probe keeps:
+//! (`trace::World::probe_hit`). Where a ray escapes it sees the sky. Where it hits a
+//! surface it sees the light leaving that surface: its emission and the sun it
+//! reflects, plus the light it reflects from the probes around it (DDGI's
+//! multi-bounce, Majercik et al. 2019). That last part is found by iteration: the
+//! first estimate has no bounced light, and each of `PASSES` passes looks up the
+//! light at every ray's hit in the previous estimate, which adds one more bounce. A
+//! smooth lookup of thousands of rays' worth of light replaces 3.2's one random path
+//! per ray, so the probes are much less noisy for the same time (phase 3 plan,
+//! 3.2b). Each probe keeps:
 //! - that light projected onto 9 spherical harmonics (`Sh9`, as the sky's), which
 //!   gives its irradiance in any direction, and
-//! - DDGI's depth moments (Majercik et al. 2019): for `DEPTH_TEXELS` x
-//!   `DEPTH_TEXELS` directions on an octahedral map, the mean and mean squared
-//!   distance to the nearest surface, which tell the shader whether a probe can
-//!   see the point it lights, so light does not leak through walls.
+//! - DDGI's depth moments: for `DEPTH_TEXELS` x `DEPTH_TEXELS` directions on an
+//!   octahedral map, the mean and mean squared distance to the nearest surface,
+//!   which tell the shader whether a probe can see the point it lights, so light
+//!   does not leak through walls.
 //!
 //! A probe with more than `BACK_FACE_LIMIT` of its rays on back faces sits inside a
-//! wall, and is marked inactive.
+//! wall, and is marked inactive and left dark.
 //!
 //! The GPU part (`ProbeTextures`) uploads two texture atlases in DDGI's layout,
 //! so the probes can later be updated on the GPU (operator decision 2): per probe
@@ -35,10 +41,16 @@ use crate::environment::{self, Environment, Sh9};
 use crate::math::Vec3;
 use crate::parallel;
 use crate::scene::Scene;
-use crate::trace::{Rng, World};
+use crate::trace::{Bounce, Rng, World};
 
-/// Rays per probe. The prototype's 256 gave a 1.6 s bake.
-pub const RAYS: u32 = 256;
+/// Rays per probe. A ray now costs about a third of 3.2's random path, so the bake
+/// affords more of them in the same time; the noise that is left comes mostly from
+/// which surfaces the rays happen to see (phase 3 plan, 3.2b).
+pub const RAYS: u32 = 640;
+
+/// Bounce passes. Each adds one bounce of light; in Sponza's arcade a capture after
+/// 6 passes differs from one after 16 by mean FLIP 0.0016 (auto-exposed).
+const PASSES: u32 = 6;
 
 /// The default distance between neighbouring probes, in scene units (the fitted
 /// scene is 3 units long, so 0.1 is about 1 m in Sponza). 0.05 cost 8 times the bake
@@ -176,22 +188,220 @@ impl ProbeVolume {
         let c = environment::irradiance_coefficients(&self.sh[i]);
         environment::eval_irradiance(&c, n).map(|e| e.max(0.0))
     }
+
+    /// The depth moments of probe `i` toward `d`, read bilinearly across the edges
+    /// of the octahedral tile, as the shader reads the bordered atlas.
+    fn depth_toward(&self, i: usize, d: Vec3) -> [f32; 2] {
+        let n = DEPTH_TEXELS as i32;
+        let per_probe = (n * n) as usize;
+        let tile = &self.depth[i * per_probe..(i + 1) * per_probe];
+        let [u, v] = oct_encode(d);
+        let fx = u * n as f32 - 0.5;
+        let fy = v * n as f32 - 0.5;
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let at = |x: i32, y: i32| {
+            let (x, y) = wrap_texel(x, y, n);
+            tile[y * n as usize + x]
+        };
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        std::array::from_fn(|c| {
+            let top = at(x0, y0)[c] + (at(x0 + 1, y0)[c] - at(x0, y0)[c]) * tx;
+            let bottom = at(x0, y0 + 1)[c] + (at(x0 + 1, y0 + 1)[c] - at(x0, y0 + 1)[c]) * tx;
+            top + (bottom - top) * ty
+        })
+    }
+
+    /// The probes that light point `p` with normal `n`, seen along `v`, weighted as
+    /// `probe_irradiance` in shader.wgsl weighs them in DDGI mode.
+    fn lookup(&self, p: Vec3, n: Vec3, v: Vec3) -> Lookup {
+        let grid = &self.grid;
+        let q = p + (n * 0.2 + v * 0.8) * (0.3 * grid.spacing);
+        let g = (q - grid.origin) / grid.spacing;
+        let g = [g.x, g.y, g.z];
+        let cell: [i32; 3] = std::array::from_fn(|k| g[k].floor() as i32);
+        let [nx, ny, _] = grid.counts.map(|n| n as usize);
+        let mut weights = [0f32; 8];
+        for (corner, weight) in weights.iter_mut().enumerate() {
+            let c: [i32; 3] = std::array::from_fn(|k| cell[k] + (corner as i32 >> k & 1));
+            if (0..3).any(|k| c[k] < 0 || c[k] >= grid.counts[k] as i32) {
+                continue;
+            }
+            let i = c[0] as usize + nx * (c[1] as usize + ny * c[2] as usize);
+            if !self.active[i] {
+                continue;
+            }
+            let mut w: f32 = (0..3)
+                .map(|k| {
+                    let t = g[k] - cell[k] as f32;
+                    if corner >> k & 1 == 1 { t } else { 1.0 - t }
+                })
+                .product();
+            let probe =
+                grid.origin + Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) * grid.spacing;
+            let facing = ((probe - p).normalize().dot(n) + 1.0) * 0.5;
+            let mut visibility = facing * facing + 0.2;
+            let to_point = q - probe;
+            let r = to_point.length();
+            let [mean, square] = self.depth_toward(i, to_point / r.max(1e-6));
+            if r > mean {
+                let variance = (square - mean * mean).abs();
+                let chebyshev = variance / (variance + (r - mean) * (r - mean));
+                visibility *= (chebyshev * chebyshev * chebyshev).max(0.05);
+            }
+            w *= visibility.max(1e-6);
+            if w < 0.2 {
+                w *= w * w / 0.04;
+            }
+            *weight = w;
+        }
+        let total: f32 = weights.iter().sum();
+        Lookup {
+            cell: cell.map(|c| c as i16),
+            weights: weights.map(|w| {
+                if total > 0.0 {
+                    to_unorm16(w / total)
+                } else {
+                    0
+                }
+            }),
+        }
+    }
+
+    /// Irradiance / π toward `n` where `lookup` was made, from `coefs`, each probe's
+    /// `irradiance_coefficients`.
+    fn light(&self, lookup: &Lookup, coefs: &[Sh9], n: Vec3) -> Vec3 {
+        let [nx, ny, _] = self.grid.counts.map(|n| n as usize);
+        let [x, y, z] = lookup.cell.map(isize::from);
+        let mut c = [[0f32; 3]; 9];
+        for (corner, &w) in lookup.weights.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            // Only corners inside the grid have weight.
+            let at = [
+                x + (corner & 1) as isize,
+                y + (corner >> 1 & 1) as isize,
+                z + (corner >> 2 & 1) as isize,
+            ];
+            let i = at[0] as usize + nx * (at[1] as usize + ny * at[2] as usize);
+            let w = from_unorm16(w);
+            for (a, b) in c.iter_mut().zip(&coefs[i]) {
+                a[0] += b[0] * w;
+                a[1] += b[1] * w;
+                a[2] += b[2] * w;
+            }
+        }
+        let [r, g, b] = environment::eval_irradiance(&c, n).map(|e| e.max(0.0));
+        Vec3::new(r, g, b)
+    }
+}
+
+/// Which probes light a point: the low corner of its grid cell and the weights of
+/// the cell's 8 corners (corner `k` is `k & 1`, `k >> 1 & 1`, `k >> 2 & 1` along x,
+/// y, z), normalised to sum to 1, as 16-bit fractions. Corners outside the grid or
+/// inside walls weigh 0.
+#[derive(Clone, Copy)]
+struct Lookup {
+    cell: [i16; 3],
+    weights: [u16; 8],
+}
+
+/// A probe ray's hit as the bounce passes read it: direction and normal on the
+/// octahedral map and the albedo (0 to `ALBEDO_RANGE`), all as 16-bit fractions,
+/// and its `Lookup`. 36 bytes; Sponza has about 3.8 million.
+struct PackedBounce {
+    direction: [u16; 2],
+    normal: [u16; 2],
+    albedo: [u16; 3],
+    lookup: Lookup,
+}
+
+/// The largest albedo `PackedBounce` holds. A white surface's two lobes reflect a
+/// little more than 1 with the energy compensation.
+const ALBEDO_RANGE: f32 = 2.0;
+
+impl PackedBounce {
+    fn new(d: Vec3, b: &Bounce, lookup: Lookup) -> PackedBounce {
+        let albedo = [b.albedo.x, b.albedo.y, b.albedo.z];
+        PackedBounce {
+            direction: oct_encode(d).map(to_unorm16),
+            normal: oct_encode(b.normal).map(to_unorm16),
+            albedo: albedo.map(|a| to_unorm16(a / ALBEDO_RANGE)),
+            lookup,
+        }
+    }
+
+    /// (direction, normal, albedo, lookup).
+    fn unpack(&self) -> (Vec3, Vec3, Vec3, Lookup) {
+        let [r, g, b] = self.albedo.map(|a| from_unorm16(a) * ALBEDO_RANGE);
+        (
+            oct_decode(self.direction.map(from_unorm16)),
+            oct_decode(self.normal.map(from_unorm16)),
+            Vec3::new(r, g, b),
+            self.lookup,
+        )
+    }
+}
+
+/// `x` from 0 to 1 as a 16-bit fraction, rounded to nearest.
+fn to_unorm16(x: f32) -> u16 {
+    (x.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+fn from_unorm16(x: u16) -> f32 {
+    f32::from(x) / 65535.0
 }
 
 /// Bakes the probes of `grid` in `world` on all cores, `RAYS` rays each.
 pub fn bake(world: &World, grid: ProbeGrid) -> ProbeVolume {
+    bake_with(world, grid, SEED, PASSES)
+}
+
+/// `bake` with any seed and number of bounce passes, for tests.
+fn bake_with(world: &World, grid: ProbeGrid, seed: u64, passes: u32) -> ProbeVolume {
     let probes: Vec<usize> = (0..grid.len()).collect();
-    let baked = parallel::map(&probes, |&i| bake_probe(world, grid, i));
+    let traced = parallel::map(&probes, |&i| trace_probe(world, grid, seed, i));
     let mut volume = ProbeVolume {
         grid,
-        sh: Vec::with_capacity(grid.len()),
-        depth: Vec::with_capacity(grid.len() * (DEPTH_TEXELS * DEPTH_TEXELS) as usize),
-        active: Vec::with_capacity(grid.len()),
+        sh: traced.iter().map(|t| t.direct).collect(),
+        depth: traced
+            .iter()
+            .flat_map(|t| t.depth.iter().copied())
+            .collect(),
+        active: traced.iter().map(|t| t.active).collect(),
     };
-    for (sh, depth, active) in baked {
-        volume.sh.push(sh);
-        volume.depth.extend(depth);
-        volume.active.push(active);
+    // The probes that light each hit depend only on the depth moments, so they are
+    // found once; each pass then only reads the light of the last.
+    let bounces: Vec<Vec<PackedBounce>> = parallel::map(&probes, |&i| {
+        traced[i]
+            .bounces
+            .iter()
+            .map(|(d, b)| PackedBounce::new(*d, b, volume.lookup(b.point, b.normal, -*d)))
+            .collect()
+    });
+    drop(traced);
+    let weight = 4.0 * PI / RAYS as f32;
+    let direct = volume.sh.clone();
+    for _ in 0..passes {
+        let coefs: Vec<Sh9> = volume
+            .sh
+            .iter()
+            .map(environment::irradiance_coefficients)
+            .collect();
+        volume.sh = parallel::map(&probes, |&i| {
+            let mut sh = direct[i];
+            for bounce in &bounces[i] {
+                let (d, normal, albedo, lookup) = bounce.unpack();
+                let e = volume.light(&lookup, &coefs, normal);
+                add_light(
+                    &mut sh,
+                    d,
+                    Vec3::new(albedo.x * e.x, albedo.y * e.y, albedo.z * e.z) * weight,
+                );
+            }
+            sh
+        });
     }
     volume
 }
@@ -216,33 +426,62 @@ pub fn bake_scene(scene: &Scene, env: &Environment, spacing: f32) -> ProbeVolume
     volume
 }
 
-/// One probe: its SH9, depth moments and whether it is active.
-fn bake_probe(world: &World, grid: ProbeGrid, i: usize) -> (Sh9, Vec<[f32; 2]>, bool) {
+/// One probe's rays, before the bounce passes.
+struct TracedProbe {
+    /// The light the rays found that does not come from the probes, as SH9.
+    direct: Sh9,
+    /// Each front face hit, with the ray's direction.
+    bounces: Vec<(Vec3, Bounce)>,
+    depth: Vec<[f32; 2]>,
+    active: bool,
+}
+
+/// Adds `light` arriving from direction `d` to `sh`.
+fn add_light(sh: &mut Sh9, d: Vec3, light: Vec3) {
+    for (c, b) in sh.iter_mut().zip(environment::sh_basis(d)) {
+        c[0] += light.x * b;
+        c[1] += light.y * b;
+        c[2] += light.z * b;
+    }
+}
+
+/// Traces probe `i`'s rays. A probe found inside a wall stops early, dark.
+fn trace_probe(world: &World, grid: ProbeGrid, seed: u64, i: usize) -> TracedProbe {
     let p = grid.position(i);
-    let mut rng = Rng::new(SEED ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = Rng::new(seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     // A Fibonacci sphere: even directions, turned by a random angle per probe so
     // neighbouring probes do not miss the same thin objects.
     let turn = rng.next_f32() * TAU;
     let golden_angle = PI * (3.0 - 5f32.sqrt());
     let max_distance = MAX_DISTANCE_SPACINGS * grid.spacing;
     let weight = 4.0 * PI / RAYS as f32;
-    let mut sh = [[0f32; 3]; 9];
+    let max_back_faces = (BACK_FACE_LIMIT * RAYS as f32) as u32;
+    let mut direct = [[0f32; 3]; 9];
     let mut back_faces = 0;
     let mut rays = Vec::with_capacity(RAYS as usize);
+    let mut bounces = Vec::new();
     for k in 0..RAYS {
         let y = 1.0 - (k as f32 + 0.5) / RAYS as f32 * 2.0;
         let r = (1.0 - y * y).max(0.0).sqrt();
         let phi = k as f32 * golden_angle + turn;
         let d = Vec3::new(r * phi.cos(), y, r * phi.sin());
-        let sample = world.probe_ray(p, d, &mut rng);
-        back_faces += usize::from(sample.back_face);
-        let light = [sample.radiance.x, sample.radiance.y, sample.radiance.z];
-        for (c, b) in sh.iter_mut().zip(environment::sh_basis(d)) {
-            for ch in 0..3 {
-                c[ch] += light[ch] * b * weight;
+        let hit = world.probe_hit(p, d, &mut rng);
+        if hit.back_face {
+            back_faces += 1;
+            if back_faces > max_back_faces {
+                return TracedProbe {
+                    direct: [[0.0; 3]; 9],
+                    bounces: Vec::new(),
+                    depth: vec![[0.0; 2]; (DEPTH_TEXELS * DEPTH_TEXELS) as usize],
+                    active: false,
+                };
             }
         }
-        rays.push((d, sample.distance.min(max_distance)));
+        add_light(&mut direct, d, hit.direct * weight);
+        rays.push((d, hit.distance.min(max_distance)));
+        if let Some(bounce) = hit.bounce {
+            bounces.push((d, bounce));
+        }
     }
     let depth = (0..DEPTH_TEXELS * DEPTH_TEXELS)
         .map(|t| {
@@ -265,16 +504,19 @@ fn bake_probe(world: &World, grid: ProbeGrid, i: usize) -> (Sh9, Vec<[f32; 2]>, 
             }
         })
         .collect();
-    let active = back_faces as f32 / RAYS as f32 <= BACK_FACE_LIMIT;
-    (sh, depth, active)
+    TracedProbe {
+        direct,
+        bounces,
+        depth,
+        active: true,
+    }
 }
 
 // --- The octahedral map: the sphere folded onto a square (as in DDGI).
 
 /// Direction `d` (length 1) to the square, both coordinates 0 to 1. The upper half
 /// (z >= 0) fills the inner diamond, the lower half folds out to the corners.
-/// `probe_oct` in shader.wgsl reads the atlases with it; this copy is for tests.
-#[cfg(test)]
+/// `probe_oct` in shader.wgsl is a copy; the bake packs directions with it.
 fn oct_encode(d: Vec3) -> [f32; 2] {
     let l1 = d.x.abs() + d.y.abs() + d.z.abs();
     let (x, y) = (d.x / l1, d.y / l1);
@@ -667,19 +909,126 @@ mod tests {
         let env = Environment::uniform(1000.0);
         let solid = cube(false);
         let world = World::new(&solid, &env, 1.0);
-        assert_eq!(bake(&world, small_grid()).active_count(), 0);
+        let volume = bake(&world, small_grid());
+        assert_eq!(volume.active_count(), 0);
+        // And they stay dark: no sky leaks in through the bounce passes.
+        assert!(volume.sh.iter().flatten().flatten().all(|&c| c == 0.0));
+    }
+
+    /// A white floor (y = -1) facing up and a white wall (x = -1) facing +x, both
+    /// 2 x 2: 3 units after the fit, from -1.5 to 1.5.
+    fn white_corner() -> Scene {
+        let mut scene = cube(true);
+        // The inward cube's faces come in the order -x, +x, -y, +y, -z, +z, 6 indices
+        // each; keep the -x wall and the -y floor.
+        let indices = &scene.meshes[0].indices;
+        scene.meshes[0].indices = [&indices[0..6], &indices[12..18]].concat();
+        scene
+    }
+
+    /// The worst share by which a probe's irradiance toward any of the 6 axes misses
+    /// the sky's, over the active probes.
+    fn worst_sky_error(volume: &ProbeVolume, env: &Environment) -> f32 {
+        let sky = environment::irradiance_coefficients(&env.sh);
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ];
+        let mut worst = 0f32;
+        for i in (0..volume.grid.len()).filter(|&i| volume.active[i]) {
+            for n in axes {
+                let want = environment::eval_irradiance(&sky, n)[1];
+                worst = worst.max((volume.irradiance(i, n)[1] / want - 1.0).abs());
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn bounce_light_converges_to_the_sky_in_a_white_furnace() {
+        // Under a uniform sky, white surfaces send back the sky's own radiance once
+        // every bounce is counted, so the probes must see the sky in every
+        // direction: the floor and the wall below and beside them included.
+        let scene = white_corner();
+        let env = Environment::uniform(1000.0);
+        let world = World::new(&scene, &env, 1.0);
+        // Over the whole scene, as `bake_scene` puts them: a hit outside the grid
+        // would find no probes to light it.
+        let grid = ProbeGrid {
+            origin: Vec3::new(-1.4, -1.4, -1.4),
+            spacing: 0.4,
+            counts: [8, 8, 8],
+        };
+        let errors: Vec<f32> = [0, 1, PASSES]
+            .iter()
+            .map(|&passes| worst_sky_error(&bake_with(&world, grid, SEED, passes), &env))
+            .collect();
+        // Without bounces the floor and wall are black, so looking at them misses
+        // most of the sky; each pass brings more of it back.
+        assert!(
+            errors[0] > 0.5 && errors[1] < errors[0] && errors[2] < errors[1] && errors[2] < 0.01,
+            "worst error after 0, 1 and {PASSES} passes: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn the_bake_weighs_probes_as_the_shader_does() {
+        // The bake looks up the light at each ray's hit as the shader lights a
+        // pixel: its own copy of the DDGI weights must agree with the test's copy of
+        // `probe_irradiance`, which `the_shader_weights_probes_as_the_cpu_copy` holds
+        // to the shader. Light that is positive everywhere, since the atlas clamps
+        // each probe and the bake clamps the blend.
+        let mut rng = Rng::new(21);
+        let mut volume = random_volume(&mut rng);
+        for sh in &mut volume.sh {
+            *sh = std::array::from_fn(|k| {
+                let scale = if k == 0 { 4.0 } else { 0.4 };
+                std::array::from_fn(|_| scale * (rng.next_f32() + if k == 0 { 0.5 } else { -0.5 }))
+            });
+        }
+        let (irradiance, depth) = (CpuAtlas::irradiance(&volume), CpuAtlas::depth(&volume));
+        let coefs: Vec<Sh9> = volume
+            .sh
+            .iter()
+            .map(environment::irradiance_coefficients)
+            .collect();
+        let mut errors = Vec::new();
+        for _ in 0..4000 {
+            let p = Vec3::new(
+                rng.next_f32() * 2.0 - 1.2,
+                rng.next_f32() * 1.2 - 0.6,
+                rng.next_f32() * 1.2 - 0.6,
+            );
+            let (n, v) = (random_direction(&mut rng), random_direction(&mut rng));
+            let want =
+                probe_irradiance(&volume.grid, &irradiance, &depth, ProbeMode::Ddgi, p, n, v);
+            let got = volume.light(&volume.lookup(p, n, v), &coefs, n);
+            let peak = want[1].max(got.y).max(1e-3);
+            errors.push((got.y - want[1]).abs() / peak);
+        }
+        errors.sort_by(f32::total_cmp);
+        let (median, p99) = (errors[errors.len() / 2], errors[errors.len() * 99 / 100]);
+        // The atlas holds 8 x 8 texels of each probe's light in half floats (mean
+        // error 1.7% of the peak, see `atlas_reads_back_the_sh_irradiance`).
+        assert!(median < 0.005 && p99 < 0.03, "median {median}, p99 {p99}");
     }
 
     #[test]
     fn the_bake_is_deterministic() {
-        let scene = cube(true);
-        let env = Environment::uniform(1000.0);
+        // Rays that escape, hit sunlit surfaces (the sun disc is sampled at random)
+        // and bounce.
+        let scene = white_corner();
+        let mut env = Environment::uniform(1000.0);
+        env.sun = Some(crate::brdf::Sun::new(30.0, 40.0, 100_000.0));
         let world = World::new(&scene, &env, 1.0);
-        // Probes half inside and half outside, so rays both escape and bounce.
         let grid = ProbeGrid {
-            origin: Vec3::new(1.0, -1.0, -1.0),
-            spacing: 0.4,
-            counts: [3, 3, 2],
+            origin: Vec3::new(-1.4, -1.4, -1.4),
+            spacing: 0.7,
+            counts: [5, 5, 5],
         };
         let a = bake(&world, grid);
         let b = bake(&world, grid);
