@@ -146,16 +146,36 @@ pub fn srgb_encode(c: f32) -> u8 {
     (s * 255.0).round() as u8
 }
 
+/// How the camera's absolute exposure (EV100) is set. Lights are multiplied by
+/// `brdf::exposure(ev100)` before they are uploaded, so it acts in the main pass.
+/// Each -1 doubles the light, as on a real camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ev100 {
+    /// Metered from the frame (`exposure.rs`, `--exposure-mode auto`).
+    Auto,
+    /// Fixed (`--ev100`, or `--exposure-mode manual` for the default).
+    Manual(f32),
+}
+
+impl Ev100 {
+    /// The manual value, or the default EV100: where auto exposure starts metering
+    /// from, and what `--reference`, which has no auto exposure, uses.
+    pub fn fixed_or_default(self) -> f32 {
+        match self {
+            Ev100::Auto => crate::brdf::DEFAULT_EV100,
+            Ev100::Manual(ev100) => ev100,
+        }
+    }
+}
+
 /// How bright the image is and which curve maps it to the screen. `Copy` because it
 /// is three small values: passing it around copies it, with no borrowing to think
 /// about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tone {
     pub curve: ToneCurve,
-    /// The camera's absolute exposure (EV100). Lights are multiplied by
-    /// `brdf::exposure(ev100)` before they are uploaded, so it acts in the main pass.
-    /// Each -1 doubles the light, as on a real camera.
-    pub ev100: f32,
+    /// The camera's absolute exposure: metered or fixed.
+    pub ev100: Ev100,
     /// Exposure compensation in "stops" on top of `ev100`, applied by the tone
     /// mapping pass. Each +1 doubles the light before the curve, each -1 halves it.
     /// 0 leaves it as it is.
@@ -172,12 +192,11 @@ impl Tone {
 }
 
 impl Default for Tone {
-    /// AgX, picked by eye from the four curves, the "sunny 16" exposure and no
-    /// compensation.
+    /// AgX, picked by eye from the four curves, auto exposure and no compensation.
     fn default() -> Tone {
         Tone {
             curve: ToneCurve::AgX,
-            ev100: crate::brdf::DEFAULT_EV100,
+            ev100: Ev100::Auto,
             exposure_ev: 0.0,
         }
     }
@@ -224,10 +243,12 @@ mod tests {
     }
 
     #[test]
-    fn default_tone_is_agx_with_no_exposure_change() {
+    fn default_tone_is_agx_with_auto_exposure_and_no_compensation() {
         let tone = Tone::default();
         assert_eq!(tone.curve, ToneCurve::AgX);
-        assert_eq!(tone.ev100, 15.0);
+        assert_eq!(tone.ev100, Ev100::Auto);
+        assert_eq!(tone.ev100.fixed_or_default(), 15.0);
+        assert_eq!(Ev100::Manual(12.5).fixed_or_default(), 12.5);
         assert_eq!(tone.exposure_ev, 0.0);
     }
 

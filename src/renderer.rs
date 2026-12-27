@@ -21,7 +21,7 @@
 //! - `Sampler`: how the shader reads a texture: blending between pixels and mip
 //!   levels, and what happens past the edge. One sampler serves every texture.
 //!
-//! A frame runs two render passes:
+//! A frame runs these passes (after the sun's shadow pass, `shadow.rs`):
 //! 1. The main pass draws the scene into the HDR texture (`Rgba16Float`, 16-bit floats
 //!    per channel). "HDR" (high dynamic range) means a colour may be brighter than 1:
 //!    a sunlit wall can be 5, a dark corner 0.01. An 8-bit texture would cut every
@@ -29,7 +29,9 @@
 //!    draws the solid items into the depth buffer only (the depth prepass), then
 //!    shades them only where they are the nearest surface, then draws masked items,
 //!    and last the sky (`environment.rs`) wherever no surface was drawn.
-//! 2. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
+//! 2. The exposure pass (`exposure.rs`), a compute pass, meters the HDR texture for
+//!    auto exposure; the CPU reads its histogram back a frame or two later.
+//! 3. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
 //!
@@ -51,6 +53,7 @@ use winit::window::{CursorGrabMode, Window};
 use crate::brdf::{self, Sun};
 use crate::camera::Camera;
 use crate::environment::{self, Environment, Sh9, SkyPass};
+use crate::exposure::{self, ExposureMeter};
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
@@ -58,7 +61,7 @@ use crate::probes::{ProbeSetup, ProbeTextures};
 use crate::scene::{AlphaMode, Encoding, Image, ImageId, Material, Scene};
 use crate::shadow::{self, ShadowMap};
 use crate::timing::{GpuFrameTimes, GpuTimer};
-use crate::tonemap::Tone;
+use crate::tonemap::{Ev100, Tone};
 use crate::vertex::Vertex;
 
 const TITLE: &str = "Rust GPU Renderer";
@@ -78,10 +81,11 @@ pub const FOV_Y_DEGREES: f32 = 45.0;
 
 // The names of the render passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes.
-const PASS_NAMES: &[&str] = &["shadow", "main", "tonemap"];
+const PASS_NAMES: &[&str] = &["shadow", "main", "exposure", "tonemap"];
 const SHADOW_PASS: usize = 0;
 const MAIN_PASS: usize = 1;
-const TONEMAP_PASS: usize = 2;
+const EXPOSURE_PASS: usize = 2;
+const TONEMAP_PASS: usize = 3;
 
 /// The tone mapping settings as the shader reads them from its uniform buffer.
 /// Must match `ToneParams` in tonemap.wgsl: 4 + 4 + 8 = 16 bytes.
@@ -329,8 +333,15 @@ pub struct Renderer {
     tonemap_layout: wgpu::BindGroupLayout,
     tonemap_bind_group: wgpu::BindGroup,
     tone_buffer: wgpu::Buffer,
-    // The settings last written to `tone_buffer`.
+    // The settings last written to `tone_buffer`, and the exposure mode.
     tone: Tone,
+    // The EV100 the next frame pre-exposes its lights with: the manual one, or the
+    // metered one, moving toward the meter's target.
+    ev100: f32,
+    // Meters each frame's HDR texture for auto exposure.
+    meter: ExposureMeter,
+    // The output format, for the frames `settle_exposure` draws and throws away.
+    format: wgpu::TextureFormat,
     // The size of the image we draw. The aspect ratio comes from it.
     width: u32,
     height: u32,
@@ -740,6 +751,7 @@ impl Renderer {
         });
         let tonemap_bind_group =
             create_tonemap_bind_group(&device, &tonemap_layout, &hdr_view, &tone_buffer);
+        let meter = ExposureMeter::new(&device, &hdr_view);
         let start = Instant::now();
         let tonemap_pipeline = create_tonemap_pipeline(&device, format, &tonemap_layout);
         println!(
@@ -780,6 +792,9 @@ impl Renderer {
             tonemap_bind_group,
             tone_buffer,
             tone,
+            ev100: tone.ev100.fixed_or_default(),
+            meter,
+            format,
             width,
             height,
             timer,
@@ -798,11 +813,15 @@ impl Renderer {
         self.tone
     }
 
-    /// Changes the exposure and tone curve used from the next `draw` on.
+    /// Changes the exposure and tone curve used from the next `draw` on. A manual
+    /// EV100 applies at once; auto exposure goes on from the current EV100.
     pub fn set_tone(&mut self, tone: Tone) {
         // Most calls change nothing, so skip the upload then.
         if tone == self.tone {
             return;
+        }
+        if let Ev100::Manual(ev100) = tone.ev100 {
+            self.ev100 = ev100;
         }
         self.tone = tone;
         // Queued like every `write_buffer`: it lands before the next frame's draws.
@@ -811,6 +830,60 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&ToneParams::new(tone)),
         );
+    }
+
+    /// The EV100 the next frame is pre-exposed with: the manual one, or the metered one.
+    pub fn ev100(&self) -> f32 {
+        self.ev100
+    }
+
+    /// With auto exposure, meters `SETTLE_FRAMES` frames seen from `camera`, waiting
+    /// for each one's histogram and jumping straight to its target, so the first frame
+    /// that is kept is already exposed for the scene, with no fade from EV100 15 (UE5
+    /// does the same on a camera cut). The frames are drawn into a texture that is
+    /// thrown away. Prints the EV100 after each frame. Does nothing with a manual EV100.
+    pub fn settle_exposure(&mut self, camera: &Camera) -> Result<(), String> {
+        if self.tone.ev100 != Ev100::Auto {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("exposure settle target"),
+            size: wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut steps = vec![format!("{:.2}", self.ev100)];
+        for _ in 0..exposure::SETTLE_FRAMES {
+            self.draw(&view, camera, 0.0);
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| format!("waiting for the GPU failed: {e}"))?;
+            if !self.meter.read(&self.device) {
+                return Err("the exposure histogram did not come back".to_string());
+            }
+            if let Some(target) = self.meter.target {
+                self.ev100 = target;
+            }
+            steps.push(format!("{:.2}", self.ev100));
+        }
+        println!(
+            "Auto exposure: EV100 {:.2}, settled over {} frames ({}) in {:.0} ms",
+            self.ev100,
+            exposure::SETTLE_FRAMES,
+            steps.join(" -> "),
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
     }
 
     /// True when this renderer can time the GPU (the device has timestamp queries).
@@ -846,14 +919,26 @@ impl Renderer {
             &self.hdr_view,
             &self.tone_buffer,
         );
+        self.meter.set_hdr(&self.device, &self.hdr_view);
     }
 
-    /// Draws one frame into `view`, seen from `camera`.
+    /// Draws one frame into `view`, seen from `camera`, `dt` seconds after the last
+    /// one (how far auto exposure moves toward its target; 0 holds it).
     ///
     /// `view` must have the format and size this renderer was set up for.
     /// The caller decides what happens to the image afterwards (show it or save it).
-    /// The scene is drawn into the HDR texture first, then tone mapped into `view`.
-    pub fn draw(&mut self, view: &wgpu::TextureView, camera: &Camera) {
+    /// The scene is drawn into the HDR texture first, metered for auto exposure, then
+    /// tone mapped into `view`.
+    pub fn draw(&mut self, view: &wgpu::TextureView, camera: &Camera, dt: f32) {
+        let auto = self.tone.ev100 == Ev100::Auto;
+        if auto {
+            // The latest histogram is from a frame or two ago: pre-exposing with last
+            // frame's EV100 keeps the HDR values in range, as the phase 3 plan asks.
+            self.meter.read(&self.device);
+            if let Some(target) = self.meter.target {
+                self.ev100 = exposure::adapt(self.ev100, target, dt);
+            }
+        }
         // Work out this frame's matrices for every instance and copy them all into the
         // draw buffer with one write. `write_buffer` is queued, so it happens before
         // the draws we submit below.
@@ -871,7 +956,7 @@ impl Renderer {
             FOV_Y_DEGREES.to_radians(),
             self.width as f32 / self.height as f32,
             &self.sun,
-            brdf::exposure(self.tone.ev100),
+            brdf::exposure(self.ev100),
         );
 
         // We record GPU commands into an encoder. Nothing runs until we submit.
@@ -984,6 +1069,27 @@ impl Renderer {
             }
         }
 
+        // The exposure pass meters the HDR texture. With a manual EV100 it stays
+        // empty, so every frame still times the same passes.
+        let exposure_writes = self
+            .timer
+            .as_ref()
+            .and_then(|t| t.compute_pass_writes(EXPOSURE_PASS));
+        if auto {
+            self.meter.encode(
+                &self.queue,
+                &mut encoder,
+                (self.width, self.height),
+                self.ev100,
+                exposure_writes,
+            );
+        } else {
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("exposure pass"),
+                timestamp_writes: exposure_writes,
+            });
+        }
+
         // The tone mapping pass: one full-screen triangle that reads the HDR texture
         // and writes every pixel of `view`. wgpu sees that the main pass wrote the HDR
         // texture and this pass reads it, and makes the GPU finish the first before
@@ -1024,6 +1130,7 @@ impl Renderer {
         if let Some(timer) = &mut self.timer {
             timer.after_submit();
         }
+        self.meter.after_submit();
     }
 
     /// Draws the items of `order` with `pipeline`, setting each item's material as
@@ -1094,9 +1201,9 @@ impl Renderer {
     }
 
     /// The camera position and the lights for this frame, pre-exposed for the
-    /// tone's EV100 (see brdf.rs).
+    /// frame's EV100 (see brdf.rs).
     fn frame_params(&self, camera: &Camera) -> FrameParams {
-        let exposure = brdf::exposure(self.tone.ev100);
+        let exposure = brdf::exposure(self.ev100);
         let p = camera.position;
         let d = self.sun.direction;
         FrameParams {
@@ -1226,8 +1333,15 @@ impl WindowRenderer {
         self.renderer.set_tone(tone);
     }
 
-    /// Draws and shows one frame, seen from `camera`.
-    pub fn render(&mut self, camera: &Camera) {
+    /// See `Renderer::settle_exposure`: the first frame shown is exposed for `camera`'s view.
+    pub fn settle_exposure(&mut self, camera: &Camera) {
+        self.renderer
+            .settle_exposure(camera)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// Draws and shows one frame, seen from `camera`, `dt` seconds after the last one.
+    pub fn render(&mut self, camera: &Camera, dt: f32) {
         // Pick up the GPU time of an earlier frame, if it has arrived.
         if let Some(times) = self.renderer.gpu_times() {
             self.gpu_ms_sum += times.frame;
@@ -1260,7 +1374,7 @@ impl WindowRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        self.renderer.draw(&view, camera);
+        self.renderer.draw(&view, camera, dt);
 
         self.window.pre_present_notify();
         self.renderer.queue.present(frame);
@@ -1295,7 +1409,15 @@ impl WindowRenderer {
                 let gpu_ms = self.gpu_ms_sum / self.gpu_ms_count as f64;
                 title.push_str(&format!(" | GPU {gpu_ms:.2} ms"));
             }
-            title.push_str(&format!(" | {}", self.renderer.tone().curve.name()));
+            let mode = match self.renderer.tone().ev100 {
+                Ev100::Auto => "auto",
+                Ev100::Manual(_) => "manual",
+            };
+            title.push_str(&format!(
+                " | EV100 {:.1} {mode} | {}",
+                self.renderer.ev100(),
+                self.renderer.tone().curve.name()
+            ));
             self.window.set_title(&title);
             self.frame_count = 0;
             self.fps_timer = Instant::now();

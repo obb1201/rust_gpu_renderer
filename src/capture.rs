@@ -34,6 +34,9 @@ const BYTES_PER_PIXEL: u32 = 4;
 // want the steady speed.
 const WARM_UP_FRAMES: u32 = 60;
 
+// The frame time bench tells auto exposure, so every run adapts the same way: 60 FPS.
+const BENCH_FRAME_SECONDS: f32 = 1.0 / 60.0;
+
 /// What both offscreen modes need: a renderer and a texture for it to draw into.
 struct Offscreen {
     renderer: Renderer,
@@ -99,7 +102,8 @@ fn open_offscreen(
 /// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
 /// mapped with `tone` and lit by the sky `env`, its sun and `probes`. Saves it to
 /// `png` as a PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for
-/// each one that is given.
+/// each one that is given. With auto exposure, `Renderer::settle_exposure` meters a
+/// few frames first, so two captures with the same flags are byte-identical.
 pub fn capture(
     scene: &Scene,
     env: &Environment,
@@ -115,7 +119,8 @@ pub fn capture(
         view,
         ..
     } = open_offscreen(scene, width, height, tone, env, probes)?;
-    renderer.draw(&view, camera);
+    renderer.settle_exposure(camera)?;
+    renderer.draw(&view, camera, 0.0);
 
     if let Some(path) = png {
         let pixels = read_texture(&renderer, &texture, BYTES_PER_PIXEL)?;
@@ -269,7 +274,7 @@ pub fn reference(
     tone: Tone,
     env: &Environment,
 ) -> Result<Vec<PathBuf>, String> {
-    let world = trace::World::new(scene, env, brdf::exposure(tone.ev100));
+    let world = trace::World::new(scene, env, brdf::exposure(tone.ev100.fixed_or_default()));
     let render = world.render(camera, width, height, spp);
     let rgba =
         |light: &[Vec3]| -> Vec<[f32; 4]> { light.iter().map(|c| [c.x, c.y, c.z, 1.0]).collect() };
@@ -322,6 +327,7 @@ pub fn bench(
         gpu_label,
         ..
     } = open_offscreen(scene, width, height, tone, env, probes)?;
+    renderer.settle_exposure(camera)?;
     let heater = heater.then(|| Heater::new(&renderer.device));
     let wait = |renderer: &Renderer| {
         renderer
@@ -335,7 +341,7 @@ pub fn bench(
     let mut gpu_times: Vec<GpuFrameTimes> = Vec::with_capacity(frames as usize);
     for i in 0..WARM_UP_FRAMES + frames {
         let start = Instant::now();
-        renderer.draw(&view, camera);
+        renderer.draw(&view, camera, BENCH_FRAME_SECONDS);
         // Block until the GPU has finished this frame, and the timestamp buffer is mapped.
         wait(&renderer)?;
         let cpu = start.elapsed().as_secs_f64() * 1000.0;

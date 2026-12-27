@@ -145,6 +145,16 @@ impl GpuTimer {
         })
     }
 
+    /// `pass_writes` for a compute pass.
+    pub fn compute_pass_writes(&self, pass: usize) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.pass_writes(pass)
+            .map(|w| wgpu::ComputePassTimestampWrites {
+                query_set: w.query_set,
+                beginning_of_pass_write_index: w.beginning_of_pass_write_index,
+                end_of_pass_write_index: w.end_of_pass_write_index,
+            })
+    }
+
     /// Records, at the end of a frame, the commands that copy this frame's timestamps
     /// into the readback buffer. Does nothing on a frame that was not timed.
     pub fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {

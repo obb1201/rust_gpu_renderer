@@ -668,7 +668,7 @@ fn hdr_luminance(p: &[f32; 4]) -> f64 {
 fn tonemap(hdr: &Hdr, exposure_ev: f32) -> RgbImage {
     let tone = tonemap::Tone {
         curve: tonemap::ToneCurve::AgX,
-        ev100: 15.0,
+        ev100: tonemap::Ev100::Manual(15.0),
         exposure_ev,
     };
     RgbImage::from_fn(hdr.width, hdr.height, |x, y| {

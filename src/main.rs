@@ -2,6 +2,7 @@ mod brdf;
 mod camera;
 mod capture;
 mod environment;
+mod exposure;
 mod gltf;
 mod math;
 mod mips;
@@ -27,7 +28,7 @@ use math::Vec3;
 use probes::{ProbeMode, ProbeSetup, ProbeVolume};
 use renderer::WindowRenderer;
 use scene::Scene;
-use tonemap::{Tone, ToneCurve};
+use tonemap::{Ev100, Tone, ToneCurve};
 use winit::application::ApplicationHandler;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
@@ -36,7 +37,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -179,6 +180,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut camera = Camera::default_view();
     let mut scene = SceneFile::Obj(PathBuf::from(MODEL_PATH));
     let mut tone = Tone::default();
+    // `--ev100` and `--exposure-mode`, combined into `tone.ev100` after the loop.
+    let mut ev100: Option<f32> = None;
+    let mut exposure_mode: Option<ExposureMode> = None;
     let mut sky = SkyArgs::default();
     let mut probes = ProbeArgs::default();
     // Whether any probe flag was given, which `--reference` does not take.
@@ -215,7 +219,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--scene" => scene = parse_scene(value()?)?,
             "--tonemap" => tone.curve = parse_tonemap(value()?)?,
             "--exposure" => tone.exposure_ev = parse_exposure(value()?)?,
-            "--ev100" => tone.ev100 = parse_ev100(value()?)?,
+            "--ev100" => ev100 = Some(parse_ev100(value()?)?),
+            "--exposure-mode" => exposure_mode = Some(parse_exposure_mode(value()?)?),
             "--sun" => sky.sun = Some(parse_sun(value()?)?),
             "--env" => sky.source = Some(parse_env(value()?)?),
             "--env-rotate" => sky.rotate = Some(parse_env_rotate(value()?)?),
@@ -240,6 +245,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err(
             "--probes, --probe-spacing and --probes-debug don't work with --reference".to_string(),
         );
+    }
+    // `--ev100` alone means a manual exposure: scripts that set an EV100 (the furnace
+    // test, for example) keep getting exactly that.
+    tone.ev100 = match (exposure_mode, ev100) {
+        (Some(ExposureMode::Auto), Some(_)) => {
+            return Err(
+                "--ev100 sets a manual exposure; it can't be used with --exposure-mode auto"
+                    .to_string(),
+            );
+        }
+        (Some(ExposureMode::Auto), None) | (None, None) => Ev100::Auto,
+        (Some(ExposureMode::Manual), ev100) | (None, ev100 @ Some(_)) => {
+            Ev100::Manual(ev100.unwrap_or(brdf::DEFAULT_EV100))
+        }
+    };
+    if exposure_mode == Some(ExposureMode::Auto) && reference.is_some() {
+        return Err("--reference has no auto exposure; it uses --ev100 (default 15)".to_string());
     }
     if no_heater && frames.is_none() {
         return Err("--no-heater only works with --bench".to_string());
@@ -301,6 +323,24 @@ fn parse_ev100(text: &str) -> Result<f32, String> {
             "bad --ev100 '{text}', expected a number from {} to {} like 15",
             EV100_RANGE.start(),
             EV100_RANGE.end()
+        )),
+    }
+}
+
+/// `--exposure-mode`: metered from the frame, or fixed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ExposureMode {
+    Auto,
+    Manual,
+}
+
+/// Reads `auto` or `manual`.
+fn parse_exposure_mode(text: &str) -> Result<ExposureMode, String> {
+    match text {
+        "auto" => Ok(ExposureMode::Auto),
+        "manual" => Ok(ExposureMode::Manual),
+        _ => Err(format!(
+            "bad --exposure-mode '{text}', expected auto or manual"
         )),
     }
 }
@@ -667,7 +707,7 @@ impl App {
             self.print_pose = false;
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.render(&self.camera);
+            renderer.render(&self.camera, dt);
         }
     }
 
@@ -705,6 +745,7 @@ impl ApplicationHandler for App {
             self.probes.setup(),
         ));
         renderer.set_tone(self.tone);
+        renderer.settle_exposure(&self.camera);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
         // doesn't count that time.
@@ -1418,20 +1459,54 @@ mod tests {
     }
 
     #[test]
-    fn ev100_sets_the_absolute_exposure_in_every_mode() {
+    fn ev100_sets_a_manual_exposure_in_every_mode() {
         let ev100 = |args: &[&str]| parse_all(args).map(|a| a.tone.ev100);
-        assert_eq!(ev100(&[]), Ok(15.0));
-        assert_eq!(ev100(&["--ev100", "14"]), Ok(14.0));
+        assert_eq!(ev100(&[]), Ok(Ev100::Auto));
+        assert_eq!(ev100(&["--ev100", "14"]), Ok(Ev100::Manual(14.0)));
         assert_eq!(
             ev100(&["--capture", "a.png", "--ev100", "-0.263"]),
-            Ok(-0.263)
+            Ok(Ev100::Manual(-0.263))
         );
-        assert_eq!(ev100(&["--ev100", "30", "--bench", "10"]), Ok(30.0));
+        assert_eq!(
+            ev100(&["--ev100", "30", "--bench", "10"]),
+            Ok(Ev100::Manual(30.0))
+        );
+        assert_eq!(
+            ev100(&["--reference", "r.png", "--ev100", "12"]),
+            Ok(Ev100::Manual(12.0))
+        );
         // `--exposure` stays a separate compensation on top.
         let tone = parse_all(&["--ev100", "15", "--exposure", "1"])
             .unwrap()
             .tone;
-        assert_eq!((tone.ev100, tone.exposure_ev), (15.0, 1.0));
+        assert_eq!((tone.ev100, tone.exposure_ev), (Ev100::Manual(15.0), 1.0));
+    }
+
+    #[test]
+    fn exposure_mode_picks_auto_or_manual() {
+        let ev100 = |args: &[&str]| parse_all(args).map(|a| a.tone.ev100);
+        assert_eq!(ev100(&["--exposure-mode", "auto"]), Ok(Ev100::Auto));
+        assert_eq!(
+            ev100(&["--exposure-mode", "manual", "--capture", "a.png"]),
+            Ok(Ev100::Manual(15.0))
+        );
+        assert_eq!(
+            ev100(&["--exposure-mode", "manual", "--ev100", "9"]),
+            Ok(Ev100::Manual(9.0))
+        );
+        assert_eq!(
+            ev100(&["--exposure-mode", "manual", "--reference", "r.png"]),
+            Ok(Ev100::Manual(15.0))
+        );
+    }
+
+    #[test]
+    fn bad_exposure_mode_args_are_errors() {
+        assert!(parse(&["--exposure-mode"]).is_err());
+        assert!(parse(&["--exposure-mode", "Auto"]).is_err());
+        assert!(parse(&["--exposure-mode", "fixed"]).is_err());
+        assert!(parse(&["--exposure-mode", "auto", "--ev100", "12"]).is_err());
+        assert!(parse(&["--exposure-mode", "auto", "--reference", "r.png"]).is_err());
     }
 
     #[test]

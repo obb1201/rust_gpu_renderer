@@ -632,7 +632,7 @@ fn depth_atlas(volume: &ProbeVolume) -> Vec<[f32; 2]> {
 
 /// The nearest half float to `x`, rounding ties to even, saturated at the largest
 /// finite half (65,504) instead of becoming infinite.
-fn f32_to_f16(x: f32) -> u16 {
+pub(crate) fn f32_to_f16(x: f32) -> u16 {
     let sign = ((x.to_bits() >> 16) & 0x8000) as u16;
     let a = x.abs();
     if a.is_nan() {
