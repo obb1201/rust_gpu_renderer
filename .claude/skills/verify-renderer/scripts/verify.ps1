@@ -811,7 +811,7 @@ switch ($Command) {
         $png = Join-Path $runDir 'furnace.png'
 
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
-        # EV100 -0.263 makes the exposure 1, and --tonemap none writes the HDR value as it is. A sky of
+        # EV100 -0.263 makes the exposure 1 (--ev100 alone means a manual exposure, not metered), and --tonemap none writes the HDR value as it is. A sky of
         # 0.5029 nits then lands on the centre of 8-bit sRGB code 188. One code step is 1.2% of the light
         # here; with the sky at 0.5, on the edge between codes 187 and 188, a sphere 0.01% brighter read
         # as 1.2% brighter. The camera and the 1280x720 size (wide enough for all 6 columns) must match
@@ -873,8 +873,9 @@ switch ($Command) {
             $means
         }
         # Since 3.2 the probes also take away sky light the floor can't see (the sunlit patch keeps 78% of
-        # its 2.6 light), so the shadow map is measured with --probes off, the 2.7 frame.
-        $after = Measure-Shadow $Exe 'after' @('--probes', 'off')
+        # its 2.6 light), so the shadow map is measured with --probes off, the 2.7 frame. Since 3.3 the
+        # exposure is metered by default, so the captures fix it at EV100 15 (--exposure-mode manual).
+        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual')
         # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
         $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
         $arcade = $after.arcade_floor / $before.arcade_floor
@@ -954,15 +955,26 @@ switch ($Command) {
             $refAe = Join-Path $runDir "$pose.ref.ae.png"
             & $imgcheck tonemap $refHdr $refAe --exposure $evText | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "imgcheck tonemap failed ($LASTEXITCODE)" }
-            $ours = Join-Path $runDir "$pose.png"; $oursAe = Join-Path $runDir "$pose.ae.png"
-            Invoke-Capture $ours $poses[$pose] @()
-            Invoke-Capture $oursAe $poses[$pose] @('--exposure', $evText)
+            # EV15 and auto fix the exposure (since 3.3 the exe meters its own by default), so both
+            # columns compare the light alone. "own" is the exe's own auto exposure (no exposure flags)
+            # against the auto-exposed reference, and ownEv100 the EV100 it metered, against
+            # targetEv100, the EV100 that gives the reference's log-average 0.18 (15 - autoEv).
+            $ours = Join-Path $runDir "$pose.png"; $oursAe = Join-Path $runDir "$pose.ae.png"; $oursOwn = Join-Path $runDir "$pose.own.png"
+            Invoke-Capture $ours $poses[$pose] @('--exposure-mode', 'manual')
+            Invoke-Capture $oursAe $poses[$pose] @('--exposure-mode', 'manual', '--exposure', $evText)
+            Invoke-Capture $oursOwn $poses[$pose] @()
+            $metered = Select-String -Path (Join-Path $runDir "$pose.own-stdout.txt") -Pattern 'Auto exposure: EV100 (-?[0-9.]+)' |
+                Select-Object -First 1
+            if (-not $metered) { throw "capture $pose.own printed no 'Auto exposure' line" }
             $scores[$pose] = [ordered]@{
                 ev15  = Get-Flip (Join-Path $cache "$pose.png") $ours (Join-Path $runDir "$pose.flip.png")
                 auto  = Get-Flip $refAe $oursAe (Join-Path $runDir "$pose.ae.flip.png")
+                own   = Get-Flip $refAe $oursOwn (Join-Path $runDir "$pose.own.flip.png")
                 autoEv = [math]::Round($ev, 2)
+                ownEv100 = [double]::Parse($metered.Matches[0].Groups[1].Value, [cultureinfo]::InvariantCulture)
+                targetEv100 = [math]::Round(15 - $ev, 2)
             }
-            Write-Step $runDir "reference ${pose}: ev15=$($scores[$pose].ev15) auto=$($scores[$pose].auto) autoEv=$evText"
+            Write-Step $runDir "reference ${pose}: ev15=$($scores[$pose].ev15) auto=$($scores[$pose].auto) own=$($scores[$pose].own) autoEv=$evText ownEv100=$($scores[$pose].ownEv100)"
         }
         $scores | ConvertTo-Json | Set-Content (Join-Path $runDir 'scores.json')
 
@@ -976,10 +988,10 @@ switch ($Command) {
                 }
             }
         }
-        Write-Host ('{0,-8} {1,8} {2,8} {3,8}' -f 'pose', 'EV15', 'auto', 'autoEV')
+        Write-Host ('{0,-8} {1,8} {2,8} {3,8} {4,8} {5,9} {6,9}' -f 'pose', 'EV15', 'auto', 'own', 'autoEV', 'ownEV100', 'target')
         foreach ($pose in $poses.Keys) {
             $s = $scores[$pose]
-            Write-Host ('{0,-8} {1,8:0.0000} {2,8:0.0000} {3,8:0.00}' -f $pose, $s.ev15, $s.auto, $s.autoEv)
+            Write-Host ('{0,-8} {1,8:0.0000} {2,8:0.0000} {3,8:0.0000} {4,8:0.00} {5,9:0.00} {6,9:0.00}' -f $pose, $s.ev15, $s.auto, $s.own, $s.autoEv, $s.ownEv100, $s.targetEv100)
         }
         foreach ($w in $worse) { Write-Step $runDir "FAILED $w" }
         $scores | ConvertTo-Json -Compress
