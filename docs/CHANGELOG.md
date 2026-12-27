@@ -2,6 +2,10 @@
 
 All notable changes to this project are recorded here. Newest entries go first.
 
+## 2026-12-26
+
+- The operator approved phase 3 PR 3.2b (the less noisy probe bake). It is merged into `engine/phase3`, and PR 3.3 (automatic exposure) starts.
+
 ## 2026-12-24
 
 - Less noise in the probes at the same bake cost (phase 3 PR 3.2b, `probe-denoise`). The bake now uses DDGI's multi-bounce instead of one random path per probe ray: each ray that hits a surface takes that surface's emission and sun light, and 6 passes add the light the surface reflects from the probes around it (a CPU copy of the shader's DDGI weights, worked out once per hit). The cheaper rays allow 640 rays per probe instead of 256 (`Probes: 31x14x20, ... 640 rays`), and the bake is no slower (median 1.52 s against 1.67 s on Vulkan; it keeps every ray's hit, so peak memory grows from 882 to 938 MB, and to 2.29 GB at `--probe-spacing 0.05`). The seed-to-seed spread of the lit probes falls to 39% (median) and 34% (90th percentile) of 3.2's, the blotches in the auto-exposed arcade are gone, and every reference score is equal or better (arcade auto-exposed 0.424 to 0.340). A ray on the back of an opaque surface now adds no light, and probes inside walls stay dark. Both goldens recaptured; `--probes off` is unchanged. Candidates and numbers are in `docs/phase-3-plan.md`, 3.2b.
