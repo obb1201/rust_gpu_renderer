@@ -16,7 +16,7 @@ use crate::camera::Camera;
 use crate::environment::Environment;
 use crate::math::Vec3;
 use crate::probes::ProbeSetup;
-use crate::renderer::{self, Renderer};
+use crate::renderer::{self, Effects, Renderer};
 use crate::scene::Scene;
 use crate::timing::{self, GpuFrameTimes};
 use crate::tonemap::{self, Tone};
@@ -48,12 +48,13 @@ struct Offscreen {
 
 /// Opens a GPU and sets up a renderer that draws into an offscreen texture of
 /// `width` x `height` pixels, with `scene` and the sky `env` uploaded, and the
-/// exposure and tone mapping set to `tone`, and the probes of `probes`.
+/// exposure and tone mapping set to `tone`, the effects to `effects`, and the probes
+/// of `probes`.
 fn open_offscreen(
     scene: &Scene,
     width: u32,
     height: u32,
-    tone: Tone,
+    (tone, effects): (Tone, Effects),
     env: &Environment,
     probes: ProbeSetup,
 ) -> Result<Offscreen, String> {
@@ -91,6 +92,7 @@ fn open_offscreen(
         probes,
     )?;
     renderer.set_tone(tone);
+    renderer.set_effects(effects);
     Ok(Offscreen {
         renderer,
         texture,
@@ -100,7 +102,8 @@ fn open_offscreen(
 }
 
 /// Draws one frame of `scene`, `width` x `height` pixels, seen from `camera`, tone
-/// mapped with `tone` and lit by the sky `env`, its sun and `probes`. Saves it to
+/// mapped with `tone`, drawn with `effects` and lit by the sky `env`, its sun and
+/// `probes`. Saves it to
 /// `png` as a PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for
 /// each one that is given. With auto exposure, `Renderer::settle_exposure` meters a
 /// few frames first, so two captures with the same flags are byte-identical.
@@ -111,14 +114,14 @@ pub fn capture(
     (png, hdr): (Option<&Path>, Option<&Path>),
     (width, height): (u32, u32),
     camera: &Camera,
-    tone: Tone,
+    look: (Tone, Effects),
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         texture,
         view,
         ..
-    } = open_offscreen(scene, width, height, tone, env, probes)?;
+    } = open_offscreen(scene, width, height, look, env, probes)?;
     renderer.settle_exposure(camera)?;
     renderer.draw(&view, camera, 0.0);
 
@@ -302,7 +305,8 @@ pub fn reference(
 }
 
 /// Draws `frames` frames of `scene`, `width` x `height` pixels, seen from `camera` and
-/// tone mapped with `tone` and lit by the sky `env` and `probes`, after some warm-up
+/// tone mapped with `tone`, drawn with `effects` and lit by the sky `env` and
+/// `probes`, after some warm-up
 /// frames, and prints the median, p95 and max time per frame: on the GPU (whole
 /// frame and each pass) and on the CPU.
 ///
@@ -319,14 +323,14 @@ pub fn bench(
     (frames, heater): (u32, bool),
     (width, height): (u32, u32),
     camera: &Camera,
-    tone: Tone,
+    look: (Tone, Effects),
 ) -> Result<(), String> {
     let Offscreen {
         mut renderer,
         view,
         gpu_label,
         ..
-    } = open_offscreen(scene, width, height, tone, env, probes)?;
+    } = open_offscreen(scene, width, height, look, env, probes)?;
     renderer.settle_exposure(camera)?;
     let heater = heater.then(|| Heater::new(&renderer.device));
     let wait = |renderer: &Renderer| {

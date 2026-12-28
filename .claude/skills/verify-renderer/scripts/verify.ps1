@@ -875,7 +875,8 @@ switch ($Command) {
         # Since 3.2 the probes also take away sky light the floor can't see (the sunlit patch keeps 78% of
         # its 2.6 light), so the shadow map is measured with --probes off, the 2.7 frame. Since 3.3 the
         # exposure is metered by default, so the captures fix it at EV100 15 (--exposure-mode manual).
-        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual')
+        # Since 4.1 ambient occlusion also darkens the sky light in corners, so it is off too.
+        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual', '--ao', 'off')
         # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
         $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
         $arcade = $after.arcade_floor / $before.arcade_floor

@@ -1,11 +1,11 @@
 // A shader is a small program that runs on the GPU.
-// This file has eight of them:
+// This file has seven of them:
 // - two vertex shaders, which run once per corner (vertex) and say where it goes on
-//   screen: `vs_main` for the main pass and `vs_shadow` for the shadow pass, which
-//   draws the scene as the sun sees it (shadow.rs).
-// - four fragment shaders, which run once per pixel inside a triangle: `fs_depth`
-//   for the depth prepass, which writes no colour, `fs_opaque` for solid materials
-//   and `fs_masked` for materials with holes, which say its colour, and
+//   screen: `vs_main` for the depth prepass and the main pass, and `vs_shadow` for
+//   the shadow pass, which draws the scene as the sun sees it (shadow.rs).
+// - three fragment shaders, which run once per pixel inside a triangle:
+//   `fs_opaque` for solid materials and `fs_masked` for materials with holes, which
+//   say its colour, and
 //   `fs_shadow_masked`, which cuts the holes in the shadow pass. Two more,
 //   `fs_probes_debug` and `fs_probes_debug_masked`, stand in for the opaque and
 //   masked ones with `--probes-debug`.
@@ -15,7 +15,8 @@
 // environment.rs builds the prefiltered cube, the DFG table and the SH9
 // coefficients). The probe volume (probes.rs) replaces the SH9 sky's diffuse
 // light with the sky each point can see plus bounced light, and scales the sky
-// reflection by the share of the sky the probes see along it. Light values arrive
+// reflection by the share of the sky the probes see along it. Ambient occlusion from
+// the depth buffer (gtao.rs) darkens the sky light below the probe spacing. Light values arrive
 // pre-exposed (see brdf.rs), so the result is close to 1 for a sunlit white
 // surface. brdf.rs has a CPU copy of the BRDF functions for tests, and probes.rs
 // one of `probe_irradiance`: keep them in step.
@@ -136,6 +137,22 @@ var material_sampler: sampler;
 var shadow_map: texture_depth_2d;
 @group(2) @binding(1)
 var shadow_sampler: sampler_comparison;
+
+// Group 3 is ambient occlusion from the depth buffer (gtao.rs), main pass only. Must
+// match `AoParams` in gtao.rs: 16 bytes.
+struct Ao {
+    // 1: scale the sky light by `ao_texture`; 0 (`--ao off`): draw without it.
+    enabled: u32,
+    // The camera's near and far planes, to turn a pixel's depth into a distance.
+    near: f32,
+    far: f32,
+    pad: f32,
+};
+// Half resolution: the AO in red, each texel's distance from the camera plane in green.
+@group(3) @binding(0)
+var ao_texture: texture_2d<f32>;
+@group(3) @binding(1)
+var<uniform> ao: Ao;
 
 // One vertex, read from the vertex buffer.
 // The `@location` numbers match `Vertex::ATTRIBUTES` in vertex.rs.
@@ -390,6 +407,50 @@ fn horizon_fade(r: vec3<f32>, geometric_normal: vec3<f32>) -> f32 {
     return h * h;
 }
 
+// The ambient occlusion at a pixel (`@builtin(position)`): the half-resolution AO
+// texture read at the 2x2 texels around it, each weighted by its bilinear weight and
+// by how close its distance is to the pixel's own (as the blur in gtao.wgsl), so a
+// pixel on a column's edge does not take the AO of the wall behind it. Where no texel
+// is within 5% of the pixel's distance (a masked leaf, which the prepass does not
+// draw), it takes the nearest one in distance.
+fn ambient_occlusion(position: vec4<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(ao_texture));
+    let distance = ao.near * ao.far / (ao.far - position.z * (ao.far - ao.near));
+    let t = position.xy * 0.5 - 0.5;
+    let corner = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    let last = size - 1;
+    let t00 = textureLoad(ao_texture, clamp(corner, vec2<i32>(0), last), 0).rg;
+    let t10 = textureLoad(ao_texture, clamp(corner + vec2<i32>(1, 0), vec2<i32>(0), last), 0).rg;
+    let t01 = textureLoad(ao_texture, clamp(corner + vec2<i32>(0, 1), vec2<i32>(0), last), 0).rg;
+    let t11 = textureLoad(ao_texture, clamp(corner + vec2<i32>(1, 1), vec2<i32>(0), last), 0).rg;
+    let values = vec4<f32>(t00.r, t10.r, t01.r, t11.r);
+    let gaps = abs(vec4<f32>(t00.g, t10.g, t01.g, t11.g) - distance);
+    let bilinear = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    let w = bilinear * max(vec4<f32>(0.0), 1.0 - gaps / (0.05 * distance));
+    let weight_sum = w.x + w.y + w.z + w.w;
+    let a = select(vec2<f32>(t10.r, gaps.y), vec2<f32>(t00.r, gaps.x), gaps.x <= gaps.y);
+    let b = select(vec2<f32>(t11.r, gaps.w), vec2<f32>(t01.r, gaps.z), gaps.z <= gaps.w);
+    let nearest = select(b.x, a.x, a.y <= b.y);
+    return select(nearest, dot(values, w) / weight_sum, weight_sum > 1e-4);
+}
+
+// Light that the occluding surfaces bounce back makes occlusion weaker on bright
+// surfaces: Jimenez et al. 2016's fit of multi-bounce AO over `albedo`.
+fn multi_bounce(visibility: f32, albedo: vec3<f32>) -> vec3<f32> {
+    let a = 2.0404 * albedo - 0.3324;
+    let b = -4.7951 * albedo + 0.6417;
+    let c = 2.7552 * albedo + 0.6903;
+    return max(vec3<f32>(visibility), ((visibility * a + b) * visibility + c) * visibility);
+}
+
+// How much of a reflection the occlusion takes away (Lagarde and de Rousiers 2014,
+// "Moving Frostbite to PBR"): little for rough surfaces and when seen head-on,
+// as much as the AO itself for a mirror seen at a grazing angle.
+fn specular_occlusion(n_dot_v: f32, visibility: f32, roughness: f32) -> f32 {
+    return clamp(pow(n_dot_v + visibility, exp2(-16.0 * roughness - 1.0)) - 1.0 + visibility, 0.0, 1.0);
+}
+
 // The colour of a surface point, lit by the sun and the sky. `front_facing` is false
 // on the back of a double-sided material, whose normal is then reversed.
 fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
@@ -468,6 +529,16 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
         reflection_scale = select(vec3<f32>(0.0), ratio, open_sky_r > vec3<f32>(1e-8))
             * horizon_fade(r, geometric_normal);
     }
+    // Ambient occlusion darkens the sky light in creases and corners smaller than the
+    // probe spacing. The branch is on a uniform and only scales the two values the
+    // probe branch already chose, so `--ao off` compiles to the same code as before
+    // and draws exactly the frame without it (scaling the two sky terms below
+    // instead changed a few pixels).
+    if ao.enabled != 0u {
+        let visibility = ambient_occlusion(in.position);
+        diffuse_light *= multi_bounce(visibility, base);
+        reflection_scale *= specular_occlusion(n_dot_v, visibility, roughness);
+    }
     let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * diffuse_light;
     let sky_specular_light = spec * energy * prefiltered * reflection_scale;
     let occlusion_texel = textureSample(occlusion_texture, material_sampler, in.uv).r;
@@ -486,11 +557,6 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
 fn base_color(in: VertexOutput) -> vec4<f32> {
     return textureSample(base_color_texture, material_sampler, in.uv) * material.base_color;
 }
-
-// For the depth prepass of solid materials: only the depth test and write matter,
-// and the pipeline writes no colour.
-@fragment
-fn fs_depth() {}
 
 // For solid materials. It has no `discard`, so the GPU can test depth before running
 // it and skip pixels that are hidden (see `create_pipelines` in renderer.rs).

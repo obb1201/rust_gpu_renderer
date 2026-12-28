@@ -4,6 +4,7 @@ mod capture;
 mod environment;
 mod exposure;
 mod gltf;
+mod gtao;
 mod math;
 mod mips;
 mod obj;
@@ -26,7 +27,7 @@ use camera::{Camera, MoveInput};
 use environment::{EnvSource, Environment};
 use math::Vec3;
 use probes::{ProbeMode, ProbeSetup, ProbeVolume};
-use renderer::WindowRenderer;
+use renderer::{Effects, WindowRenderer};
 use scene::Scene;
 use tonemap::{Ev100, Tone, ToneCurve};
 use winit::application::ApplicationHandler;
@@ -37,7 +38,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug] [--ao on|off]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -69,6 +70,9 @@ struct Args {
     sky: SkyArgs,
     /// The probe volume. Works with the window, `--capture` and `--bench`.
     probes: ProbeArgs,
+    /// `--ao on|off` and the effects to come. Work with the window, `--capture` and
+    /// `--bench`.
+    effects: Effects,
 }
 
 /// The flags of the probe volume (probes.rs).
@@ -187,6 +191,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut probes = ProbeArgs::default();
     // Whether any probe flag was given, which `--reference` does not take.
     let mut probe_flags = false;
+    let mut effects = Effects::default();
+    // Whether `--ao` was given, which `--reference` does not take either.
+    let mut ao_flag = false;
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -233,6 +240,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 probes.spacing = parse_probe_spacing(value()?)?;
                 probe_flags = true;
             }
+            "--ao" => {
+                effects.ao = parse_on_off(value()?, "--ao")?;
+                ao_flag = true;
+            }
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -245,6 +256,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err(
             "--probes, --probe-spacing and --probes-debug don't work with --reference".to_string(),
         );
+    }
+    if ao_flag && reference.is_some() {
+        return Err("--ao doesn't work with --reference".to_string());
     }
     // `--ev100` alone means a manual exposure: scripts that set an EV100 (the furnace
     // test, for example) keep getting exactly that.
@@ -308,6 +322,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         tone,
         sky,
         probes,
+        effects,
     })
 }
 
@@ -483,6 +498,15 @@ fn camera_arg(camera: &Camera) -> String {
         camera.yaw.to_degrees(),
         camera.pitch.to_degrees()
     )
+}
+
+/// Reads an "on" or "off" value of `flag`.
+fn parse_on_off(text: &str, flag: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("bad {flag} value '{text}', expected on or off")),
+    }
 }
 
 /// Reads `--probes`: "off", "plain" or "ddgi".
@@ -671,6 +695,8 @@ struct App {
     env: Environment,
     /// The baked probes and their flags, uploaded when the window opens.
     probes: AppProbes,
+    /// The effects drawn. The O key turns ambient occlusion on and off.
+    effects: Effects,
 }
 
 /// The probes the window app keeps until its renderer exists.
@@ -745,6 +771,7 @@ impl ApplicationHandler for App {
             self.probes.setup(),
         ));
         renderer.set_tone(self.tone);
+        renderer.set_effects(self.effects);
         renderer.settle_exposure(&self.camera);
         self.renderer = Some(renderer);
         // Setup can take a while. Start the frame clock now, so the first frame
@@ -773,6 +800,13 @@ impl ApplicationHandler for App {
                         self.tone.curve = self.tone.curve.next();
                         println!("Tone curve: {}", self.tone.curve.name());
                         renderer.set_tone(self.tone);
+                    }
+                    // O turns ambient occlusion on and off, to compare the two.
+                    if key == KeyCode::KeyO && pressed && !event.repeat {
+                        self.effects.ao = !self.effects.ao;
+                        let state = if self.effects.ao { "on" } else { "off" };
+                        println!("Ambient occlusion: {state}");
+                        renderer.set_effects(self.effects);
                     }
                     if self.controls.set_key(key, pressed) && !pressed {
                         self.print_pose = true;
@@ -867,7 +901,13 @@ fn load_environment(sky: &SkyArgs) -> Result<Environment, String> {
     Ok(env)
 }
 
-fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone, probes: AppProbes) {
+fn run_window(
+    scene: Scene,
+    env: Environment,
+    camera: Camera,
+    (tone, effects): (Tone, Effects),
+    probes: AppProbes,
+) {
     let event_loop = EventLoop::new().expect("failed to create event loop");
     let mut app = App {
         scene,
@@ -879,6 +919,7 @@ fn run_window(scene: Scene, env: Environment, camera: Camera, tone: Tone, probes
         tone,
         env,
         probes,
+        effects,
     };
     event_loop.run_app(&mut app).expect("event loop failed");
 }
@@ -890,9 +931,9 @@ fn run_capture(
     outputs: (Option<&Path>, Option<&Path>),
     size: (u32, u32),
     camera: &Camera,
-    tone: Tone,
+    look: (Tone, Effects),
 ) {
-    if let Err(e) = capture::capture(scene, env, probes, outputs, size, camera, tone) {
+    if let Err(e) = capture::capture(scene, env, probes, outputs, size, camera, look) {
         eprintln!("capture failed: {e}");
         std::process::exit(1);
     }
@@ -930,9 +971,9 @@ fn run_bench(
     (frames, heater): (u32, bool),
     size: (u32, u32),
     camera: &Camera,
-    tone: Tone,
+    look: (Tone, Effects),
 ) {
-    if let Err(e) = capture::bench(scene, env, probes, (frames, heater), size, camera, tone) {
+    if let Err(e) = capture::bench(scene, env, probes, (frames, heater), size, camera, look) {
         eprintln!("bench failed: {e}");
         std::process::exit(1);
     }
@@ -952,6 +993,7 @@ fn main() {
         tone,
         sky,
         probes,
+        effects,
     } = match parse_args(&args) {
         Ok(args) => args,
         Err(e) => {
@@ -992,7 +1034,7 @@ fn main() {
                 mode: probes.mode,
                 debug: probes.debug,
             };
-            run_window(scene, env, camera, tone, app_probes)
+            run_window(scene, env, camera, (tone, effects), app_probes)
         }
         Mode::Capture {
             png,
@@ -1006,7 +1048,7 @@ fn main() {
             (png.as_deref(), hdr.as_deref()),
             (width, height),
             &camera,
-            tone,
+            (tone, effects),
         ),
         Mode::Reference {
             out,
@@ -1026,7 +1068,7 @@ fn main() {
             (frames, heater),
             (width, height),
             &camera,
-            tone,
+            (tone, effects),
         ),
     }
 }
@@ -1088,6 +1130,7 @@ mod tests {
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
                 probes: ProbeArgs::default(),
+                effects: Effects::default(),
             })
         );
     }
@@ -1104,6 +1147,7 @@ mod tests {
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
                 probes: ProbeArgs::default(),
+                effects: Effects::default(),
             })
         );
         assert_eq!(
@@ -1121,6 +1165,7 @@ mod tests {
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
                 probes: ProbeArgs::default(),
+                effects: Effects::default(),
             })
         );
         assert_eq!(
@@ -1138,6 +1183,7 @@ mod tests {
                 tone: Tone::default(),
                 sky: SkyArgs::default(),
                 probes: ProbeArgs::default(),
+                effects: Effects::default(),
             })
         );
     }
@@ -1353,6 +1399,23 @@ mod tests {
             &["--reference", "r.png", "--probes", "plain"],
             &["--reference", "r.png", "--probe-spacing", "0.2"],
             &["--reference", "r.png", "--probes-debug"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn ao_is_on_unless_turned_off_and_not_for_the_reference() {
+        let ao = |args: &[&str]| parse_all(args).map(|a| a.effects.ao);
+        assert_eq!(ao(&[]), Ok(true));
+        assert_eq!(ao(&["--ao", "on"]), Ok(true));
+        assert_eq!(ao(&["--capture", "a.png", "--ao", "off"]), Ok(false));
+        assert_eq!(ao(&["--ao", "off", "--bench", "10"]), Ok(false));
+        for args in [
+            &["--ao"][..],
+            &["--ao", "yes"],
+            &["--ao", "--capture", "a.png"],
+            &["--reference", "r.png", "--ao", "off"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

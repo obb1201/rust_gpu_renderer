@@ -58,7 +58,7 @@ pub fn summarize(samples: &[f64]) -> Option<Stats> {
 /// The GPU times of one frame, in milliseconds.
 #[derive(Debug)]
 pub struct GpuFrameTimes {
-    /// From the start of the first pass to the end of the last pass.
+    /// From the start of the first pass to the end of the last pass, by time.
     /// This is not the sum of the passes: it also counts any gap between them.
     pub frame: f64,
     /// Each pass's name and how long it took.
@@ -247,16 +247,35 @@ impl GpuTimer {
             .zip(ticks.as_chunks::<{ QUERIES_PER_PASS as usize }>().0)
             .map(|(name, [begin, end])| (*name, to_ms(*begin, *end)))
             .collect();
+        let (begin, end) = frame_span(&ticks);
         Some(GpuFrameTimes {
-            frame: to_ms(ticks[0], ticks[ticks.len() - 1]),
+            frame: to_ms(begin, end),
             passes,
         })
     }
 }
 
+/// The first begin and the last end of a frame's `[begin, end]` timestamp pairs, by
+/// time rather than by their place in the list, so a pass list out of frame order
+/// still gives the whole frame.
+fn frame_span(ticks: &[u64]) -> (u64, u64) {
+    let pairs = ticks.as_chunks::<{ QUERIES_PER_PASS as usize }>().0;
+    let begin = pairs.iter().map(|[begin, _]| *begin).min().unwrap_or(0);
+    let end = pairs.iter().map(|[_, end]| *end).max().unwrap_or(0);
+    (begin, end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_spans_from_the_first_begin_to_the_last_end() {
+        // Passes listed out of frame order (the second ran first) and an empty pass
+        // whose begin and end are equal.
+        let ticks = [300, 400, 100, 250, 260, 260];
+        assert_eq!(frame_span(&ticks), (100, 400));
+    }
 
     #[test]
     fn empty_input_has_no_stats() {

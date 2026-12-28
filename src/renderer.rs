@@ -22,16 +22,18 @@
 //!   levels, and what happens past the edge. One sampler serves every texture.
 //!
 //! A frame runs these passes (after the sun's shadow pass, `shadow.rs`):
-//! 1. The main pass draws the scene into the HDR texture (`Rgba16Float`, 16-bit floats
+//! 1. The prepass draws the solid items into the depth buffer only, and the GTAO pass
+//!    (`gtao.rs`) works out ambient occlusion from that depth. With `--ao off` the
+//!    GTAO pass is empty.
+//! 2. The main pass draws the scene into the HDR texture (`Rgba16Float`, 16-bit floats
 //!    per channel). "HDR" (high dynamic range) means a colour may be brighter than 1:
 //!    a sunlit wall can be 5, a dark corner 0.01. An 8-bit texture would cut every
-//!    value above 1 off, so the next pass could no longer tell 1 from 5. It first
-//!    draws the solid items into the depth buffer only (the depth prepass), then
-//!    shades them only where they are the nearest surface, then draws masked items,
-//!    and last the sky (`environment.rs`) wherever no surface was drawn.
-//! 2. The exposure pass (`exposure.rs`), a compute pass, meters the HDR texture for
+//!    value above 1 off, so the next pass could no longer tell 1 from 5. It shades
+//!    the solid items only where they are the nearest surface, then draws masked
+//!    items, and last the sky (`environment.rs`) wherever no surface was drawn.
+//! 3. The exposure pass (`exposure.rs`), a compute pass, meters the HDR texture for
 //!    auto exposure; the CPU reads its histogram back a frame or two later.
-//! 3. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
+//! 4. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
 //!
@@ -54,6 +56,7 @@ use crate::brdf::{self, Sun};
 use crate::camera::Camera;
 use crate::environment::{self, Environment, Sh9, SkyPass};
 use crate::exposure::{self, ExposureMeter};
+use crate::gtao::Gtao;
 use crate::math::Mat4;
 use crate::mips::mip_chain;
 use crate::parallel;
@@ -79,13 +82,35 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // The camera's vertical field of view, in degrees.
 pub const FOV_Y_DEGREES: f32 = 45.0;
 
-// The names of the render passes we time, in the order a frame runs them.
-// A pass's index in this list is what `pass_writes` takes.
-const PASS_NAMES: &[&str] = &["shadow", "main", "exposure", "tonemap"];
+// Anything closer than the near plane is cut away. The scene is scaled to a 3-unit
+// box, so in Sponza 0.01 is about 10 cm. With 0.1 (about 1 m), a wall the camera
+// walked up to vanished and showed what was behind it.
+pub(crate) const NEAR: f32 = 0.01;
+pub(crate) const FAR: f32 = 100.0;
+
+// The names of the passes we time, in the order a frame runs them.
+// A pass's index in this list is what `pass_writes` takes. With `--ao off` the
+// GTAO pass is empty, so every frame times the same passes.
+const PASS_NAMES: &[&str] = &["shadow", "prepass", "gtao", "main", "exposure", "tonemap"];
 const SHADOW_PASS: usize = 0;
-const MAIN_PASS: usize = 1;
-const EXPOSURE_PASS: usize = 2;
-const TONEMAP_PASS: usize = 3;
+const PREPASS_PASS: usize = 1;
+const GTAO_PASS: usize = 2;
+const MAIN_PASS: usize = 3;
+const EXPOSURE_PASS: usize = 4;
+const TONEMAP_PASS: usize = 5;
+
+/// The frame's effects that can be turned off, each with its flag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Effects {
+    /// `--ao on|off`: ambient occlusion from the depth buffer (gtao.rs).
+    pub ao: bool,
+}
+
+impl Default for Effects {
+    fn default() -> Effects {
+        Effects { ao: true }
+    }
+}
 
 /// The tone mapping settings as the shader reads them from its uniform buffer.
 /// Must match `ToneParams` in tonemap.wgsl: 4 + 4 + 8 = 16 bytes.
@@ -349,6 +374,10 @@ pub struct Renderer {
     timer: Option<GpuTimer>,
     // `--probes-debug`: the scene shows only its diffuse probe light, on black.
     probes_debug: bool,
+    // Ambient occlusion from the depth buffer, read by the main pass.
+    gtao: Gtao,
+    // The effects drawn, set with `set_effects`.
+    effects: Effects,
 }
 
 impl Renderer {
@@ -699,6 +728,16 @@ impl Renderer {
             })
             .collect();
 
+        let depth_view = create_depth_view(&device, width, height);
+        let hdr_view = create_hdr_view(&device, width, height);
+        let gtao = Gtao::new(
+            &device,
+            &queue,
+            &depth_view,
+            (width, height),
+            FOV_Y_DEGREES.to_radians(),
+            (NEAR, FAR),
+        );
         // The scene pipelines draw into the HDR texture, so they are built for its format.
         let pipelines = create_pipelines(
             &device,
@@ -706,10 +745,9 @@ impl Renderer {
             &draw_layout,
             &material_layout,
             &shadow.layout,
+            gtao.scene_layout(),
             probes.debug,
         );
-        let depth_view = create_depth_view(&device, width, height);
-        let hdr_view = create_hdr_view(&device, width, height);
 
         // The tone mapping settings live in a small uniform buffer. A uniform buffer
         // suits a few values that every pixel reads. We only write it when the
@@ -799,6 +837,8 @@ impl Renderer {
             height,
             timer,
             probes_debug: probes.debug,
+            gtao,
+            effects: Effects::default(),
         })
     }
 
@@ -835,6 +875,15 @@ impl Renderer {
     /// The EV100 the next frame is pre-exposed with: the manual one, or the metered one.
     pub fn ev100(&self) -> f32 {
         self.ev100
+    }
+
+    /// The effects drawn from the next `draw` on.
+    pub fn set_effects(&mut self, effects: Effects) {
+        self.effects = effects;
+    }
+
+    pub fn effects(&self) -> Effects {
+        self.effects
     }
 
     /// With auto exposure, meters `SETTLE_FRAMES` frames seen from `camera`, waiting
@@ -913,6 +962,8 @@ impl Renderer {
         // so it needs a new one too.
         self.depth_view = create_depth_view(&self.device, width, height);
         self.hdr_view = create_hdr_view(&self.device, width, height);
+        self.gtao
+            .resize(&self.device, &self.queue, &self.depth_view, (width, height));
         self.tonemap_bind_group = create_tonemap_bind_group(
             &self.device,
             &self.tonemap_layout,
@@ -997,6 +1048,54 @@ impl Renderer {
             self.draw_with_materials(&mut pass, &self.pipelines.shadow_masked, &self.masked_order);
         }
 
+        // The depth prepass: the solid items write only depth, which leaves the nearest
+        // depth of every pixel in the buffer before anything is shaded. Sponza hides
+        // many surfaces behind others, and without it the costly shader ran for each
+        // of them. Its pipeline has no material group. It is a pass of its own, so the
+        // GTAO pass can read the depth before the main pass shades.
+        let ao = self.effects.ao;
+        let timer = self.timer.as_ref();
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        // Start every pixel at 1.0, the furthest possible depth.
+                        load: wgpu::LoadOp::Clear(1.0),
+                        // The GTAO pass and the main pass read it.
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: timer.and_then(|t| t.pass_writes(PREPASS_PASS)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !self.opaque_order.is_empty() {
+                pass.set_bind_group(0, &self.draw_bind_group, &[]);
+                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_pipeline(&self.pipelines.prepass);
+                for &i in &self.opaque_order {
+                    self.draw_item(&mut pass, i);
+                }
+            }
+        }
+
+        // Ambient occlusion from that depth. With `--ao off` the pass is empty, so
+        // every frame still times the same passes.
+        let gtao_writes = timer.and_then(|t| t.compute_pass_writes(GTAO_PASS));
+        if ao {
+            self.gtao.encode(&mut encoder, gtao_writes);
+        } else {
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gtao pass"),
+                timestamp_writes: gtao_writes,
+            });
+        }
+
         // The extra `{ }` block ends the render pass before `encoder.finish()`.
         // The pass borrows the encoder, and Rust won't let us use the encoder
         // again until that borrow is over.
@@ -1029,38 +1128,30 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        // Start every pixel at 1.0, the furthest possible depth.
-                        load: wgpu::LoadOp::Clear(1.0),
+                        // Keep what the prepass drew.
+                        load: wgpu::LoadOp::Load,
                         // We don't need the depth values after this frame.
                         store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
                 // Asks the GPU to write its clock when the pass begins and when it ends.
-                timestamp_writes: self.timer.as_ref().and_then(|t| t.pass_writes(MAIN_PASS)),
+                timestamp_writes: timer.and_then(|t| t.pass_writes(MAIN_PASS)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             // Group 0 matches `@group(0)` in the shader. Both pipelines share one
             // layout, so it stays set when the pipeline changes.
             pass.set_bind_group(0, &self.draw_bind_group, &[]);
-            // Group 2, the shadow map, for the opaque and masked pipelines.
+            // Group 2, the shadow map, and group 3, the AO texture, for the opaque and
+            // masked pipelines.
             pass.set_bind_group(2, &self.shadow.bind_group, &[]);
+            pass.set_bind_group(3, self.gtao.scene_group(ao), &[]);
             // Slot 0 matches the first entry in the pipeline's `buffers` list.
             // `slice(..)` means "the whole buffer".
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             // Uint32 must match the `u32` type of `Mesh::indices`.
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            // The depth prepass: the solid items write only depth, which leaves the
-            // nearest depth of every pixel in the buffer before anything is shaded.
-            // Sponza hides many surfaces behind others, and without it the costly
-            // shader ran for each of them. Its pipeline has no material group.
-            if !self.opaque_order.is_empty() {
-                pass.set_pipeline(&self.pipelines.prepass);
-                for &i in &self.opaque_order {
-                    self.draw_item(&mut pass, i);
-                }
-            }
             self.draw_with_materials(&mut pass, &self.pipelines.opaque, &self.opaque_order);
             self.draw_with_materials(&mut pass, &self.pipelines.masked, &self.masked_order);
             // The sky fills every pixel that no surface covers.
@@ -1177,10 +1268,7 @@ impl Renderer {
         let view = camera.view();
 
         let aspect = self.width as f32 / self.height as f32;
-        // Anything closer than the near plane (0.01) is cut away. The scene is scaled
-        // to a 3-unit box, so in Sponza 0.01 is about 10 cm. With 0.1 (about 1 m),
-        // a wall the camera walked up to vanished and showed what was behind it.
-        let proj = Mat4::perspective(FOV_Y_DEGREES.to_radians(), aspect, 0.01, 100.0);
+        let proj = Mat4::perspective(FOV_Y_DEGREES.to_radians(), aspect, NEAR, FAR);
 
         // The same for every instance, so work it out once. `proj * view * model`
         // is read as `(proj * view) * model`, so this gives exactly the same numbers.
@@ -1333,6 +1421,11 @@ impl WindowRenderer {
         self.renderer.set_tone(tone);
     }
 
+    /// Changes the effects drawn from the next frame on; the title shows them.
+    pub fn set_effects(&mut self, effects: Effects) {
+        self.renderer.set_effects(effects);
+    }
+
     /// See `Renderer::settle_exposure`: the first frame shown is exposed for `camera`'s view.
     pub fn settle_exposure(&mut self, camera: &Camera) {
         self.renderer
@@ -1414,9 +1507,14 @@ impl WindowRenderer {
                 Ev100::Manual(_) => "manual",
             };
             title.push_str(&format!(
-                " | EV100 {:.1} {mode} | {}",
+                " | EV100 {:.1} {mode} | {} | AO {}",
                 self.renderer.ev100(),
-                self.renderer.tone().curve.name()
+                self.renderer.tone().curve.name(),
+                if self.renderer.effects().ao {
+                    "on"
+                } else {
+                    "off"
+                }
             ));
             self.window.set_title(&title);
             self.frame_count = 0;
@@ -1445,6 +1543,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 ///
 /// The depth buffer stores how far away the nearest thing drawn so far is, for each pixel.
 /// A new pixel is only drawn if it is closer, so the front of the model hides the back.
+/// TEXTURE_BINDING: the GTAO pass reads it after the depth prepass.
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth texture"),
@@ -1457,7 +1556,7 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
@@ -1607,8 +1706,9 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Image) -> wg
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// The three ways the main pass draws scene items. Each gets its own pipeline.
-#[derive(Clone, Copy)]
+/// The three ways the prepass and the main pass draw scene items. Each gets its own
+/// pipeline.
+#[derive(Clone, Copy, PartialEq)]
 enum ItemPipeline {
     /// Solid items, depth only: the prepass.
     Prepass,
@@ -1621,8 +1721,8 @@ enum ItemPipeline {
 /// Creates the three pipelines: (prepass, opaque, masked).
 ///
 /// They share the shader module and differ in these settings:
-/// - The fragment shader. `fs_depth` writes no colour, and the prepass pipeline's
-///   colour write mask is empty, so the prepass only fills the depth buffer.
+/// - The fragment shader. The prepass has none and no colour target: it draws in a
+///   pass of its own and only fills the depth buffer, which the GTAO pass then reads.
 ///   `fs_masked` throws away pixels below the alpha cutoff (`discard`). `fs_opaque`
 ///   never does. That matters for speed: when a shader can discard, the GPU can't
 ///   do the depth test and write depth before running it (the "early depth test"),
@@ -1649,6 +1749,7 @@ fn create_pipelines(
     draw_layout: &wgpu::BindGroupLayout,
     material_layout: &wgpu::BindGroupLayout,
     shadow_layout: &wgpu::BindGroupLayout,
+    ao_layout: &wgpu::BindGroupLayout,
     probes_debug: bool,
 ) -> ScenePipelines {
     // `include_wgsl!` copies shader.wgsl into the program when it compiles.
@@ -1658,7 +1759,8 @@ fn create_pipelines(
     // 1 is `@group(1)`. Each entry is an `Option` because wgpu 30 allows empty groups.
     // Every layout starts with the same group 0, so group 0 stays set when a pass
     // moves from one pipeline to the next. Only the main pass's shading reads the
-    // shadow map (group 2): a texture may not be read in the pass that draws it.
+    // shadow map (group 2) and the AO texture (group 3): a texture may not be read
+    // in the pass that draws it.
     let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -1672,6 +1774,7 @@ fn create_pipelines(
             Some(draw_layout),
             Some(material_layout),
             Some(shadow_layout),
+            Some(ao_layout),
         ],
     );
     let prepass_layout = layout("prepass layout", &[Some(draw_layout)]);
@@ -1733,15 +1836,15 @@ fn create_pipeline(
     // we can't see them anyway, so this saves the GPU work.
     use wgpu::CompareFunction::{Less, LessEqual};
     let back = Some(wgpu::Face::Back);
-    let (fragment_entry, write_mask, cull_mode, depth_write, depth_compare) = match kind {
-        ItemPipeline::Prepass => ("fs_depth", wgpu::ColorWrites::empty(), back, true, Less),
+    let (fragment_entry, cull_mode, depth_write, depth_compare) = match kind {
+        ItemPipeline::Prepass => ("prepass", back, true, Less),
         ItemPipeline::Opaque => {
             let entry = if probes_debug {
                 "fs_probes_debug"
             } else {
                 "fs_opaque"
             };
-            (entry, wgpu::ColorWrites::ALL, back, false, LessEqual)
+            (entry, back, false, LessEqual)
         }
         ItemPipeline::Masked => {
             let entry = if probes_debug {
@@ -1749,9 +1852,14 @@ fn create_pipeline(
             } else {
                 "fs_masked"
             };
-            (entry, wgpu::ColorWrites::ALL, None, true, Less)
+            (entry, None, true, Less)
         }
     };
+    let targets = [Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::REPLACE),
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment_entry),
         layout: Some(layout),
@@ -1763,17 +1871,13 @@ fn create_pipeline(
             // Each slot is an `Option` because wgpu 30 allows empty slots.
             buffers: &[Some(Vertex::layout())],
         },
-        // The prepass needs a fragment stage too: a pipeline used in a pass must
-        // list the pass's colour target, even one it never writes.
-        fragment: Some(wgpu::FragmentState {
+        // The prepass draws in a pass of its own with no colour target, so it needs
+        // no fragment stage.
+        fragment: (kind != ItemPipeline::Prepass).then(|| wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask,
-            })],
+            targets: &targets,
         }),
         primitive: wgpu::PrimitiveState {
             // Counter-clockwise triangles are the front.
