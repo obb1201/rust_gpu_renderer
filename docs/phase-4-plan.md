@@ -275,7 +275,7 @@ Why: the largest gap per millisecond in the phase. In the prototype it takes the
   | DX12 | 4.0 | 0.9513 (0.9400 to 0.9523) | 0.1331 | 0.7322 (0.7219 to 0.7332) | 0.0399 | 0.0369 |
 
   The main pass grows by **0.094 ms on Vulkan and 0.076 ms on DX12** (limit 0.12; prototype 0.092 and 0.074). Paired run by run the change is 0.0931 to 0.0952 and 0.0748 to 0.0758, so the spread is small. The cost is the 8 extra bilinear reads of the irradiance atlas per pixel and one more SH9 evaluation; nothing else in the frame moves. The whole frame is 0.95 ms on both backends, 38% of the phase budget of 2.5 ms. The release exe grew by 1,536 bytes to 33,367,552.
-- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference. Images: `scratchpad/p40/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, and 1280x720 captures with our own auto exposure).
+- [x] Review (operator, 2026-12-28: approved after flying through the window): you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference. Images: `scratchpad/p40/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, and 1280x720 captures with our own auto exposure).
 
 
 ## 4.1 `gtao`: ambient occlusion below the probe spacing
