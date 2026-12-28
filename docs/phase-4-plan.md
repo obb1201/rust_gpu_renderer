@@ -282,20 +282,52 @@ Why: the largest gap per millisecond in the phase. In the prototype it takes the
 
 Why: the next gap after 4.0. In the prototype it takes the mean of six from 0.0561 to 0.0469 (EV15) and from 0.2408 to 0.2190 (auto-exposed) for 0.34 ms.
 
-- [ ] Depends on: 4.0.
-- [ ] Files: new `src/gtao.rs` (the pass, its textures and parameters) and `src/gtao.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs` (`--ao on|off`), `src/capture.rs`, `tests/golden/`, `.claude/skills/verify-renderer/` (the shadow check passes `--ao off`).
-- [ ] Change:
-  - **Depth first.** The depth prepass moves into its own render pass (today it is the start of the main pass), and the depth texture gets `TEXTURE_BINDING`, so a compute pass can read it before the main pass shades. The prototype's prepass pass costs 0.065 ms and the main pass gets 0.022 ms faster.
-  - **GTAO at half resolution** in a compute pass: each half-resolution pixel reads the full-resolution depth, rebuilds its normal from its neighbours' depth, and runs GTAO with 1 slice of 8 steps at radius 0.10 scene units (the scene is fitted to 3 units), with a per-pixel rotation and offset; then a 5x5 depth-aware blur. Result: one `R8Unorm` texture.
-  - **Applied to the sky light only.** The main pass reads AO at its pixel (nearest half-resolution texel in the prototype; the PR tries a depth-aware 2x2 upsample and keeps it if the edges look better at 2560x1440 for no more than 0.03 ms). The diffuse sky term is scaled by the multi-bounce fit with the base colour, the sky reflection by Lagarde's specular occlusion from AO and roughness. The sun (it has the shadow map) and emission are not.
-  - **`--ao off`** skips the pass and gives 4.0's frame byte for byte.
-- [ ] Result you see: darker creases where columns meet the floor, under the plant pots and lamps, in curtain folds and in the corners of the vaults, at every exposure. Nothing changes in open, flat areas.
-- [ ] Unit: a CPU copy of the GTAO integral over a depth buffer, against a brute-force CPU visibility integral of the same buffer: a flat plane gives 1 within 1e-3, a right-angle corner and a step match within 0.02; the multi-bounce fit and specular occlusion against hand-computed values; the shader against the CPU copy on the GPU (as 3.2's test does), on a small synthetic depth buffer.
-- [ ] Live, reference: `verify.ps1 reference` on both backends, against 4.0. Limits: the mean of six improves by at least 0.006 at EV15 and 0.015 auto-exposed (prototype 0.0092 and 0.0218); no pose worse than 4.0 by more than 0.015.
-- [ ] Live, furnace: after the fit the gap between neighbouring spheres is about 0.10 scene units, the AO radius, so the spheres may darken each other's sides a little. The check runs with AO on and the PR records the change. If a sphere leaves the limits, the check passes `--ao off` (the furnace tests energy, not occlusion) and the PR says so.
-- [ ] Live, goldens: both recaptured. A second capture is byte-identical (the noise pattern is fixed per pixel).
-- [ ] Perf: prepass pass + GTAO pass + main pass change at most 0.42 ms on each backend (prototype 0.337 and 0.338).
-- [ ] Review: you look at the six poses before and after, and the golden pose at 2560x1440 for the half-resolution edges.
+- [x] Depends on: 4.0. Branch `engine/p4.1-gtao` from `engine/phase4` (`ff134d1`).
+- [x] Files: new `src/gtao.rs` and `src/gtao.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs` (`--ao on|off`, the O key), `src/capture.rs`, `src/timing.rs` (the frame time with more passes), `tests/golden/`, `.claude/skills/verify-renderer/` (the shadow check passes `--ao off`). Also `CLAUDE.md` and `docs/CHANGELOG.md`.
+- [x] Change: built as described, ported from the prototype's variant `s8_gh10_1x8` without its switches, with these differences:
+  - **Depth first.** The prepass is a render pass of its own (`prepass`, depth only: the pipeline has no fragment shader and no colour target) and the depth texture has `TEXTURE_BINDING`. It runs with `--ao off` too, so the frame has the same passes either way.
+  - **Textures.** The raw AO is `R32Float` and the blurred AO `Rg32Float` (AO and the distance from the camera plane, which the upsample needs), not `R8Unorm`: wgpu 30 does not allow `R8Unorm` (or `Rg16Float`) as a storage texture without an extra feature. The pass reads the `Depth32Float` view as an unfilterable float texture.
+  - **Three biases of the prototype fixed**, each found by the unit test's flat plane: (1) samples land on whole pixels, a little off the slice plane, and on surfaces seen at a grazing angle that alone raised the horizon (a flat floor read 0.962 near its exact integral); each sample now slides along the tangent plane back into the slice plane. (2) Slices are even on screen, not around an off-centre view direction (a flat floor read 0.976 with no samples at all); each slice is now weighted by the angle around the view direction it covers. (3) XeGTAO's fast `acos` (up to 0.009 rad off) is replaced by `acos`. Also: the normal at the screen's edge takes the neighbour that is not the pixel itself (it was NaN), and the noise no longer changes with the frame (no TAA yet, so it would flicker).
+  - **Upsample: depth-aware 2x2, kept** (see Perf and Review): bilinear weights times a weight that is 0 at a 5% distance gap, and the texel nearest in distance where all four drop out (masked leaves, which the prepass does not draw). Written with `vec4`s it costs 0.022 ms on Vulkan and 0.021 ms on DX12 over the nearest texel (limit 0.03); the first version, a loop over the four texels, cost 0.06 ms, and packing the AO into two half floats did not help.
+  - **Applied** to the diffuse sky light (multi-bounce fit with the base colour) and the sky reflection (Lagarde's specular occlusion) after the probe branch; the sun and emission are not touched.
+  - **`--ao off` is byte for byte 4.0's**: release captures of 4.0 (`ff134d1`) and of this PR with `--ao off` are identical (`cmp`) on Vulkan and DX12 for Sponza at the golden pose (1280x720) and the teapot (800x600), for Sponza with `--probes off --exposure-mode manual` (the 2.7 frame), and for `--probes-debug`, which ignores the AO. A first version that scaled the sky terms inside an `if` changed the compiled off path (FLIP up to 0.010); scaling `diffuse_light` and `reflection_scale` keeps it identical.
+  - **`--probes off` with AO on**: the AO stays on (the flags are independent), and darkens the unoccluded SH9 sky light; `--probes off --ao off` gives the phase 2 frame. `--reference` does not take `--ao`. In the window, O turns AO on and off and the title shows ` | AO on|off`.
+- [x] Result you see: as planned (review images below). Creases where the columns meet the floor, under the plant pots and lamps, in the curtain folds, behind the banners and in the corners of the vaults get darker at every exposure; flat, open floors and walls do not change (the AO image is white there). Our auto exposure meters slightly brighter inside: golden pose EV100 9.72 to 9.53, plants 9.48 to 9.22, default 14.37 unchanged. Known limits: the depth buffer is a height field, so the wall right behind a hanging banner darkens as if the banner were solid to the wall; and masked leaves are not in the prepass, so they take the AO of the texel nearest in distance.
+- [x] Unit: met. 176 renderer tests (170 before) and 27 `imgcheck` tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+  - A CPU copy of `gtao_main` and `gtao_blur`, near its exact integral (64 slices of 64 steps, full resolution, a sharp falloff at radius 0.3), on 512x512 depth buffers seen with a 90 degree field of view: a tilted plane and a floor give 1 within 1e-3 (0.9999994 to 1.0000002); a right-angle corner and a step 0.1 high, at 0.05, 0.1, 0.25 and 0.4 from the wall, match a brute-force, cosine-weighted ray march through the same depth buffer within 0.02 (worst 0.0036; before the three fixes the worst was 0.044, and a flat floor read 0.962).
+  - The shader against the CPU copy on the GPU (as 3.2's test does), on a 161x97 depth buffer of a step with sky above it: raw AO median error 1.2e-7, p99 1.0e-4 (max 0.11, where `round` of a step lands on the other pixel); the blur of the GPU's raw AO max error 1.5e-5; the distances within 1e-4.
+  - `multi_bounce` and `specular_occlusion` of `shader.wgsl` on the GPU against six hand-computed cases within 1e-5 (for example 0.8979 for visibility 0.5 and albedo 1, 0.500792 for N·V 1, visibility 0.5 and roughness 0.5).
+  - New tests for `--ao` parsing and for the frame time spanning all passes (`frame_span`).
+- [x] Live, reference: met. `verify.ps1 reference` on this PR with the same cached reference, 4.0's scores (`20261228-000302` and `20261228-001021`) passed as `-BaseScores` (no pose fails). Mean FLIP, EV15 and auto-exposed:
+
+  | Pose | Vulkan 4.0 | Vulkan 4.1 | DX12 4.0 | DX12 4.1 |
+  |---|---|---|---|---|
+  | golden | 0.0601; 0.2706 | 0.0502; 0.2466 | 0.0602; 0.2703 | 0.0503; 0.2463 |
+  | default | 0.0122; 0.0131 | 0.0121; 0.0130 | 0.0120; 0.0129 | 0.0120; 0.0128 |
+  | arcade | 0.0051; 0.2813 | 0.0038; 0.2797 | 0.0052; 0.2811 | 0.0038; 0.2795 |
+  | floor | 0.0824; 0.2183 | 0.0709; 0.1936 | 0.0822; 0.2174 | 0.0708; 0.1929 |
+  | atrium | 0.0886; 0.3143 | 0.0735; 0.2796 | 0.0908; 0.3141 | 0.0756; 0.2794 |
+  | plants | 0.0846; 0.3317 | 0.0664; 0.2911 | 0.0857; 0.3307 | 0.0674; 0.2904 |
+  | **mean of six** | **0.0555; 0.2382** | **0.0462; 0.2173** | **0.0560; 0.2378** | **0.0467; 0.2169** |
+
+  - The mean of six improves by **0.0093 and 0.0209** on Vulkan and on DX12 (limits 0.006 and 0.015; prototype 0.0092 and 0.0218). Every pose gets better or stays the same.
+  - Before the three bias fixes the same build scored 0.0459 and 0.2161 on Vulkan: the biases darkened flat surfaces, which happened to bring the frame a little closer to the reference.
+  - Our own auto exposure against the auto-exposed reference (`own`): mean of six 0.2321 to 0.2254 on Vulkan.
+- [x] Live, furnace: met with AO on. `verify.ps1 furnace` reads 1.0000 for all 12 spheres on Vulkan and DX12. The AO does darken the spheres' rims where they face each other (the capture differs from 4.0's by mean FLIP 0.0011), but that is outside the inner 80% of each radius that the check measures. `verify.ps1 shadow` (now with `--ao off`): 0.3679 and 1.0000 on Vulkan, 0.3678 and 0.9998 on DX12, as before.
+- [x] Live, goldens: met. Both recaptured with the release exe on Vulkan (Sponza EV100 9.53, teapot 14.55). A second capture of each is byte-identical (the noise is fixed per pixel). Against the 4.0 goldens: Sponza mean FLIP 0.113 (the AO and the 0.19 EV brighter exposure), teapot 0.0013. DX12 against the new goldens: Sponza 0.0152, teapot 7e-5. `--ao off` gives the 4.0 goldens back byte for byte (see Change).
+- [x] Perf: met. Release, golden pose, 2560x1440, `--bench 600` with the heater, 4.0's exe, this PR's and a throwaway build that reads the nearest AO texel, alternated, 5 runs each per backend, medians of the run medians in ms (range in brackets; one 4.0 Vulkan run dropped its clock, 2.35 ms, which the median leaves out):
+
+  | Backend | Build | GPU frame | shadow | prepass | gtao | main | exposure | tonemap |
+  |---|---|---|---|---|---|---|---|---|
+  | Vulkan | 4.0 | 0.9564 (0.9339 to 2.3521) | 0.1352 | | | 0.7260 (0.7066 to 1.4300) | 0.0270 | 0.0338 |
+  | Vulkan | 4.1 | 1.3404 (1.2964 to 1.3466) | 0.1352 | 0.0614 | 0.2961 (0.2840 to 0.2977) | 0.7332 (0.7117 to 0.7373) | 0.0275 | 0.0338 |
+  | Vulkan | 4.1, nearest texel | 1.3169 | 0.1352 | 0.0614 | 0.2954 | 0.7107 | 0.0274 | 0.0338 |
+  | DX12 | 4.0 | 0.9533 (0.9370 to 0.9574) | 0.1341 | | | 0.7342 (0.7209 to 0.7373) | 0.0399 | 0.0369 |
+  | DX12 | 4.1 | 1.3394 (1.3138 to 1.3425) | 0.1352 | 0.0604 | 0.3031 (0.2970 to 0.3041) | 0.7526 (0.7383 to 0.7537) | 0.0399 | 0.0369 |
+  | DX12 | 4.1, nearest texel | 1.3179 | 0.1341 | 0.0604 | 0.3021 | 0.7311 | 0.0399 | 0.0369 |
+
+  Prepass + GTAO + main pass grow by **0.365 ms on Vulkan and 0.382 ms on DX12** (limit 0.42; prototype 0.337 and 0.338); paired run by run 0.349 to 0.368 and 0.374 to 0.384. The GTAO pass is 0.30 ms; moving the prepass out of the main pass makes the main pass 0.015 ms (Vulkan) and 0.003 ms (DX12) cheaper, and the 2x2 upsample adds 0.022 and 0.021 ms back (paired against the nearest texel; limit 0.03). The whole frame is 1.34 ms on both backends, 54% of the phase budget of 2.5 ms. The release exe grew by 27,648 bytes to 33,395,200.
+- [ ] Review: you look at the six poses before and after, and the golden pose at 2560x1440 for the half-resolution edges. Images: `scratchpad/p41/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, 1280x720 captures with our own auto exposure, the golden pose at 2560x1440 before and after and with the nearest texel, two 3x crops of edges, and the AO itself).
 
 ## 4.2 `taa`: temporal anti-aliasing
 
