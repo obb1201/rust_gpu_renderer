@@ -236,20 +236,47 @@ The measured build with all four (pass sums 1.785 and 1.848 ms against trunk's 0
 
 Why: the largest gap per millisecond in the phase. In the prototype it takes the mean of six from 0.0650 to 0.0561 (EV15) and from 0.2751 to 0.2408 (auto-exposed) for 0.07 to 0.09 ms.
 
-- [ ] Depends on: trunk (phase 3 done).
-- [ ] Files: `src/shader.wgsl`, `src/probes.rs` (the CPU copy of `probe_irradiance` and its tests), `tests/golden/`.
-- [ ] Change:
-  - **One lookup, two directions.** `probe_irradiance` gets a form that takes a second direction `d` and returns two irradiances: the 8 probes' DDGI weights (position, facing, Chebyshev visibility, all from the point and the normal, as today) are computed once, and each probe's irradiance atlas is read at `probe_oct(n)` and at `probe_oct(d)`. The diffuse sky term keeps the first.
-  - **The reflection scale** becomes `clamp(E(r) / sky_irradiance(r), 0, 4)` per channel, with `r = reflect(-v, n)` and `E(r)` the second irradiance, instead of `E(n) / sky_irradiance(n)`. 0 where the open sky gives no light, as today.
-  - **Horizon fade:** the sky reflection is also multiplied by `h = clamp(1 + 1.3 dot(r, n_geometric), 0, 1)²`, so reflections that a normal map bends below the real surface fade out.
-  - **`--probes off`** keeps today's shading byte for byte (the branch is on the `probes.mode` uniform). `--probes-debug` shows the diffuse term only and is unchanged.
-- [ ] Result you see: shiny floor tiles, the metal of the lamps and the marble under the arcades and vaults darken where they reflect walls and roofs instead of sky. Reflections of the open atrium stay. The teapot, in the open, barely changes.
-- [ ] Unit: the CPU copy of the two-direction lookup against the shader itself on the GPU (the 3.2 test, extended: random points, normals and second directions; median under 1e-3 of the peak, p99 under 2%); probes in a uniform sky give a reflection scale of 1 in every direction within 2e-3 (so the white furnace is unchanged); the horizon fade is 1 for `r` along the geometric normal and 0 below `dot = -1/1.3`.
-- [ ] Live, reference: `verify.ps1 reference` on both backends. Limits: the mean of six improves by at least 0.006 at EV15 and 0.025 auto-exposed against trunk (prototype: 0.0089 and 0.0343), and no pose gets worse than trunk by more than 0.015. DX12 within 0.005 of Vulkan.
-- [ ] Live, furnace and shadow: `verify.ps1 furnace` within its limits (dielectric 1%, metal 3%) with probes; `verify.ps1 shadow` unchanged (it runs `--probes off`).
-- [ ] Live, goldens: both recaptured; `--probes off` captures byte-identical to trunk's.
-- [ ] Perf: main pass at most +0.12 ms on each backend (prototype +0.092 and +0.074).
-- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference.
+- [x] Depends on: trunk (phase 3 done). Branch `engine/p4.0-spec-occlusion` from `engine/phase4` (`8ded639`).
+- [x] Files: `src/shader.wgsl`, `src/probes.rs` (the CPU copy of `probe_irradiance` and its tests), `tests/golden/`. Also `CLAUDE.md` and `docs/CHANGELOG.md`.
+- [x] Change: built as described, ported from the prototype's variant `spec8` without its switches.
+  - **One lookup, two directions.** There is still one `probe_irradiance`; it now takes the second direction `d` and returns a `ProbeLight` with `normal` and `along`. The weights are computed once, from the point and the normal, and each probe's irradiance is read at `probe_oct(n)` and at `probe_oct(d)`. `--probes-debug` asks for `d = n` and keeps `normal`.
+  - **The reflection scale** is `clamp(E(r) / sky_irradiance(r), 0, 4)` per channel, 0 where the open sky gives no light, times the **horizon fade** `horizon_fade(r, n_geometric) = clamp(1 + 1.3 dot(r, n_geometric), 0, 1)²`, a new function.
+  - **`--probes off` is byte for byte trunk's** (the change is inside the `probes.mode != 0` branch), and so is **`--probes-debug`**: release captures of trunk and of this PR are identical (`cmp`) on Vulkan and DX12, for Sponza at the golden pose (1280x720) and the teapot (800x600) with `--probes off`, and for Sponza with `--probes-debug`.
+- [x] Result you see: as planned (review images below). The arcade floor and walls and the vaults reflect less sky, most at the arcade, golden, atrium and plants poses; the default view, which sees open sky, does not change (FLIP against the reference moves by 0.0001). With less glow in the frame the auto exposure meters a little brighter inside: EV100 9.88 to 9.72 at the golden pose, 5.54 to 5.21 at the arcade.
+- [x] Unit: met. 170 renderer tests (169 before) and 27 `imgcheck` tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+  - The 3.2 GPU test now runs the shader's two-direction `probe_irradiance` and the CPU copy on 4096 random points, normals, view directions and second directions, and takes the worse of the two directions' errors: plain median 3.3e-4 and p99 1.2e-3 of the peak, DDGI median 4.2e-4 and p99 8.5e-3 (limits 1e-3 and 2%). It also checks the shader's `horizon_fade` against a CPU copy within 1e-5. Reading the second irradiance at `n` instead of `d` in the shader makes the test fail (plain p99 1.50).
+  - Probes in a uniform sky give the sky's irradiance along the normal and along a second random direction, so a reflection scale of 1, within 2e-3 at 500 points in both modes.
+  - New `the_horizon_fade_closes_below_the_surface`, on the GPU: 1 for `r` along the geometric normal and in the surface's plane, 0.1225 at `dot = -0.5`, 0 at `dot = -1/1.3 - 0.001`, -0.9 and -1. A fade factor of 1.0 instead of 1.3 in the shader makes it fail.
+- [x] Live, reference: met. `verify.ps1 reference` on trunk (`8ded639`) and on this PR, same cached reference, the trunk scores passed as `-BaseScores` (no pose fails). Mean FLIP, EV15 and auto-exposed:
+
+  | Pose | Vulkan trunk | Vulkan 4.0 | DX12 trunk | DX12 4.0 |
+  |---|---|---|---|---|
+  | golden | 0.0775; 0.3095 | 0.0601; 0.2706 | 0.0778; 0.3096 | 0.0602; 0.2703 |
+  | default | 0.0123; 0.0132 | 0.0122; 0.0131 | 0.0122; 0.0130 | 0.0120; 0.0129 |
+  | arcade | 0.0057; 0.3403 | 0.0051; 0.2813 | 0.0057; 0.3402 | 0.0052; 0.2811 |
+  | floor | 0.0820; 0.2149 | 0.0824; 0.2183 | 0.0819; 0.2143 | 0.0822; 0.2174 |
+  | atrium | 0.1010; 0.3629 | 0.0886; 0.3143 | 0.1034; 0.3629 | 0.0908; 0.3141 |
+  | plants | 0.0969; 0.3814 | 0.0846; 0.3317 | 0.0984; 0.3813 | 0.0857; 0.3307 |
+  | **mean of six** | **0.0626; 0.2704** | **0.0555; 0.2382** | **0.0632; 0.2702** | **0.0560; 0.2378** |
+
+  - The mean of six improves by **0.0071 and 0.0322** on Vulkan and 0.0072 and 0.0325 on DX12 (limits 0.006 and 0.025; prototype 0.0089 and 0.0343 against the component reference).
+  - The only pose that gets worse is the floor: +0.0004 and +0.0034 on Vulkan (limit 0.015), as in the prototype (+0.0007 auto-exposed). It looks down at sunlit tiles that see the open sky.
+  - DX12 is within 0.0022 of Vulkan (atrium EV15).
+  - Our own auto exposure against the auto-exposed reference (`own`) improves too: mean of six 0.2446 to 0.2321 on Vulkan.
+- [x] Live, furnace and shadow: met. `verify.ps1 furnace`: 1.0000 for all 12 spheres on Vulkan and DX12, as on trunk (trunk's capture differs in a few bytes but measures the same). `verify.ps1 shadow`: 0.3679 and 1.0000 on Vulkan, 0.3678 and 0.9998 on DX12, the same as 3.3.
+- [x] Live, goldens: met. Both recaptured with the release exe on Vulkan (Sponza EV100 9.72, teapot 14.55). A second capture of each is byte-identical, and trunk's release exe gives the old goldens back byte for byte, so release and debug captures agree. Against the old goldens: Sponza mean FLIP 0.138 (most of it the 0.16 EV brighter exposure), teapot 0.0025. DX12 against the new goldens: teapot 3e-5, Sponza 0.0151 (3.3: 0.0139). `--probes off` captures are byte-identical to trunk's (see Change).
+- [x] Perf: met. Release, golden pose, 2560x1440, `--bench 600` with the heater, trunk's exe and this PR's alternated, 5 runs each per backend, medians of the run medians in ms (range in brackets):
+
+  | Backend | Build | GPU frame | shadow | main | exposure | tonemap |
+  |---|---|---|---|---|---|---|
+  | Vulkan | trunk | 0.8602 (0.8407 to 0.8622) | 0.1352 | 0.6277 (0.6134 to 0.6308) | 0.0268 | 0.0338 |
+  | Vulkan | 4.0 | 0.9523 (0.9370 to 0.9585) | 0.1352 | 0.7219 (0.7086 to 0.7260) | 0.0269 | 0.0338 |
+  | DX12 | trunk | 0.8745 (0.8632 to 0.8796) | 0.1331 | 0.6564 (0.6461 to 0.6584) | 0.0399 | 0.0369 |
+  | DX12 | 4.0 | 0.9513 (0.9400 to 0.9523) | 0.1331 | 0.7322 (0.7219 to 0.7332) | 0.0399 | 0.0369 |
+
+  The main pass grows by **0.094 ms on Vulkan and 0.076 ms on DX12** (limit 0.12; prototype 0.092 and 0.074). Paired run by run the change is 0.0931 to 0.0952 and 0.0748 to 0.0758, so the spread is small. The cost is the 8 extra bilinear reads of the irradiance atlas per pixel and one more SH9 evaluation; nothing else in the frame moves. The whole frame is 0.95 ms on both backends, 38% of the phase budget of 2.5 ms. The release exe grew by 1,536 bytes to 33,367,552.
+- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference. Images: `scratchpad/p40/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, and 1280x720 captures with our own auto exposure).
+
 
 ## 4.1 `gtao`: ambient occlusion below the probe spacing
 
