@@ -1,0 +1,394 @@
+# Plan: phase 4, post-processing
+
+Goal: close the largest gaps that remain after phase 3 between our Sponza and the path-traced ground truth, and add the screen effects of UE5's default look that a still reference cannot judge (temporal anti-aliasing, bloom), at 2560x1440 well inside the 60 FPS budget on the RTX 3090.
+
+This file plans phase 4 of [the engine plan](engine-plan.md). It uses the format of [phase 3](phase-3-plan.md). Every number in it was measured on 2026-12-27 on this machine (RTX 3090, wgpu 30.0.1, Ryzen 7 5800 with 16 threads) against trunk `a0370d1` (phase 3 done), unless it is marked as an estimate.
+
+**The measurements reorder the roadmap's phase 4 and move one item out.** The roadmap lists TAA, GTAO, bloom and screen-space reflections (SSR). Measured against the path-traced reference after phase 3:
+
+- The largest gap left is not on the list: **sky reflections that the probes do not occlude**. Our sky reflection is 1.8 to 4.5 times brighter than the reference's inside Sponza. One extra set of 8 probe fetches along the reflection direction removes 0.0089 mean FLIP at EV100 15 and 0.0343 auto-exposed (mean of six poses) for 0.07 to 0.09 ms. That is four to six times the gain per millisecond of anything else measured, so it becomes the first PR.
+- **GTAO** on top of it removes another 0.0092 and 0.0218 for 0.34 ms at half resolution.
+- **SSR** removes only 0.0030 and 0.0069 (a CPU estimate), because Sponza's glossy surfaces are few and its rough stone reflects mostly the sky. This plan moves SSR to phase 6, where ray-traced reflections replace it (question 1).
+- **TAA** cannot be ranked against a still reference: at 640x360 it changes the score by 0.002. Its value is in motion, where it was measured on its own (below). **Bloom** is a lens effect the reference does not have. Both stay, with their own measurements.
+
+Nothing has been decided by the operator yet; see [Open questions for the operator](#open-questions-for-the-operator).
+
+## What changes
+
+At the end of phase 4:
+
+- Sky reflections are occluded by the probes along the reflection direction, not along the normal, and fade below the surface's horizon. Shiny stone and metal under the arcades stops glowing with sky it cannot see.
+- Ground-truth ambient occlusion (GTAO), computed from the depth buffer at half resolution, darkens creases, corners and contact areas smaller than the probe spacing (0.1 scene units), on the sky light only.
+- Temporal anti-aliasing (TAA) with sub-pixel jitter, reprojection of last frame's image from depth and the camera, and neighbourhood clipping. Edges and thin geometry stop crawling when the camera moves, and texture detail gets a little sharper.
+- Bloom: an energy-conserving blur chain mixed into the HDR image before tone mapping, so the brightest areas glow softly as through a real lens.
+- New flags to turn each effect off (`--ao off`, `--aa off`, `--bloom 0`), so every earlier frame can still be drawn and compared.
+
+## PRs in landing order
+
+| PR | Depends on | Files it may touch | Waits for your review |
+|---|---|---|---|
+| 4.0 `spec-occlusion` | trunk | `src/shader.wgsl`, `src/probes.rs` (tests), `tests/golden/` | **yes**, the look changes |
+| 4.1 `gtao` | 4.0 | new `src/gtao.rs` and `src/gtao.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs`, `src/capture.rs`, `tests/golden/`, `.claude/skills/verify-renderer/` | **yes**, the look changes |
+| 4.2 `taa` | 4.1 | new `src/taa.rs` and `src/taa.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs`, `src/capture.rs`, `src/timing.rs`, `tools/imgcheck/`, `tests/golden/`, `.claude/skills/verify-renderer/` | **yes**, the look and the motion change |
+| 4.3 `bloom` | 4.2 | new `src/bloom.rs` and `src/bloom.wgsl`, `src/renderer.rs`, `src/main.rs`, `tests/golden/` | **yes**, you pick the intensity |
+
+```text
+4.0 spec-occlusion -> 4.1 gtao -> 4.2 taa -> 4.3 bloom
+```
+
+4.2 and 4.3 do not need 4.1's code, but all three add passes to the same frame, so they land one after another to keep each perf box clean. Every PR also updates `docs/CHANGELOG.md` and, where the layout changes, the "Code layout" part of `CLAUDE.md`.
+
+## How every PR is verified
+
+The phase 3 rules still hold: unit, live and perf boxes; both backends; 5 alternating perf runs with the heater, release builds, golden pose, 2560x1440; golden images with FLIP; `verify.ps1 reference` for every PR that changes the look (no pose worse than its parent by more than 0.015, the reference's noise). Two additions:
+
+- **Reference limits are relative.** The prototype numbers below were scored against the phase 3 component reference (`scratchpad/phase3/ref/`, the throwaway tracer that can split light into terms). `verify.ps1 reference` uses the shipped `--reference` renders in `target/reference/`, which score our golden pose 0.0775 against the components' 0.0802. So each PR's limit is a gain over its parent on `verify.ps1 reference`, not an absolute score.
+- **Effects the reference cannot judge get their own checks.** TAA: a still-image score against our own 2x2 supersampled frame at 2560x1440, and pan sequences scored for error and flicker (4.2). Bloom: energy and shape checks, and the operator's eye for the amount (4.3).
+
+### The frame budget this phase starts from
+
+Trunk `a0370d1`, release, golden pose, 2560x1440, 600 frames, heater on, 5 alternating runs, medians of the run medians in ms:
+
+| Backend | GPU frame | shadow | main | exposure | tonemap |
+|---|---|---|---|---|---|
+| Vulkan | 0.866 | 0.136 | 0.633 | 0.027 | 0.034 |
+| DX12 | 0.885 | 0.134 | 0.659 | 0.040 | 0.037 |
+
+The proposed **phase 4 budget for the whole GPU frame at the golden pose is 2.5 ms** (15% of a 60 FPS frame), question 6. The four PRs come to about 1.73 to 1.77 ms in the prototype, see [Phase budget](#phase-budget). That leaves about 14 ms for phases 5 and 6.
+
+## Re-measuring phase 3's estimates
+
+Phase 3's plan carried two estimates into phase 4. Both were made before the probes existed; here they are again on top of phase 3.
+
+- **TAA: "still-image gain 0.015 to 0.032, prototype 0.19 to 0.21 ms".** The 0.015 to 0.032 was the gap between our native frame and our own 2x2 supersampled frame, not what TAA removes. With the probes and auto exposure the gap is now 0.032 to 0.039 at 2560x1440 (golden 0.0319, atrium 0.0392, plants 0.0332). The new TAA prototype removes 0.001 to 0.004 of it, and only with a texture mip bias of -1 (golden 0.0288, atrium 0.0356, plants 0.0320); without the bias it is 0.0013 to 0.0018 worse than no AA, because it blurs. Its cost is 0.187 ms for the resolve plus 0.05 to 0.06 ms of main pass for the mip bias: 0.24 to 0.25 ms. So TAA's still-image gain is small, and its case rests on motion, measured below.
+- **GTAO: "gain 0.01 to 0.05, 0.4 to 1.1 ms".** On top of the probes and 4.0's reflection occlusion, GPU GTAO at half resolution removes 0.0092 at EV100 15 and 0.0218 auto-exposed (mean of six poses; per pose 0.0002 to 0.0168 and 0.0002 to 0.0386) for 0.34 ms (1 slice x 8 steps; 2 slices score the same for 0.44 ms). Full resolution scores the same as half and costs 1.53 ms at 2 slices. So the estimate holds at its low end, for less than its low cost.
+
+## The ground truth reference
+
+The same as phase 3's: the throwaway path tracer in `scratchpad/phase3/pathref/` with its per-term renders in `scratchpad/phase3/ref/<pose>.<term>.hdr` (640x360, pre-exposed at EV100 15). Each term can be swapped with ours, which is what the gap table needs: the reference's direct sun (`sun_hard` plus the sun disc), its diffuse sky and bounce light (`kd_vis` plus every `id_*`), its specular sky and bounce light (`ks_vis` plus every `is_*`), emission and background. Our terms were captured with a throwaway patch that weights each term in `shade` (`P4_TERMS`), at 2560x1440 with `--capture-hdr` and boxed down to 640x360 with `imgcheck down`. "Auto-exposed" means both images opened by the reference's own `imgcheck autoev` value, as in phase 3.
+
+### What the reference cannot judge
+
+- **Motion.** The reference is one still frame. TAA, motion blur and any temporal noise are about how frames follow each other. 4.2 adds pan sequences and scores each frame against our own 2x2 supersampled frame and against the frame before it.
+- **Anti-aliasing at all, at 640x360.** The reference is scored at a quarter of the target resolution, where each pixel averages 4 x 4 of ours. TAA moves the score by 0.002. Anti-aliasing is judged at 2560x1440 against our own supersampled frame.
+- **Lens effects.** The reference is a pinhole camera with a perfect sensor. Bloom, flare, vignette and grain would all make the score worse. Bloom is checked for energy and shape; its amount is the operator's call.
+- **Taste.** Bloom amount, sharpness and any UE5 extras (motion blur, local exposure) are left to the operator, with images.
+
+## Gap analysis: what is missing, ranked
+
+Mean FLIP against the full reference at 640x360, mean of the six review poses (golden, default, arcade, floor, atrium-up, plants; the poses of phase 3), EV100 15 then auto-exposed. "Ceiling" swaps one of our terms for the reference's, which is what a perfect technique for that term would reach.
+
+**Today (trunk, `a0370d1`):** golden 0.0802 and 0.3187, default 0.0095 and 0.0100, arcade 0.0055 and 0.3424, floor 0.0815 and 0.2146, atrium 0.1112 and 0.3728, plants 0.1019 and 0.3920; mean **0.0650 and 0.2751**.
+
+**Where the rest of the error is (ceilings, today):** a perfect specular term gives 0.0396 and 0.1866, a perfect diffuse term 0.0429 and 0.2078, a perfect sun 0.0585 and 0.2699; perfect diffuse and specular together 0.0116 and 0.0187; all three 0.0009. Swapping the background or emission changes nothing. Our sky reflection is too bright: mean luminance over the reference's at golden 2.35x, arcade 4.5x, atrium 1.83x, plants 2.25x (floor 0.99x and default 1.07x, which see open sky). Our diffuse is too bright too, but less: golden 1.15x, arcade 1.52x, atrium 1.34x, plants 1.43x.
+
+| Rank | Gap | Mean of six, before then after (EV15; auto) | Ceiling for the term | GPU cost at 2560x1440, golden (Vulkan; DX12) | Gain per ms (EV15; auto) |
+|---|---|---|---|---|---|
+| 1 | **Sky reflection occlusion**: the probe ratio is taken along the normal, but the reflection goes elsewhere | 0.0650 to 0.0561; 0.2751 to 0.2408 (4.0's prototype) | perfect specular 0.0396; 0.1866 | +0.092; +0.074 (main pass) | 0.107; 0.41 |
+| 2 | **Small-scale occlusion** below the probe spacing: creases, contact, plant pots, curtain folds | 0.0561 to 0.0469; 0.2408 to 0.2190 (GTAO half resolution, on top of rank 1) | perfect diffuse after rank 1 and 2: 0.0304; 0.1382 | +0.337; +0.338 (1 slice x 8 steps, with the prepass split) | 0.027; 0.065 |
+| 3 | **Diffuse still too bright where plants and arcades are**, after ranks 1 and 2 (golden 1.06x, arcade 1.22x, atrium 1.16x, plants 1.24x) | cause not found. Probes 0.05 apart instead of 0.1: 0.0469 to 0.0445; 0.2190 to 0.2083, but the plants pose does not improve (0.0697 to 0.0727; 0.3007 to 0.3005) and the bake takes 11.3 s | perfect diffuse 0.0304; 0.1382 (0.0165; 0.081 left) | unknown | unknown |
+| 4 | **Glossy reflections of the scene** (SSR, on roughness under 0.6, on top of ranks 1 and 2) | 0.0469 to 0.0439; 0.2190 to 0.2121 (CPU estimate) | perfect specular on those pixels: 0.0399; 0.1970 | not measured (estimate 0.2 to 0.4) | about 0.01; 0.02 (estimated cost) |
+| 5 | **Sun shadows** (penumbra, resolution, contact), on top of ranks 1 and 2 | not prototyped this phase | perfect sun: 0.0400; 0.2128 (0.0069; 0.0062 left) | PCSS +0.19 (phase 3) | at most 0.036; 0.033 |
+| 6 | **Anti-aliasing** | 640x360: 0.0650 to 0.0631; 0.2751 to 0.2733 (TAA alone). 2560x1440 against our own 2x2 supersampling: golden 0.0319 to 0.0288, atrium 0.0392 to 0.0356, plants 0.0332 to 0.0320 | supersampled: 0 | +0.24; +0.25 (resolve and mip bias) | 0.008; 0.008 (reference); motion below |
+| n/a | **Bloom** | not scorable: the reference has no lens | n/a | +0.189; +0.219 | n/a |
+
+What the table says:
+
+- **Rank 1 is cheap and large.** It needs no new pass: the shader already computes the DDGI weights of the 8 probes around each point; it fetches each probe's irradiance a second time, at the reflection direction, and divides by the open sky's irradiance there. The diffuse lookup is unchanged. A second full DDGI lookup along the reflection (mode 4 in the prototype, with its own weights) scores 0.0548 and 0.2400, almost the same, for +0.37 ms, four times the cost.
+- **GTAO is worth it on top of the probes, at half resolution.** With rank 1 in place it is the next biggest gain. Full resolution scores identically (0.0491 and 0.2236 at radius 0.05) for 3.5 times the cost. Its specular occlusion part matters: without it GTAO alone scores 0.0602 and 0.2659 instead of 0.0572 and 0.2573.
+- **SSR is small on Sponza.** Only 4% (default) to 20% (atrium) of the pixels have roughness under 0.6, and a perfect specular term on those pixels removes only 0.0070 and 0.0220. The CPU estimate gets 43% and 31% of that.
+- **Shadows still rank low**, as in phase 3. The perfect-sun ceiling is 0.0069 and 0.0062 after ranks 1 and 2.
+- **Rank 3 is a real gap without a technique.** After ranks 1 and 2, a perfect diffuse term would still remove 0.0165 and 0.081, the largest ceiling left. Phase 3 saw the same bias at the plants pose and found it does not go away with more probe rays. It does not go away with denser probes either: at 0.05 spacing the golden, floor and atrium poses improve by 0.003 to 0.007 (EV15) and 0.02 to 0.03 (auto-exposed), but the arcade gets worse auto-exposed (0.280 to 0.291), the plants pose gets slightly worse at EV15 and stays the same auto-exposed, and the bake takes 11.3 s against the operator's 2.5 s of load time (phase 3 decision 5). It is listed in [What this plan does not prove yet](#what-this-plan-does-not-prove-yet) as an investigation, not a PR.
+
+## Techniques and their sources
+
+- **Specular occlusion from probes along the reflection.** Lagarde and de Rousiers 2014, "Moving Frostbite to PBR", section 4.9.4 (normalise reflections by diffuse light), evaluated in the reflection direction rather than along the normal, with the probes' visibility weights shared between the two lookups. The horizon fade `clamp(1 + 1.3 dot(r, n_geometric), 0, 1)²` is Russell 2014, "Horizon Occlusion for Normal Mapped Reflections" (Marmoset), with its fade factor of 1.3; Filament uses the same term with a factor of 1.
+- **GTAO.** Jimenez, Wu, Pesce and Jarabo 2016, "Practical Real-Time Strategies for Accurate Indirect Occlusion": horizon search per slice, cosine-weighted visibility, the multi-bounce fit `max(ao, ((ao a + b) ao + c) ao)` with albedo-dependent `a`, `b`, `c`, and specular occlusion from AO by Lagarde's `clamp((n·v + ao)^exp2(-16 roughness - 1) - 1 + ao, 0, 1)`. Intel's XeGTAO for the half-resolution layout and the depth-aware blur.
+- **TAA.** Karis 2014, "High Quality Temporal Supersampling" (SIGGRAPH Advances): Halton(2, 3) jitter, reprojection, YCoCg neighbourhood clipping. Salvi 2016 for variance clipping; Jimenez 2016 ("Filmic SMAA", SIGGRAPH Advances) for the 5-tap Catmull-Rom history sample; Pedersen 2016 (INSIDE) for luminance weighting.
+- **Bloom.** Jimenez 2014, "Next Generation Post Processing in Call of Duty: Advanced Warfare" (SIGGRAPH Advances): 13-tap downsample, 3x3 tent upsample, energy-conserving mix.
+- **SSR (estimate only).** McGuire and Mara 2014, "Efficient GPU Screen-Space Ray Tracing" (JCGT 3(4)).
+- **UE5's default look.** The values quoted below come from UE 5.4's console variable defaults (`r.AntiAliasingMethod`, `r.Bloom.*`, `r.AmbientOcclusion.*`, `r.SSR.*`, `r.MotionBlur.*`, `r.LocalExposure.*`) as listed by the community cvar reference built from engine source; those marked "unsourced" were not found there.
+
+## Prototype results
+
+Throwaway code only, in a git worktree of trunk at `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p4plan/wt/` (detached at `a0370d1`): `src/p4.rs` and `src/p4_post.wgsl` add GTAO, TAA and bloom behind `P4_*` environment variables, `src/shader.wgsl` adds the specular variants and per-term weights, `src/renderer.rs` splits the depth prepass into its own pass when GTAO is on, and `src/capture.rs` draws several frames and pan sequences. Nothing was added to `src/` of the repository.
+
+### Specular occlusion
+
+Mean of six, EV15 and auto-exposed:
+
+| Variant | Score | Main pass (Vulkan; DX12) |
+|---|---|---|
+| today: probe ratio along the normal | 0.0650; 0.2751 | 0.633; 0.659 |
+| ratio clamped at 1 | 0.0649; 0.2750 | |
+| horizon fade only | 0.0628; 0.2721 | |
+| second full DDGI lookup along the reflection | 0.0564; 0.2427 | |
+| the same plus horizon fade | 0.0548; 0.2400 | +0.37; +0.37 |
+| full lookup along Lagarde's dominant direction, without and with horizon | 0.0605 and 0.0587; 0.2576 and 0.2546 | |
+| **shared DDGI weights, irradiance along the reflection, plus horizon fade (the pick)** | **0.0561; 0.2408** | **+0.092; +0.074** |
+| shared weights along the dominant direction, plus horizon | 0.0596; 0.2561 | |
+
+Per pose, the pick: golden 0.0602 and 0.2751, default 0.0092 and 0.0097, arcade 0.0050 and 0.2822, floor 0.0810 and 0.2153, atrium 0.0947 and 0.3234, plants 0.0865 and 0.3393. Every pose improves at both exposures except the floor pose auto-exposed (0.2146 to 0.2153, well within the reference's noise). The dominant direction (Lagarde's bent-toward-normal reflection for rough surfaces) scores worse than the plain reflection here; the prefiltered cube is already sampled along the plain reflection, so the occlusion matches it.
+
+### GTAO
+
+GPU prototype: normals reconstructed from depth, `S` slices of 8 steps each per pixel with a per-pixel rotation and offset, radius in scene units, a 5x5 depth-aware blur, read by the main pass at the nearest half-resolution texel. AO scales the diffuse sky term through the multi-bounce fit and the sky reflection through the specular occlusion formula; the sun and emission are untouched. Mean of six, EV15 and auto-exposed:
+
+| Variant | Score |
+|---|---|
+| GTAO alone, full resolution, radius 0.05 | 0.0572; 0.2573 |
+| the same, half resolution | 0.0572; 0.2573 |
+| the same, without specular occlusion | 0.0602; 0.2659 |
+| GTAO alone, full resolution, radius 0.15 | 0.0534; 0.2489 |
+| with 4.0, half resolution, radius 0.05 | 0.0491; 0.2236 |
+| with 4.0, half resolution, radius 0.10, 2 slices x 8 steps | 0.0469; 0.2190 |
+| the same, 2 slices x 6 steps | 0.0474; 0.2205 |
+| **the same, 1 slice x 8 steps (the pick)** | **0.0469; 0.2190** |
+| the same, 2 slices x 4 steps, or 1 slice x 4 steps | 0.0484; 0.2232 |
+| the same, 3 slices x 3 steps | 0.0493; 0.2255 |
+
+The CPU upper bound from phase 3's GTAO maps (8 slices x 12 steps, radius 0.05) with 4.0 scores 0.0469 and 0.2155, so the GPU version at half resolution loses almost nothing to it. Per pose, 4.0 plus GTAO at radius 0.10: golden 0.0502 and 0.2483, default 0.0090 and 0.0095, arcade 0.0037 and 0.2797, floor 0.0702 and 0.1911, atrium 0.0787 and 0.2850, plants 0.0697 and 0.3007.
+
+Cost at the golden pose, 2560x1440, release, 5 alternating runs with the heater, medians of the run medians in ms. "Net" is the change in the sum of the pass medians against the same exe with GTAO off (Vulkan 0.828, DX12 0.868); it includes the depth prepass in its own pass (0.063 to 0.065) and the main pass getting 0.022 to 0.024 ms faster, because the prepass is no longer part of it. Radius 0.10 unless the row says otherwise; the two radius rows come from a second session of 5 alternating runs, in which radius 0.10 read +0.339 and +0.338:
+
+| Setting | GTAO pass, Vulkan; DX12 | Net, Vulkan; DX12 | Score (mean of six, with 4.0) |
+|---|---|---|---|
+| 1 slice x 4 steps | 0.206; 0.212 | +0.248; +0.252 | 0.0484; 0.2232 |
+| 2 slices x 4 steps | 0.261; 0.265 | +0.304; +0.306 | 0.0484; 0.2232 |
+| 3 slices x 3 steps | 0.280; 0.285 | +0.324; +0.327 | 0.0493; 0.2255 |
+| **1 slice x 8 steps, radius 0.10 (the pick)** | **0.294; 0.297** | **+0.337; +0.338** | **0.0469; 0.2190** |
+| 2 slices x 6 steps | 0.328; 0.330 | +0.372; +0.371 | 0.0474; 0.2205 |
+| 2 slices x 8 steps | 0.393; 0.395 | +0.437; +0.435 | 0.0469; 0.2190 |
+| 2 slices x 8 steps, no blur | 0.303; 0.303 | +0.346; +0.344 | not scored |
+| 1 slice x 8 steps, radius 0.15 | 0.363; 0.363 | +0.405; +0.403 | 0.0459; 0.2174 |
+| 1 slice x 8 steps, radius 0.20 | 0.416; 0.413 | +0.458; +0.453 | 0.0453; 0.2167 |
+| 2 slices x 8 steps, full resolution | 1.48; 1.45 | about +1.53 | 0.0491; 0.2236 at radius 0.05, as half |
+
+One slice of 8 steps scores the same as two (probably because the 5x5 blur already averages 25 differently rotated slices), so it is the pick: 0.0092 and 0.0218 for 0.34 ms. One slice of 4 steps keeps 84% and 81% of that gain for 0.25 ms, a fallback if the phase runs short. A larger radius reads depth farther away, which costs more: 0.15 and 0.20 gain another 0.0010 and 0.0016, then 0.0006 and 0.0007, for 0.066 and 0.053 ms each, less per millisecond than radius 0.10 itself, so 0.10 stays (4.1 may retune it). The blur costs 0.09 ms of the pass; once 4.2's TAA exists, a slice rotation that changes every frame may let TAA do that averaging instead (not measured).
+
+### SSR (CPU estimate)
+
+A CPU ray march over our own G-buffer (world position, normal and roughness captured from the prototype at 2560x1440): 48 steps growing by 1.12x up to 1.5 units, thickness `0.03 + 0.05 t`, fading at screen edges and with roughness, the mirror ray only. Where it hits, the reference-free estimate replaces our sky reflection with our own lit frame at the hit, times the same specular weight. Glossy pixels (roughness under 0.6) are 4% (default) to 20% (atrium) of the frame; the march hits on 16% (default) to 63% (floor) of them. On top of 4.0 and GTAO, mean of six: 0.0469 to 0.0439 and 0.2190 to 0.2121. Per pose: golden 0.0464 and 0.2367, default 0.0087 and 0.0092, arcade 0.0037 and 0.2767, floor 0.0699 and 0.1882, atrium 0.0699 and 0.2722, plants 0.0648 and 0.2898. Limiting it to roughness under 0.4 scores slightly worse at most poses. The ceiling (a perfect specular term on the same glossy pixels) is 0.0399 and 0.1970. The GPU cost was not measured; 0.2 to 0.4 ms is a guess (a half-resolution march of 48 steps), not a measurement.
+
+### Anti-aliasing: still image
+
+GPU prototype TAA: Halton(2, 3) jitter over 8 frames, reprojection of each pixel from depth with last frame's view-projection matrix (the scene is static, so no velocity buffer), history read with a 5-tap Catmull-Rom filter, YCoCg variance clipping (gamma 1), luminance weighting, blend factor 0.1, after 32 frames at one pose. Mean FLIP at 2560x1440 against our own 2x2 supersampled frame (rendered at 5120x2880, boxed down on the CPU, tone mapped with the CPU AgX at our metered EV100):
+
+| Pose | native | native, mip bias -0.5 | TAA | TAA, bias -0.5 | TAA, bias -1 |
+|---|---|---|---|---|---|
+| golden | 0.0319 | 0.0296 | 0.0332 | 0.0302 | **0.0288** |
+| atrium | 0.0392 | 0.0363 | 0.0407 | 0.0372 | **0.0356** |
+| plants | 0.0332 | **0.0315** | 0.0350 | 0.0328 | 0.0320 |
+
+- TAA without a mip bias is softer than no AA and scores worse.
+- Most of TAA's still-image gain comes from the sharper textures that the jitter makes safe: a mip bias of -0.5 without TAA gets 70% to 140% of it. A bias without TAA shimmers in motion, so it is not offered alone.
+- Specular anti-aliasing (Kaplanyan and Hoffman 2016, roughness widened by the normal's screen-space change) made the golden pose worse: 0.0416 alone and 0.0436 with TAA. Dropped.
+
+### Anti-aliasing: motion
+
+A 24-frame camera pan at the golden and plants poses; frames 8 to 23 are scored (TAA has warmed up). "Error" is mean FLIP of each frame against the supersampled frame of the same camera; "flicker" is mean FLIP between consecutive frames. A good TAA lowers error and brings flicker down toward the supersampled sequence's own flicker (which is real content moving), but not far below it (that would be smearing).
+
+| Pan | Method | Error | Flicker |
+|---|---|---|---|
+| golden, slow (yaw 0.01 degrees per frame, about 0.35 pixels) | supersampled | 0 | 0.0398 |
+| | native | 0.0319 | 0.0417 |
+| | TAA | 0.0344 | 0.0362 |
+| | TAA, bias -1 | 0.0298 | 0.0367 |
+| golden, fast (0.1 degrees per frame, about 3.5 pixels) | supersampled | 0 | 0.1671 |
+| | native | 0.0320 | 0.1670 |
+| | TAA | 0.0346 | 0.1638 |
+| | TAA, bias -1 | 0.0299 | 0.1646 |
+| plants, slow | supersampled | 0 | 0.0437 |
+| | native | 0.0333 | 0.0455 |
+| | TAA | 0.0365 | 0.0407 |
+| | TAA, bias -1 | 0.0332 | 0.0410 |
+
+- In a slow pan, native frames flicker 5% (golden) and 4% (plants) more than the supersampled sequence: that is the crawling of edges and sub-pixel detail. TAA with bias -1 brings flicker 8% and 6% below the supersampled sequence, a little smoothing, and keeps the error at or below native.
+- In a fast pan, flicker is dominated by real content moving and all methods are within 2%.
+- These pans only turn the camera. A sideways move, which uncovers surfaces behind columns (disocclusion), and ghosting behind thin objects were not measured; 4.2 adds them.
+
+### Bloom
+
+GPU prototype: the HDR frame is halved, then 6 levels of 13-tap downsampling and tent upsampling, and composited as `mix(scene, bloom, k)`, which keeps the frame's total light. Whole-image HDR mean at the golden pose: 0.39426 without bloom, 0.39411, 0.39410 and 0.39407 at `k` 0.02, 0.04 and 0.08 (within 0.05%; the arcade pose likewise). Images for the operator: `bloom/golden.k{0,0.02,0.04,0.08}.png` and `bloom/arcade.k*.png`. At 0.08 the sunlit floor patch and the brightest walls glow visibly into the shade around them; at 0.02 the glow is hard to see without the image beside it. Cost 0.189 ms (Vulkan) and 0.219 ms (DX12).
+
+For comparison, UE5's default ("Standard") bloom adds light instead of mixing it (intensity 0.675, threshold -1 so every pixel contributes, size scale 4, six Gaussian levels whose first has size 0.3 and tint 0.3465; the other five tints are unsourced). It is not energy-conserving, so its amount does not map onto `k` without matching the two in images.
+
+### Upscaling and sharpening
+
+Not prototyped. At about 1.75 ms for the whole frame at native 2560x1440 there is nothing for an upscaler to buy, and FSR or DLSS would add code or a DLL (DLSS is a DLL, which the operator's "nothing to install" rule forbids). A sharpening pass is taste; with a mip bias of -1, TAA already scores sharper than native against supersampling. Both can come back when a heavier scene makes native resolution too slow.
+
+## Phase budget
+
+Release builds, golden pose, 2560x1440, heater on, 5 alternating runs, medians of the run medians. The bench's `gpu frame` is wrong for prototype builds that add passes (it finds the frame's last timestamp by pass index), so the "frame" column is trunk's frame plus the change in the sum of the pass medians.
+
+| Step | Vulkan: adds, frame | DX12: adds, frame |
+|---|---|---|
+| trunk | 0.866 | 0.885 |
+| 4.0 spec occlusion (main pass) | +0.092, 0.958 | +0.074, 0.959 |
+| 4.1 GTAO, 1 slice x 8 steps (prepass pass 0.065 and 0.063, GTAO 0.294 and 0.297, main pass -0.022 and -0.023) | +0.337, 1.295 | +0.338, 1.297 |
+| 4.2 TAA (resolve 0.187 and 0.188, main pass +0.051 and +0.058 for the mip bias) | +0.24, 1.53 | +0.25, 1.55 |
+| 4.3 bloom | +0.19, 1.73 | +0.22, 1.77 |
+| all four in one build, measured with GTAO at 2 slices x 8 steps | +0.955, 1.82 | +0.979, 1.86 |
+
+The measured build with all four (pass sums 1.785 and 1.848 ms against trunk's 0.830 and 0.870) matches the sum of the steps with GTAO at 2 slices (0.96 and 0.98 ms) within 0.01 ms, so the steps add up as measured. The phase budget asked for in question 6 is 2.5 ms, which leaves about 0.75 ms for what the PRs find (for example a wider TAA neighbourhood or a better AO upsample). Each PR's perf box has its own limit, below.
+
+## 4.0 `spec-occlusion`: occlude sky reflections along the reflection
+
+Why: the largest gap per millisecond in the phase. In the prototype it takes the mean of six from 0.0650 to 0.0561 (EV15) and from 0.2751 to 0.2408 (auto-exposed) for 0.07 to 0.09 ms.
+
+- [ ] Depends on: trunk (phase 3 done).
+- [ ] Files: `src/shader.wgsl`, `src/probes.rs` (the CPU copy of `probe_irradiance` and its tests), `tests/golden/`.
+- [ ] Change:
+  - **One lookup, two directions.** `probe_irradiance` gets a form that takes a second direction `d` and returns two irradiances: the 8 probes' DDGI weights (position, facing, Chebyshev visibility, all from the point and the normal, as today) are computed once, and each probe's irradiance atlas is read at `probe_oct(n)` and at `probe_oct(d)`. The diffuse sky term keeps the first.
+  - **The reflection scale** becomes `clamp(E(r) / sky_irradiance(r), 0, 4)` per channel, with `r = reflect(-v, n)` and `E(r)` the second irradiance, instead of `E(n) / sky_irradiance(n)`. 0 where the open sky gives no light, as today.
+  - **Horizon fade:** the sky reflection is also multiplied by `h = clamp(1 + 1.3 dot(r, n_geometric), 0, 1)²`, so reflections that a normal map bends below the real surface fade out.
+  - **`--probes off`** keeps today's shading byte for byte (the branch is on the `probes.mode` uniform). `--probes-debug` shows the diffuse term only and is unchanged.
+- [ ] Result you see: shiny floor tiles, the metal of the lamps and the marble under the arcades and vaults darken where they reflect walls and roofs instead of sky. Reflections of the open atrium stay. The teapot, in the open, barely changes.
+- [ ] Unit: the CPU copy of the two-direction lookup against the shader itself on the GPU (the 3.2 test, extended: random points, normals and second directions; median under 1e-3 of the peak, p99 under 2%); probes in a uniform sky give a reflection scale of 1 in every direction within 2e-3 (so the white furnace is unchanged); the horizon fade is 1 for `r` along the geometric normal and 0 below `dot = -1/1.3`.
+- [ ] Live, reference: `verify.ps1 reference` on both backends. Limits: the mean of six improves by at least 0.006 at EV15 and 0.025 auto-exposed against trunk (prototype: 0.0089 and 0.0343), and no pose gets worse than trunk by more than 0.015. DX12 within 0.005 of Vulkan.
+- [ ] Live, furnace and shadow: `verify.ps1 furnace` within its limits (dielectric 1%, metal 3%) with probes; `verify.ps1 shadow` unchanged (it runs `--probes off`).
+- [ ] Live, goldens: both recaptured; `--probes off` captures byte-identical to trunk's.
+- [ ] Perf: main pass at most +0.12 ms on each backend (prototype +0.092 and +0.074).
+- [ ] Review: you look at the six poses, before and after, at EV15 and auto-exposed, next to the reference.
+
+## 4.1 `gtao`: ambient occlusion below the probe spacing
+
+Why: the next gap after 4.0. In the prototype it takes the mean of six from 0.0561 to 0.0469 (EV15) and from 0.2408 to 0.2190 (auto-exposed) for 0.34 ms.
+
+- [ ] Depends on: 4.0.
+- [ ] Files: new `src/gtao.rs` (the pass, its textures and parameters) and `src/gtao.wgsl`, `src/renderer.rs`, `src/shader.wgsl`, `src/main.rs` (`--ao on|off`), `src/capture.rs`, `tests/golden/`, `.claude/skills/verify-renderer/` (the shadow check passes `--ao off`).
+- [ ] Change:
+  - **Depth first.** The depth prepass moves into its own render pass (today it is the start of the main pass), and the depth texture gets `TEXTURE_BINDING`, so a compute pass can read it before the main pass shades. The prototype's prepass pass costs 0.065 ms and the main pass gets 0.022 ms faster.
+  - **GTAO at half resolution** in a compute pass: each half-resolution pixel reads the full-resolution depth, rebuilds its normal from its neighbours' depth, and runs GTAO with 1 slice of 8 steps at radius 0.10 scene units (the scene is fitted to 3 units), with a per-pixel rotation and offset; then a 5x5 depth-aware blur. Result: one `R8Unorm` texture.
+  - **Applied to the sky light only.** The main pass reads AO at its pixel (nearest half-resolution texel in the prototype; the PR tries a depth-aware 2x2 upsample and keeps it if the edges look better at 2560x1440 for no more than 0.03 ms). The diffuse sky term is scaled by the multi-bounce fit with the base colour, the sky reflection by Lagarde's specular occlusion from AO and roughness. The sun (it has the shadow map) and emission are not.
+  - **`--ao off`** skips the pass and gives 4.0's frame byte for byte.
+- [ ] Result you see: darker creases where columns meet the floor, under the plant pots and lamps, in curtain folds and in the corners of the vaults, at every exposure. Nothing changes in open, flat areas.
+- [ ] Unit: a CPU copy of the GTAO integral over a depth buffer, against a brute-force CPU visibility integral of the same buffer: a flat plane gives 1 within 1e-3, a right-angle corner and a step match within 0.02; the multi-bounce fit and specular occlusion against hand-computed values; the shader against the CPU copy on the GPU (as 3.2's test does), on a small synthetic depth buffer.
+- [ ] Live, reference: `verify.ps1 reference` on both backends, against 4.0. Limits: the mean of six improves by at least 0.006 at EV15 and 0.015 auto-exposed (prototype 0.0092 and 0.0218); no pose worse than 4.0 by more than 0.015.
+- [ ] Live, furnace: after the fit the gap between neighbouring spheres is about 0.10 scene units, the AO radius, so the spheres may darken each other's sides a little. The check runs with AO on and the PR records the change. If a sphere leaves the limits, the check passes `--ao off` (the furnace tests energy, not occlusion) and the PR says so.
+- [ ] Live, goldens: both recaptured. A second capture is byte-identical (the noise pattern is fixed per pixel).
+- [ ] Perf: prepass pass + GTAO pass + main pass change at most 0.42 ms on each backend (prototype 0.337 and 0.338).
+- [ ] Review: you look at the six poses before and after, and the golden pose at 2560x1440 for the half-resolution edges.
+
+## 4.2 `taa`: temporal anti-aliasing
+
+Why: edges and sub-pixel detail crawl when the camera moves, and a console-quality frame does not. The still-image gain is small (0.001 to 0.004 against supersampling at 2560x1440), so this PR is measured mainly in motion. TAA is also what later lets GTAO and any stochastic effect use fewer samples per frame.
+
+- [ ] Depends on: 4.1.
+- [ ] Files: new `src/taa.rs` and `src/taa.wgsl`, `src/renderer.rs` (jitter, previous view-projection, two history textures), `src/shader.wgsl` (texture mip bias), `src/main.rs` (`--aa taa|off`), `src/capture.rs` (converged captures, pan sequences), `src/timing.rs` (pass names), `tools/imgcheck/` (a `seq` command for error and flicker over a sequence), `tests/golden/`, `.claude/skills/verify-renderer/` (a `taa` check).
+- [ ] Change:
+  - **Jitter:** each frame's projection is offset by a Halton(2, 3) point over 8 frames, within one pixel. The shadow pass is not jittered.
+  - **Resolve:** a compute pass after the main pass. Each pixel finds where it was last frame from its depth and last frame's unjittered view-projection (the scene is static; moving objects would need a velocity buffer, question 5), reads the history with a 5-tap Catmull-Rom filter, clips it to the YCoCg mean plus or minus one standard deviation of its 3x3 neighbourhood, and blends 10% of the new frame in, weighted by luminance. History off the screen or on the first frame is replaced by the new frame. The exposure meter and the tone mapping pass read the result.
+  - **Mip bias -1** on the material sampler when TAA is on (question 4).
+  - **Captures:** with TAA, `--capture` draws 32 frames at the same pose before it saves, so captures stay sharp and byte-identical. `--bench` times the frames as they come.
+  - **Pan sequences:** a capture option that turns or moves the camera by a fixed step per frame and saves each frame (with and without TAA, and supersampled 2x2 on the CPU), for the motion checks. Its exact flags are up to the PR.
+  - **`--aa off`** gives 4.1's frame byte for byte.
+  - **Window:** history resets on resize; a camera cut (none today) would reset it too.
+- [ ] Result you see: in the window, edges of columns, railings and leaves stop crawling when you fly slowly; still frames look a little sharper on textures; fast turns look as they do today.
+- [ ] Unit: the Halton sequence; reprojection of a fixed world point between two cameras lands within 1e-3 pixels of its projection (CPU copy); the YCoCg round trip and the clip; the history blend converges to the mean of 8 jittered values.
+- [ ] Live, still: `verify.ps1 taa` captures golden, atrium and plants at 2560x1440 with TAA, without, and supersampled 2x2. TAA must be at least 0.002 better than native at each pose (prototype 0.0031, 0.0036, 0.0012; the plants limit is 0.001).
+- [ ] Live, motion: slow and fast yaw pans at golden and plants, plus a sideways move past the arcade columns (disocclusion). Limits: per-frame error not worse than native by more than 0.001; slow-pan flicker below native's and at least 85% of the supersampled sequence's (no smearing); in the sideways move, the error in the uncovered pixels settles within 8 frames (measured, then the limit is set from it). The operator also flies through the scene in the window.
+- [ ] Live, reference: `verify.ps1 reference` against 4.1 (captures converge over 32 frames); no pose worse by more than 0.015 (prototype: 0.002 better).
+- [ ] Live, goldens: recaptured with TAA.
+- [ ] Perf: TAA pass + main pass change at most 0.30 ms on each backend (prototype 0.24 and 0.25).
+- [ ] Review: you fly the window with `--aa taa` and `--aa off`, and look at the still captures beside the supersampled frame.
+
+## 4.3 `bloom`: an energy-conserving lens glow
+
+Why: part of UE5's default look (operator decision 1 of phase 2). The reference cannot score it, so this PR checks that it adds no light and leaves the amount to the operator.
+
+- [ ] Depends on: 4.2.
+- [ ] Files: new `src/bloom.rs` and `src/bloom.wgsl`, `src/renderer.rs`, `src/main.rs` (`--bloom K`, 0 turns it off), `tests/golden/`.
+- [ ] Change: after TAA and before the exposure meter, a compute chain halves the HDR frame, downsamples it 6 times with Jimenez's 13-tap filter, upsamples back with a 3x3 tent, adding each level, and mixes `mix(scene, bloom, K)` into the frame. `K` defaults to the operator's pick (question 2). `--bloom 0` skips the passes and gives 4.2's frame byte for byte.
+- [ ] Result you see: a soft glow around the sunlit floor patch, the bright sky through the roof opening and bright walls seen from the shade; no change in contrast elsewhere.
+- [ ] Unit: a CPU copy of the chain keeps the total of random HDR images within 0.1%; a single bright pixel spreads into a symmetric, monotonically falling glow; `K = 0` returns the input.
+- [ ] Live: the whole-image HDR mean at the golden and arcade poses within 0.1% of `--bloom 0` (prototype 0.05%); `verify.ps1 reference` not worse than 4.2 by more than 0.015 at any pose (the reference has no lens, so a small loss is expected and recorded).
+- [ ] Live, goldens: recaptured.
+- [ ] Perf: at most 0.25 ms on each backend (prototype 0.189 and 0.219).
+- [ ] Review: you pick `K` from captures at 0.02, 0.04 and 0.08 and in the window.
+
+## Considered and left out
+
+| Item | Why |
+|---|---|
+| SSR | 0.0030 and 0.0069 (CPU estimate) for an unmeasured 0.2 to 0.4 ms; phase 6's ray-traced reflections replace it (question 1) |
+| A second full DDGI lookup for reflections | the same score as 4.0's shared weights (0.0548 against 0.0561) for four times the cost (+0.37 ms) |
+| Lagarde's dominant direction for the reflection lookup | worse than the plain reflection (0.0587 and 0.0596 against 0.0561) |
+| GTAO at full resolution | the same score as half resolution for 3.5 times the cost (1.53 ms) |
+| Specular anti-aliasing | worse against supersampling at the golden pose (0.0416, and 0.0436 with TAA, against native's 0.0319) |
+| Upscaling (FSR, DLSS) | the whole frame fits in about 1.8 ms at native 2560x1440; DLSS is a DLL, which "nothing to install" forbids |
+| A sharpening pass | taste; TAA with mip bias -1 already scores sharper than native (question 4) |
+| PCSS, cascades, contact shadows | the perfect-sun ceiling after 4.0 and 4.1 is 0.0069 and 0.0062; they stay polish after phase 4 |
+| Probes 0.05 apart | 0.0024 and 0.0107 better on top of 4.0 and 4.1, but the bake takes 11.3 s against the 2.5 s load-time limit; possible later with phase 3 decision 5(b) (a longer bake swapped in after the first frame) |
+| Motion blur, local exposure, vignette, grain | the reference cannot judge them and they are taste (question 3) |
+| A velocity buffer | the scene is static, so depth and the camera give the same motion (question 5) |
+
+## Later work these numbers move
+
+- **SSR moves to phase 6** (question 1). Measured gain on Sponza: 0.0030 and 0.0069, of a 0.0070 and 0.0220 ceiling, for an unmeasured 0.2 to 0.4 ms. Ray-traced reflections in phase 6 reach off-screen geometry too, which SSR cannot.
+- **Cascaded shadows, PCSS and contact shadows stay polish after phase 4.** The perfect-sun ceiling after this phase's first two PRs is 0.0069 and 0.0062.
+- **The diffuse bias at the plants and arcades** (rank 3) needs a diagnosis before a technique. Denser probes are ruled out (rank 3). Candidates left: the probes' depth test and back-face rule around alpha-masked leaves, the sky light passing through masked leaves in the bake but not in the reference (or the other way), and the two diffuse couplings. It is the largest ceiling left (0.0165 and 0.081).
+- **Upscaling** waits for a scene that makes native 2560x1440 too slow.
+
+## Open questions for the operator
+
+1. **Phase 4's scope.**
+   - Options:
+     - (a) Four PRs as planned: specular occlusion, GTAO, TAA, bloom. SSR moves to phase 6 with ray-traced reflections.
+     - (b) The same plus SSR as 4.4 now (estimated 0.2 to 0.4 ms for 0.003 and 0.007).
+     - (c) The roadmap's list only: TAA, GTAO, bloom, SSR, without specular occlusion.
+   - **Recommendation: (a).** Specular occlusion is the best gain per millisecond in this phase. SSR's gain is a third of GTAO's on Sponza, its cost is unknown, and phase 6 replaces it.
+2. **Bloom amount** (taste; images in `bloom/`).
+   - Options:
+     - (a) `K` = 0.02: barely visible.
+     - (b) `K` = 0.04: a soft glow around the sunlit floor.
+     - (c) `K` = 0.08: a clear glow.
+     - (d) Match UE5's additive Standard bloom (intensity 0.675) instead, which adds light.
+   - **Recommendation: (b) as the default, picked in the window in 4.3's review.** Energy-conserving bloom cannot brighten the frame, so the auto exposure stays right; (d) would need its own exposure correction.
+3. **UE5 default-look extras that the reference cannot judge.** UE5 new projects turn on motion blur (amount 0.5, max 5%, target 30 FPS) and local exposure (contrast scale 0.8 for highlights and shadows); its vignette, grain and sharpening defaults were not found in the source reference.
+   - Options:
+     - (a) None in phase 4; revisit after it.
+     - (b) Add motion blur as 4.4 (camera-only, from the same reprojection as TAA).
+     - (c) Add local exposure as 4.4.
+   - **Recommendation: (a).** None of them can be scored, motion blur hides exactly what 4.2's motion checks measure, and local exposure changes what the auto exposure meters. They are cheap to add once TAA exists.
+4. **TAA sharpness.**
+   - Options:
+     - (a) Mip bias -1 with TAA, no sharpening pass.
+     - (b) Mip bias -0.5.
+     - (c) No mip bias, plus a sharpening pass.
+   - **Recommendation: (a).** It scored best against supersampling at golden and atrium (0.0288 and 0.0356, against -0.5's 0.0302 and 0.0372) and costs 0.05 ms of main pass. Plants prefers -0.5 by 0.001.
+5. **Motion vectors.**
+   - Options:
+     - (a) Camera-only reprojection from depth now; a velocity buffer when something in the scene moves.
+     - (b) A velocity buffer now (an extra render target in the main pass, about 0.05 to 0.1 ms, an estimate).
+   - **Recommendation: (a).** Nothing in the scene moves (Sponza has no animation, and the sun and sky are fixed, phase 2 decision 4), so a velocity buffer would hold the same values the depth gives. The roadmap's "motion vectors" come back with moving objects.
+6. **Phase budget.**
+   - Options:
+     - (a) 2.5 ms for the whole frame at the golden pose (the prototype steps add up to 1.73 to 1.77 ms).
+     - (b) 2.0 ms, which fits the prototypes with 0.23 ms to spare.
+     - (c) No phase budget, only the per-PR limits.
+   - **Recommendation: (a).** It leaves room for what the PRs find, and 14 ms of the 16.7 ms frame for phases 5 and 6.
+
+## What this plan does not prove yet
+
+- **The component reference is the throwaway tracer at 640x360.** All gap and prototype scores come from it. The shipped `--reference` agrees closely (golden today 0.0775 against 0.0802), and the PR limits are relative for that reason.
+- **The TAA prototype is modest and its motion tests only turn the camera.** No sideways move, no disocclusion, no ghosting behind thin objects was measured. Window mode, where frame times vary, was not tried (offscreen only).
+- **SSR's cost is an estimate**, and its gain a CPU estimate with our own frame as the reflected light.
+- **The half-resolution AO upsample was not inspected at 2560x1440** beyond the scores at 640x360, where it scores the same as full resolution.
+- **The cause of the diffuse bias at the plants and arcades is unknown** (rank 3).
+- **Bloom's amount has no measurement**, and UE5's Standard bloom levels 2 to 6 are unsourced, so no option is known to match UE5's amount.
+- **Some UE5 defaults are unsourced** (vignette, grain, sharpening, the screen percentage TSR uses at 1440p), and UE5's TSR was not compared, only its role.
+- **The GPU heater is a bench fix**, as in phase 3.
+
+## Where the evidence is
+
+All under `C:/Users/obb12/AppData/Local/Temp/claude/s/684985851572/scratchpad/p4plan/`; `index.txt` lists the images, and `measurements.csv` gathers every score and bench run behind this plan from the CSVs below, one row each, tagged by its source.
+
+- Prototype code: `wt/` (a detached worktree of `a0370d1`; `src/p4.rs`, `src/p4_post.wgsl`, `src/shader.wgsl`, `src/renderer.rs`, `src/capture.rs`). Scripts: `scripts/` (`env.sh`, `terms.sh`, `gaps.sh`, `variant.sh`, `ao.sh`, `ssr.sh`, `aa.sh`, `motion.sh`, `bench.sh`, `perfsum.sh`).
+- Gap table: `gaps.csv` (today), `gaps_after.csv` (after 4.0 and GTAO), with term images in `terms/` and `terms_s8g/`, and the reference composites in `gaps/`.
+- Specular variants: `spec.csv`; GTAO: `ao.csv` (CPU), `gpu_variants.csv` and `gtao_sweep.csv` (GPU); each variant's images in `var/<name>/`.
+- SSR: `ssr.csv`, the tool in `ssr/`.
+- Anti-aliasing: `aa.csv` and `aa/` (still), `motion.csv` and `motion/` (pans).
+- Bloom: `bloom/`.
+- Perf: `perf.csv` and `perf_summary.txt` (all variants), `perf_gtao.csv` and `perf_gtao_summary.txt` (GTAO settings), `perf_radius.csv` and `perf_radius_summary.txt` (GTAO radii).
+- Probe spacing 0.05: `spacing.csv`, images in `var/*_ps05/`.
