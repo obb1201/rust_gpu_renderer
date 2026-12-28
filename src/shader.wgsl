@@ -15,7 +15,7 @@
 // environment.rs builds the prefiltered cube, the DFG table and the SH9
 // coefficients). The probe volume (probes.rs) replaces the SH9 sky's diffuse
 // light with the sky each point can see plus bounced light, and scales the sky
-// reflection to match. Light values arrive
+// reflection by the share of the sky the probes see along it. Light values arrive
 // pre-exposed (see brdf.rs), so the result is close to 1 for a sunlit white
 // surface. brdf.rs has a CPU copy of the BRDF functions for tests, and probes.rs
 // one of `probe_irradiance`: keep them in step.
@@ -311,14 +311,25 @@ fn probe_atlas_uv(tile: vec2<i32>, d: vec3<f32>, interior: f32, texel: vec2<f32>
     return (vec2<f32>(tile) * (interior + 2.0) + 1.0 + probe_oct(d) * interior) * texel;
 }
 
+// The probes' irradiance / π in nits at one surface point, in two directions.
+struct ProbeLight {
+    // Along the surface normal: the diffuse light.
+    normal: vec3<f32>,
+    // Along the second direction `d`: the reflection, in `shade`.
+    along: vec3<f32>,
+}
+
 // Irradiance / π in nits at surface point `p` with normal `n`, seen along `v`
-// (toward the camera), from the 8 probes around it. The plain mode blends them by
-// trilinear weights. The DDGI mode (Majercik et al. 2019) first moves the point off
-// the surface, then also weights each probe by how much it faces the point and by
-// a Chebyshev test of its depth moments, so probes behind a wall count (almost)
-// nothing, and skips probes inside walls. As the CPU prototype the phase 3 plan
-// scored, the weight is crushed after the trilinear factor.
-fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+// (toward the camera), from the 8 probes around it, along `n` and along `d`. The
+// plain mode blends them by trilinear weights. The DDGI mode (Majercik et al. 2019)
+// first moves the point off the surface, then also weights each probe by how much
+// it faces the point and by a Chebyshev test of its depth moments, so probes behind
+// a wall count (almost) nothing, and skips probes inside walls. As the CPU
+// prototype the phase 3 plan scored, the weight is crushed after the trilinear
+// factor. Both directions share the weights, which depend on the point and `n`
+// only: a second full lookup along `d` scored the same against the reference for
+// four times the cost (phase 4 plan, 4.0).
+fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, d: vec3<f32>) -> ProbeLight {
     let ddgi = probes.mode == 2u;
     let bias = select(vec3<f32>(0.0), (n * 0.2 + v * 0.8) * (0.3 * probes.spacing), ddgi);
     let q = p + bias;
@@ -326,6 +337,7 @@ fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     let base = vec3<i32>(floor(g));
     let t = g - floor(g);
     var sum = vec3<f32>(0.0);
+    var sum_along = vec3<f32>(0.0);
     var weight_sum = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let corner = vec3<u32>(i, i >> 1u, i >> 2u) & vec3<u32>(1u);
@@ -337,6 +349,8 @@ fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
         var w = tri.x * tri.y * tri.z;
         let irradiance = textureSampleLevel(probe_irradiance_atlas, sky_sampler,
             probe_atlas_uv(c.xy, n, PROBE_IRRADIANCE_TEXELS, probes.irradiance_texel), c.z, 0.0);
+        let irradiance_along = textureSampleLevel(probe_irradiance_atlas, sky_sampler,
+            probe_atlas_uv(c.xy, d, PROBE_IRRADIANCE_TEXELS, probes.irradiance_texel), c.z, 0.0).rgb;
         if ddgi {
             let probe_position = probes.origin + vec3<f32>(c) * probes.spacing;
             let facing = (dot(normalize(probe_position - p), n) + 1.0) * 0.5;
@@ -359,9 +373,21 @@ fn probe_irradiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
             w *= irradiance.a;
         }
         sum += irradiance.rgb * w;
+        sum_along += irradiance_along * w;
         weight_sum += w;
     }
-    return select(vec3<f32>(0.0), sum / weight_sum, weight_sum > 0.0);
+    return ProbeLight(
+        select(vec3<f32>(0.0), sum / weight_sum, weight_sum > 0.0),
+        select(vec3<f32>(0.0), sum_along / weight_sum, weight_sum > 0.0),
+    );
+}
+
+// How much of a reflection along `r` stays above the real surface: 1 down to the
+// surface's plane, then fading to 0 where a normal map has bent `r` to 1 / 1.3
+// below it (Russell 2014, "Horizon Occlusion for Normal Mapped Reflections").
+fn horizon_fade(r: vec3<f32>, geometric_normal: vec3<f32>) -> f32 {
+    let h = clamp(1.0 + 1.3 * dot(r, geometric_normal), 0.0, 1.0);
+    return h * h;
 }
 
 // The colour of a surface point, lit by the sun and the sky. `front_facing` is false
@@ -424,8 +450,10 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     // term. With probes, the diffuse layer gets the probes' light instead of the
     // unoccluded SH9 sky: the sky each point can see plus the light bounced to it.
     // The reflection is scaled by how much of the open sky's light the probes see
-    // there (Lagarde and de Rousiers 2014, 4.9.4), so it darkens under a roof too.
-    // The clamp keeps a few bright bounce probes from making reflections glow.
+    // along the reflection (Lagarde and de Rousiers 2014, 4.9.4, taken along `r`
+    // instead of `n`), so it darkens where it would show a wall or a roof. The clamp
+    // keeps a few bright bounce probes from making reflections glow. The horizon
+    // fade takes away reflections a normal map bends below the real surface.
     let r = reflect(-v, n);
     let level = roughness * SKY_LEVELS_MAX;
     let prefiltered = textureSampleLevel(sky_specular, sky_sampler, r, level).rgb * frame.stored_to_hdr;
@@ -433,9 +461,12 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     var diffuse_light = open_sky;
     var reflection_scale = vec3<f32>(1.0);
     if probes.mode != 0u {
-        diffuse_light = probe_irradiance(in.world_position, n, v) * frame.exposure;
-        let ratio = clamp(diffuse_light / max(open_sky, vec3<f32>(1e-8)), vec3<f32>(0.0), vec3<f32>(4.0));
-        reflection_scale = select(vec3<f32>(0.0), ratio, open_sky > vec3<f32>(1e-8));
+        let light = probe_irradiance(in.world_position, n, v, r);
+        diffuse_light = light.normal * frame.exposure;
+        let open_sky_r = sky_irradiance(r);
+        let ratio = clamp(light.along * frame.exposure / max(open_sky_r, vec3<f32>(1e-8)), vec3<f32>(0.0), vec3<f32>(4.0));
+        reflection_scale = select(vec3<f32>(0.0), ratio, open_sky_r > vec3<f32>(1e-8))
+            * horizon_fade(r, geometric_normal);
     }
     let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * diffuse_light;
     let sky_specular_light = spec * energy * prefiltered * reflection_scale;
@@ -499,7 +530,7 @@ fn probes_debug(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f
     let spec_dielectric = mix(dfg.x, dfg.y, 0.04);
     var irradiance = sky_irradiance(n);
     if probes.mode != 0u {
-        irradiance = probe_irradiance(in.world_position, n, v) * frame.exposure;
+        irradiance = probe_irradiance(in.world_position, n, v, n).normal * frame.exposure;
     }
     return vec4<f32>((1.0 - metallic) * (1.0 - spec_dielectric) * base * irradiance, 1.0);
 }

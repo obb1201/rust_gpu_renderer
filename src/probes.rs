@@ -1008,8 +1008,17 @@ mod tests {
                 rng.next_f32() * 1.2 - 0.6,
             );
             let (n, v) = (random_direction(&mut rng), random_direction(&mut rng));
-            let want =
-                probe_irradiance(&volume.grid, &irradiance, &depth, ProbeMode::Ddgi, p, n, v);
+            let want = probe_irradiance(
+                &volume.grid,
+                &irradiance,
+                &depth,
+                ProbeMode::Ddgi,
+                p,
+                n,
+                v,
+                n,
+            )
+            .normal;
             let got = volume.light(&volume.lookup(p, n, v), &coefs, n);
             let peak = want[1].max(got.y).max(1e-3);
             errors.push((got.y - want[1]).abs() / peak);
@@ -1197,8 +1206,18 @@ mod tests {
         }
     }
 
+    /// `ProbeLight` in shader.wgsl: irradiance / π in nits along the normal and
+    /// along the second direction.
+    #[derive(Clone, Copy)]
+    struct ProbeLight {
+        normal: [f32; 3],
+        along: [f32; 3],
+    }
+
     /// A CPU copy of `probe_irradiance` in shader.wgsl: irradiance / π in nits at
-    /// `p` with normal `n`, seen along `v`, from the 8 probes around it.
+    /// `p` with normal `n`, seen along `v`, from the 8 probes around it, along `n`
+    /// and along `d` with the same weights.
+    #[allow(clippy::too_many_arguments)]
     fn probe_irradiance(
         grid: &ProbeGrid,
         irradiance: &CpuAtlas,
@@ -1207,7 +1226,8 @@ mod tests {
         p: Vec3,
         n: Vec3,
         v: Vec3,
-    ) -> [f32; 3] {
+        d: Vec3,
+    ) -> ProbeLight {
         let ddgi = mode == ProbeMode::Ddgi;
         let bias = if ddgi {
             (n * 0.2 + v * 0.8) * (0.3 * grid.spacing)
@@ -1217,7 +1237,7 @@ mod tests {
         let q = p + bias;
         let g = (q - grid.origin) / grid.spacing;
         let g = [g.x, g.y, g.z];
-        let (mut sum, mut weight_sum) = ([0f32; 3], 0f32);
+        let (mut sum, mut sum_along, mut weight_sum) = ([0f32; 3], [0f32; 3], 0f32);
         for i in 0..8 {
             let corner = [i & 1, (i >> 1) & 1, (i >> 2) & 1];
             let c: [i32; 3] = std::array::from_fn(|k| g[k].floor() as i32 + corner[k]);
@@ -1231,6 +1251,7 @@ mod tests {
                 })
                 .product();
             let e = irradiance.sample(irradiance.uv(c, n, IRRADIANCE_TEXELS), c[2] as usize);
+            let e_along = irradiance.sample(irradiance.uv(c, d, IRRADIANCE_TEXELS), c[2] as usize);
             if ddgi {
                 let probe =
                     grid.origin + Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) * grid.spacing;
@@ -1255,14 +1276,27 @@ mod tests {
             }
             for ch in 0..3 {
                 sum[ch] += e[ch] * w;
+                sum_along[ch] += e_along[ch] * w;
             }
             weight_sum += w;
         }
-        if weight_sum > 0.0 {
-            sum.map(|s| s / weight_sum)
-        } else {
-            [0.0; 3]
+        let blend = |s: [f32; 3]| {
+            if weight_sum > 0.0 {
+                s.map(|s| s / weight_sum)
+            } else {
+                [0.0; 3]
+            }
+        };
+        ProbeLight {
+            normal: blend(sum),
+            along: blend(sum_along),
         }
+    }
+
+    /// A CPU copy of `horizon_fade` in shader.wgsl.
+    fn horizon_fade(r: Vec3, geometric_normal: Vec3) -> f32 {
+        let h = (1.0 + 1.3 * r.dot(geometric_normal)).clamp(0.0, 1.0);
+        h * h
     }
 
     fn random_direction(rng: &mut Rng) -> Vec3 {
@@ -1274,9 +1308,10 @@ mod tests {
 
     #[test]
     fn probes_in_a_uniform_sky_light_like_the_sky() {
-        // The shader's diffuse light is the probes' irradiance and its reflection
-        // scale is that over the sky's irradiance: both must leave today's shading
-        // as it is when every probe sees the open sky.
+        // The shader's diffuse light is the probes' irradiance along the normal and
+        // its reflection scale is their irradiance along the reflection over the
+        // sky's there: both must leave the shading without probes as it is when
+        // every probe sees the open sky, so the white furnace does not change.
         let scene = empty_scene();
         let env = Environment::uniform(1000.0);
         let world = World::new(&scene, &env, 1.0);
@@ -1288,15 +1323,22 @@ mod tests {
             for k in 0..500 {
                 let p = Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32())
                     - Vec3::new(0.5, 0.5, 0.5);
-                let (n, v) = (random_direction(&mut rng), random_direction(&mut rng));
-                let got = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v);
-                let want = environment::eval_irradiance(&sky, n);
+                let (n, v, r) = (
+                    random_direction(&mut rng),
+                    random_direction(&mut rng),
+                    random_direction(&mut rng),
+                );
+                let got = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v, r);
+                let diffuse = environment::eval_irradiance(&sky, n);
+                let reflection = environment::eval_irradiance(&sky, r);
                 for ch in 0..3 {
-                    let ratio = got[ch] / want[ch];
+                    let diffuse_ratio = got.normal[ch] / diffuse[ch];
+                    let reflection_scale = got.along[ch] / reflection[ch];
                     // Half floats keep 11 bits, and the bake's SH9 is within 1e-3.
                     assert!(
-                        (ratio - 1.0).abs() < 2e-3,
-                        "{mode:?} point {k}: ratio {ratio}"
+                        (diffuse_ratio - 1.0).abs() < 2e-3 && (reflection_scale - 1.0).abs() < 2e-3,
+                        "{mode:?} point {k}: diffuse ratio {diffuse_ratio}, \
+                         reflection scale {reflection_scale}"
                     );
                 }
             }
@@ -1342,13 +1384,13 @@ mod tests {
         }
     }
 
-    /// Runs the shader's `probe_irradiance` on the GPU for each `(p, n, v)`, or
-    /// `None` without a GPU.
+    /// Runs the shader's `probe_irradiance` on the GPU for each `(p, n, v, d)`, and
+    /// its `horizon_fade` of `d` over `n`, or `None` without a GPU.
     fn gpu_probe_irradiance(
         volume: &ProbeVolume,
         mode: ProbeMode,
-        queries: &[[Vec3; 3]],
-    ) -> Option<Vec<[f32; 3]>> {
+        queries: &[[Vec3; 4]],
+    ) -> Option<Vec<(ProbeLight, f32)>> {
         let instance = crate::renderer::create_instance();
         let gpu = pollster::block_on(crate::renderer::open_gpu(&instance, None)).ok()?;
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -1356,13 +1398,17 @@ mod tests {
             "{}\n{}",
             include_str!("shader.wgsl"),
             r#"
-@group(0) @binding(8) var<storage, read> queries: array<mat3x4<f32>>;
-@group(0) @binding(9) var<storage, read_write> answers: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> queries: array<mat4x4<f32>>;
+@group(0) @binding(9) var<storage, read_write> answers: array<mat2x4<f32>>;
 @compute @workgroup_size(64)
 fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < arrayLength(&queries) {
         let q = queries[id.x];
-        answers[id.x] = vec4<f32>(probe_irradiance(q[0].xyz, q[1].xyz, q[2].xyz), 0.0);
+        let light = probe_irradiance(q[0].xyz, q[1].xyz, q[2].xyz, q[3].xyz);
+        answers[id.x] = mat2x4<f32>(
+            vec4<f32>(light.normal, horizon_fade(q[3].xyz, q[1].xyz)),
+            vec4<f32>(light.along, 0.0),
+        );
     }
 }
 "#
@@ -1396,7 +1442,7 @@ fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
             contents: bytemuck::cast_slice(&input),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let size = (queries.len() * 16) as u64;
+        let size = (queries.len() * 32) as u64;
         let output = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -1451,8 +1497,19 @@ fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
         readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let mapped = readback.get_mapped_range(..).unwrap();
-        let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-        Some(values.iter().map(|&[r, g, b, _]| [r, g, b]).collect())
+        let values: &[[f32; 8]] = bytemuck::cast_slice(&mapped);
+        Some(
+            values
+                .iter()
+                .map(|&[r, g, b, fade, ar, ag, ab, _]| {
+                    let light = ProbeLight {
+                        normal: [r, g, b],
+                        along: [ar, ag, ab],
+                    };
+                    (light, fade)
+                })
+                .collect(),
+        )
     }
 
     #[test]
@@ -1460,33 +1517,45 @@ fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
         let mut rng = Rng::new(11);
         let volume = random_volume(&mut rng);
         let (irradiance, depth) = (CpuAtlas::irradiance(&volume), CpuAtlas::depth(&volume));
-        // Points over the grid and a little past its edges, where probes drop out.
-        let queries: Vec<[Vec3; 3]> = (0..4096)
+        // Points over the grid and a little past its edges, where probes drop out,
+        // with random normals, view directions and second directions.
+        let queries: Vec<[Vec3; 4]> = (0..4096)
             .map(|_| {
                 let p = Vec3::new(
                     -1.1 + 1.7 * rng.next_f32(),
                     -0.6 + 1.2 * rng.next_f32(),
                     -0.6 + 1.2 * rng.next_f32(),
                 );
-                [p, random_direction(&mut rng), random_direction(&mut rng)]
+                [
+                    p,
+                    random_direction(&mut rng),
+                    random_direction(&mut rng),
+                    random_direction(&mut rng),
+                ]
             })
             .collect();
+        // The error of one direction, relative to its brightest channel.
+        let error = |got: [f32; 3], want: [f32; 3]| {
+            let peak = want.iter().fold(0.05f32, |m, &x| m.max(x));
+            (0..3)
+                .map(|ch| (got[ch] - want[ch]).abs() / peak)
+                .fold(0.0, f32::max)
+        };
         for mode in [ProbeMode::Plain, ProbeMode::Ddgi] {
             let Some(gpu) = gpu_probe_irradiance(&volume, mode, &queries) else {
                 eprintln!("no GPU: skipped");
                 return;
             };
-            let mut errors: Vec<f32> = queries
-                .iter()
-                .zip(&gpu)
-                .map(|(&[p, n, v], got)| {
-                    let want = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v);
-                    let peak = want.iter().fold(0.05f32, |m, &x| m.max(x));
-                    (0..3)
-                        .map(|ch| (got[ch] - want[ch]).abs() / peak)
-                        .fold(0.0, f32::max)
-                })
-                .collect();
+            let mut errors = Vec::new();
+            for (&[p, n, v, d], &(got, fade)) in queries.iter().zip(&gpu) {
+                let want = probe_irradiance(&volume.grid, &irradiance, &depth, mode, p, n, v, d);
+                errors.push(error(got.normal, want.normal).max(error(got.along, want.along)));
+                let want_fade = horizon_fade(d, n);
+                assert!(
+                    (fade - want_fade).abs() < 1e-5,
+                    "fade {fade}, want {want_fade}"
+                );
+            }
             errors.sort_by(f32::total_cmp);
             let median = errors[errors.len() / 2];
             let p99 = errors[errors.len() * 99 / 100];
@@ -1499,6 +1568,38 @@ fn probe_test(@builtin(global_invocation_id) id: vec3<u32>) {
             assert!(
                 median < 1e-3 && p99 < 0.02,
                 "{mode:?}: median {median}, p99 {p99}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_horizon_fade_closes_below_the_surface() {
+        // The shader's own `horizon_fade`, on the GPU: 1 for a reflection along the
+        // geometric normal or in the surface's plane, 0 from 1 / 1.3 below it.
+        let mut rng = Rng::new(13);
+        let volume = random_volume(&mut rng);
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        let below = |cos: f32| Vec3::new((1.0 - cos * cos).sqrt(), cos, 0.0);
+        let cases = [
+            (n, 1.0),
+            (Vec3::new(1.0, 0.0, 0.0), 1.0),
+            (below(-0.5), (1.0f32 - 0.65) * (1.0 - 0.65)),
+            (below(-1.0 / 1.3 - 1e-3), 0.0),
+            (below(-0.9), 0.0),
+            (-n, 0.0),
+        ];
+        let queries: Vec<[Vec3; 4]> = cases
+            .iter()
+            .map(|&(r, _)| [Vec3::new(0.0, 0.0, 0.0), n, n, r])
+            .collect();
+        let Some(gpu) = gpu_probe_irradiance(&volume, ProbeMode::Plain, &queries) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        for (&(r, want), &(_, fade)) in cases.iter().zip(&gpu) {
+            assert!(
+                (fade - want).abs() < 1e-5,
+                "r {r:?}: fade {fade}, want {want}"
             );
         }
     }
