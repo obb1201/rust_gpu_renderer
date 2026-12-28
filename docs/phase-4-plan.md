@@ -327,7 +327,7 @@ Why: the next gap after 4.0. In the prototype it takes the mean of six from 0.05
   | DX12 | 4.1, nearest texel | 1.3179 | 0.1341 | 0.0604 | 0.3021 | 0.7311 | 0.0399 | 0.0369 |
 
   Prepass + GTAO + main pass grow by **0.365 ms on Vulkan and 0.382 ms on DX12** (limit 0.42; prototype 0.337 and 0.338); paired run by run 0.349 to 0.368 and 0.374 to 0.384. The GTAO pass is 0.30 ms; moving the prepass out of the main pass makes the main pass 0.015 ms (Vulkan) and 0.003 ms (DX12) cheaper, and the 2x2 upsample adds 0.022 and 0.021 ms back (paired against the nearest texel; limit 0.03). The whole frame is 1.34 ms on both backends, 54% of the phase budget of 2.5 ms. The release exe grew by 27,648 bytes to 33,395,200.
-- [ ] Review: you look at the six poses before and after, and the golden pose at 2560x1440 for the half-resolution edges. Images: `scratchpad/p41/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, 1280x720 captures with our own auto exposure, the golden pose at 2560x1440 before and after and with the nearest texel, two 3x crops of edges, and the AO itself).
+- [x] Review (operator, 2026-12-28: approved after comparing `--ao on` and `--ao off` in the window): you look at the six poses before and after, and the golden pose at 2560x1440 for the half-resolution edges. Images: `scratchpad/p41/review/` (`index.txt` lists them: one sheet per pose with the reference, before and after in both exposures, the single images, 1280x720 captures with our own auto exposure, the golden pose at 2560x1440 before and after and with the nearest texel, two 3x crops of edges, and the AO itself).
 
 ## 4.2 `taa`: temporal anti-aliasing
 
