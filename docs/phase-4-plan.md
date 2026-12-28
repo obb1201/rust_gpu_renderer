@@ -11,7 +11,7 @@ This file plans phase 4 of [the engine plan](engine-plan.md). It uses the format
 - **SSR** removes only 0.0030 and 0.0069 (a CPU estimate), because Sponza's glossy surfaces are few and its rough stone reflects mostly the sky. This plan moves SSR to phase 6, where ray-traced reflections replace it (question 1).
 - **TAA** cannot be ranked against a still reference: at 640x360 it changes the score by 0.002. Its value is in motion, where it was measured on its own (below). **Bloom** is a lens effect the reference does not have. Both stay, with their own measurements.
 
-Nothing has been decided by the operator yet; see [Open questions for the operator](#open-questions-for-the-operator).
+The operator answered all six questions on 2026-12-27, each with the recommended option; see [Open questions for the operator](#open-questions-for-the-operator).
 
 ## What changes
 
@@ -338,6 +338,7 @@ Why: part of UE5's default look (operator decision 1 of phase 2). The reference 
      - (b) The same plus SSR as 4.4 now (estimated 0.2 to 0.4 ms for 0.003 and 0.007).
      - (c) The roadmap's list only: TAA, GTAO, bloom, SSR, without specular occlusion.
    - **Recommendation: (a).** Specular occlusion is the best gain per millisecond in this phase. SSR's gain is a third of GTAO's on Sponza, its cost is unknown, and phase 6 replaces it.
+   - **Answer (operator, 2026-12-27): (a).** Four PRs; SSR moves to phase 6.
 2. **Bloom amount** (taste; images in `bloom/`).
    - Options:
      - (a) `K` = 0.02: barely visible.
@@ -345,29 +346,34 @@ Why: part of UE5's default look (operator decision 1 of phase 2). The reference 
      - (c) `K` = 0.08: a clear glow.
      - (d) Match UE5's additive Standard bloom (intensity 0.675) instead, which adds light.
    - **Recommendation: (b) as the default, picked in the window in 4.3's review.** Energy-conserving bloom cannot brighten the frame, so the auto exposure stays right; (d) would need its own exposure correction.
+   - **Answer (operator, 2026-12-27): (b).** `K` = 0.04 is the default; the operator confirms it in the window in 4.3's review.
 3. **UE5 default-look extras that the reference cannot judge.** UE5 new projects turn on motion blur (amount 0.5, max 5%, target 30 FPS) and local exposure (contrast scale 0.8 for highlights and shadows); its vignette, grain and sharpening defaults were not found in the source reference.
    - Options:
      - (a) None in phase 4; revisit after it.
      - (b) Add motion blur as 4.4 (camera-only, from the same reprojection as TAA).
      - (c) Add local exposure as 4.4.
    - **Recommendation: (a).** None of them can be scored, motion blur hides exactly what 4.2's motion checks measure, and local exposure changes what the auto exposure meters. They are cheap to add once TAA exists.
+   - **Answer (operator, 2026-12-27): (a).** None in phase 4; revisit after it.
 4. **TAA sharpness.**
    - Options:
      - (a) Mip bias -1 with TAA, no sharpening pass.
      - (b) Mip bias -0.5.
      - (c) No mip bias, plus a sharpening pass.
    - **Recommendation: (a).** It scored best against supersampling at golden and atrium (0.0288 and 0.0356, against -0.5's 0.0302 and 0.0372) and costs 0.05 ms of main pass. Plants prefers -0.5 by 0.001.
+   - **Answer (operator, 2026-12-27): (a).** Mip bias -1 with TAA, no sharpening pass.
 5. **Motion vectors.**
    - Options:
      - (a) Camera-only reprojection from depth now; a velocity buffer when something in the scene moves.
      - (b) A velocity buffer now (an extra render target in the main pass, about 0.05 to 0.1 ms, an estimate).
    - **Recommendation: (a).** Nothing in the scene moves (Sponza has no animation, and the sun and sky are fixed, phase 2 decision 4), so a velocity buffer would hold the same values the depth gives. The roadmap's "motion vectors" come back with moving objects.
+   - **Answer (operator, 2026-12-27): (a).** Camera-only reprojection from depth; a velocity buffer when something moves.
 6. **Phase budget.**
    - Options:
      - (a) 2.5 ms for the whole frame at the golden pose (the prototype steps add up to 1.73 to 1.77 ms).
      - (b) 2.0 ms, which fits the prototypes with 0.23 ms to spare.
      - (c) No phase budget, only the per-PR limits.
    - **Recommendation: (a).** It leaves room for what the PRs find, and 14 ms of the 16.7 ms frame for phases 5 and 6.
+   - **Answer (operator, 2026-12-27): (a).** 2.5 ms for the whole GPU frame at the golden pose.
 
 ## What this plan does not prove yet
 
