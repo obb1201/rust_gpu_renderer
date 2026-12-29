@@ -43,7 +43,8 @@
   pwsh -File verify.ps1 shadow -Backend vulkan
 
   # No window: score six Sponza poses against the CPU path-traced reference (mean FLIP at 640x360,
-  # at EV100 15 and auto-exposed). -Render renders and caches the reference first (about 30 minutes).
+  # at EV100 15 and auto-exposed), drawn with --bloom 0 (the reference has no lens).
+  # -Render renders and caches the reference first (about 30 minutes).
   pwsh -File verify.ps1 reference -Render
   pwsh -File verify.ps1 reference -Backend dx12 -BaseScores target/verify/<run>/scores.json
 
@@ -953,7 +954,9 @@ switch ($Command) {
 
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         function Invoke-Capture([string]$Png, [string]$PoseCamera, [string[]]$More) {
-            $exeArgs = @('--capture', "`"$Png`"", '--size', $refSize, '--scene', "`"$scene`"", '--camera', $PoseCamera) + $More + (Split-ExtraArgs $ExtraArgs)
+            # --bloom 0 since 4.3: bloom is a lens, which the reference does not have (operator,
+            # 2026-12-29). -ExtraArgs comes after it, so -ExtraArgs --bloom,0.04 scores bloom.
+            $exeArgs = @('--capture', "`"$Png`"", '--size', $refSize, '--scene', "`"$scene`"", '--camera', $PoseCamera, '--bloom', '0') + $More + (Split-ExtraArgs $ExtraArgs)
             $tag = [IO.Path]::GetFileNameWithoutExtension($Png)
             $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
                 -RedirectStandardOutput (Join-Path $runDir "$tag-stdout.txt") -RedirectStandardError (Join-Path $runDir "$tag-stderr.txt")
