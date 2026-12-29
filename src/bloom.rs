@@ -3,10 +3,12 @@
 //!
 //! After TAA, a compute pass (`bloom.wgsl`) downsamples the frame `LEVELS` times with
 //! Jimenez's 13-tap filter (the first step halves it), comes back up with a 3x3 tent,
-//! keeping the average of all the levels, and writes `mix(frame, average, K)` into
-//! its own texture, which the exposure meter and the tone mapping pass then read.
-//! Each level has the frame's mean, so the mix moves light from bright areas into the
-//! dark ones around them and adds none: the auto exposure meters the same frame. UE5's
+//! keeping the average of all the levels, and writes `frame + K (average - min(frame,
+//! CAP))` (below the cap `mix(frame, average, K)`) into its own texture, which the
+//! exposure meter and the tone mapping pass then read. The first downsample caps each
+//! pixel at `CAP` too, so each level has the mean of the capped frame and the mix moves
+//! light from bright areas into the dark ones around them and adds none: the auto
+//! exposure meters the same frame. Light above the cap stays where it is. UE5's
 //! default bloom adds light instead; `K` is the operator's pick (phase 4, question 2).
 
 use wgpu::util::DeviceExt;
@@ -19,6 +21,12 @@ pub const DEFAULT_INTENSITY: f32 = 0.04;
 pub const MAX_INTENSITY: f32 = 1.0;
 /// The values the B key steps through in the window.
 pub const STEPS: [f32; 4] = [0.0, 0.02, 0.04, 0.08];
+/// The most one pixel gives to the glow, in the pre-exposed units of the frame the pass
+/// reads; the rest of its light stays in place. Without it the sun disc (up to 60,000)
+/// held 45% of the atrium pose's light and veiled the walls beside it, which the
+/// path-traced reference does not show (operator, 2026-12-29). The sky and sunlit
+/// surfaces stay far below it.
+pub const CAP: f32 = 256.0;
 /// The `@workgroup_size` of every entry point, along x and y.
 const WORKGROUP: u32 = 8;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -28,14 +36,15 @@ pub fn next_step(k: f32) -> f32 {
     STEPS.into_iter().find(|&s| s > k).unwrap_or(STEPS[0])
 }
 
-/// One dispatch's settings. Must match `Bloom` in bloom.wgsl: 8 + 8 + 4 + 12 = 32 bytes.
+/// One dispatch's settings. Must match `Bloom` in bloom.wgsl: 8 + 8 + 4 + 4 + 8 = 32 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct BloomParams {
     texel: [f32; 2],
     size: [u32; 2],
     weight: f32,
-    pad: [f32; 3],
+    cap: f32,
+    pad: [f32; 2],
 }
 
 const _: () = assert!(size_of::<BloomParams>() == 32);
@@ -46,7 +55,8 @@ impl BloomParams {
             texel: [1.0 / source.0 as f32, 1.0 / source.1 as f32],
             size: [output.0, output.1],
             weight,
-            pad: [0.0; 3],
+            cap: CAP,
+            pad: [0.0; 2],
         }
     }
 }
@@ -249,10 +259,6 @@ fn targets(
                 resource: View(views[0]),
             },
             wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
                 binding: 2,
                 resource: View(views[1]),
             },
@@ -261,6 +267,13 @@ fn targets(
                 resource: params.as_entire_binding(),
             },
         ];
+        // `bloom_down` reads its texels with `textureLoad`, so its layout has no sampler.
+        if !matches!(entry, Entry::Down) {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            });
+        }
         if let Some(level) = views.get(2) {
             entries.push(wgpu::BindGroupEntry {
                 binding: 4,
@@ -422,8 +435,16 @@ mod tests {
         sum
     }
 
-    /// A CPU copy of `bloom_down`.
+    /// A CPU copy of `bloom_down`, which caps each texel before the bilinear blend.
     fn down(source: &Img, size: (u32, u32)) -> Img {
+        let source = &Img {
+            size: source.size,
+            pixels: source
+                .pixels
+                .iter()
+                .map(|p| p.map(|c| c.min(CAP)))
+                .collect(),
+        };
         let mut taps = vec![];
         for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
             taps.push((0.125, dx, dy));
@@ -484,7 +505,7 @@ mod tests {
         Img::new(size, |(x, y)| {
             let g = glow.bilinear([(x as f32 + 0.5) * texel.0, (y as f32 + 0.5) * texel.1]);
             let f = frame.pixels[(y * size.0 + x) as usize];
-            [0, 1, 2].map(|c| f[c] + (g[c] - f[c]) * k)
+            [0, 1, 2].map(|c| f[c] + (g[c] - f[c].min(CAP)) * k)
         })
     }
 
@@ -518,10 +539,10 @@ mod tests {
 
     #[test]
     fn the_chain_keeps_the_frames_light() {
-        // K = 1 is the blurred frame alone, the strongest test. These four move by 0.014%
-        // to 0.062%. The clamp at the edge counts edge pixels more than once, so a very
-        // bright pixel there moves a small frame's total more: 97 x 61 frames of these
-        // values moved by up to 0.35%.
+        // K = 1 is the blurred frame alone, the strongest test. A fifth of these values
+        // are above `CAP`. These four move by 0.006% to 0.034%. The clamp at the edge
+        // counts edge pixels more than once, so a very bright pixel there moves a small
+        // frame's total more: 40 frames of these values at 97 x 61 moved by up to 0.55%.
         let mut rng = Rng::new(3);
         for size in [(320, 180), (641, 361)] {
             for _ in 0..2 {
@@ -529,6 +550,61 @@ mod tests {
                 let change = bloom(&frame, 1.0).total() / frame.total() - 1.0;
                 assert!(change.abs() < 1e-3, "{size:?}: total changed by {change}");
             }
+        }
+    }
+
+    #[test]
+    fn the_cap_keeps_the_light_and_limits_the_glow() {
+        // A dim frame with a sun: a 12 x 12 disc of 60,000 (the sun disc's clamp) and a
+        // few single pixels of 10,000, all far above `CAP` and away from the edges (see
+        // above). The change is 0.0015% (K = 0.04) and 0.037% (K = 1) of the capped light.
+        let mut rng = Rng::new(11);
+        let mut frame = Img::new((640, 360), |_| [0; 3].map(|_| 4.0 * rng.next_f32()));
+        let hot = |frame: &mut Img, (x, y): (u32, u32), value: f32| {
+            frame.pixels[(y * 640 + x) as usize] = [value; 3];
+        };
+        for y in 174..186 {
+            for x in 314..326 {
+                hot(&mut frame, (x, y), 60_000.0);
+            }
+        }
+        for p in [(200, 100), (201, 100), (450, 260), (320, 90)] {
+            hot(&mut frame, p, 10_000.0);
+        }
+        // The glow carries only the capped light, so compare the change with that.
+        let capped: f64 = frame
+            .pixels
+            .iter()
+            .map(|p| p.iter().map(|&c| f64::from(c.min(CAP))).sum::<f64>())
+            .sum();
+        for k in [DEFAULT_INTENSITY, 1.0] {
+            let change = bloom(&frame, k).total() - frame.total();
+            assert!(
+                (change / capped).abs() < 1e-3,
+                "K {k}: total changed by {change}, {} of the capped light",
+                change / capped
+            );
+        }
+        // A pixel far above the cap spreads the same glow as one at the cap: the rest of
+        // its light stays in that pixel.
+        let single = |value: f32| {
+            let mut frame = Img::new((256, 256), |_| [0.0; 3]);
+            frame.pixels[128 * 256 + 128] = [value; 3];
+            frame
+        };
+        let (blinding, at_cap) = (single(60_000.0), single(CAP));
+        assert_eq!(glow(&blinding), glow(&at_cap));
+        let (a, b) = (bloom(&blinding, 1.0), bloom(&at_cap, 1.0));
+        for (i, (p, q)) in a.pixels.iter().zip(&b.pixels).enumerate() {
+            let excess = if i == 128 * 256 + 128 {
+                60_000.0 - CAP
+            } else {
+                0.0
+            };
+            assert!(
+                (p[0] - q[0] - excess).abs() < 0.01,
+                "pixel {i}: {p:?}, {q:?}"
+            );
         }
     }
 
@@ -697,7 +773,8 @@ mod tests {
     fn the_shader_matches_its_cpu_copy() {
         // An odd size, so the levels do not line up with the frame (97 x 61 down to 1 x 1
         // gives 49 x 31, 24 x 15, 12 x 7, 6 x 3, 3 x 1, 1 x 1). Half-float input, as the GPU
-        // reads it; K = 0.5 shows the frame and the glow equally.
+        // reads it; K = 0.5 shows the frame and the glow equally. A fifth of the values are
+        // above `CAP`, so the cap is checked too.
         let mut rng = Rng::new(7);
         let mut frame = random_frame((97, 61), &mut rng);
         for p in &mut frame.pixels {
@@ -727,7 +804,7 @@ mod tests {
         let n = errors.len();
         let (median, p99, worst) = (errors[n / 2], errors[n * 99 / 100], errors[n - 1]);
         // Each level is stored as half floats, which the CPU copy keeps in f32: measured
-        // median 0.0015, p99 0.0021, worst 0.0024 on Vulkan and DX12.
+        // median 0.0009, p99 0.0013, worst 0.0015 on Vulkan and DX12.
         assert!(
             median < 3e-3 && p99 < 5e-3,
             "median {median}, p99 {p99}, worst {worst}"

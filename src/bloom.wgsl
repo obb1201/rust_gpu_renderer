@@ -1,8 +1,8 @@
 // Bloom (bloom.rs): a chain of blurred copies of the frame, mixed back in by `K`.
 // `bloom_down` makes each smaller level with Jimenez's 13-tap filter, `bloom_up` goes
 // back up with a 3x3 tent, keeping the running average of the levels, and `bloom_mix`
-// mixes that average into the frame. bloom.rs has a CPU copy in its tests; keep the
-// two in step.
+// mixes that average into the frame. Each pixel gives the glow at most `cap` (bloom.rs
+// `CAP`). bloom.rs has a CPU copy in its tests; keep the two in step.
 
 struct Bloom {
     // One texel of `source`, in uv.
@@ -11,7 +11,8 @@ struct Bloom {
     size: vec2<u32>,
     // `bloom_up`: this level's share of the average. `bloom_mix`: `K`.
     weight: f32,
-    pad0: f32,
+    // The most one pixel of the frame gives to the glow, in pre-exposed units.
+    cap: f32,
     pad1: f32,
     pad2: f32,
 };
@@ -28,6 +29,22 @@ fn tap(uv: vec2<f32>, x: f32, y: f32) -> vec3<f32> {
     return textureSampleLevel(source, linear_clamp, uv + vec2<f32>(x, y) * params.texel, 0.0).rgb;
 }
 
+// `tap` with each of the four texels capped before the bilinear blend. Capping the
+// blend instead would let a bright texel among dark ones give up to four times the cap.
+fn capped_tap(uv: vec2<f32>, x: f32, y: f32) -> vec3<f32> {
+    let size = textureDimensions(source);
+    let p = (uv + vec2<f32>(x, y) * params.texel) * vec2<f32>(size) - 0.5;
+    let f = fract(p);
+    let lo = vec2<i32>(floor(p));
+    let hi = vec2<i32>(size) - 1;
+    let cap = vec3<f32>(params.cap);
+    let t00 = min(textureLoad(source, clamp(lo, vec2<i32>(0), hi), 0).rgb, cap);
+    let t10 = min(textureLoad(source, clamp(lo + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).rgb, cap);
+    let t01 = min(textureLoad(source, clamp(lo + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).rgb, cap);
+    let t11 = min(textureLoad(source, clamp(lo + vec2<i32>(1, 1), vec2<i32>(0), hi), 0).rgb, cap);
+    return mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+}
+
 // Each output texel lies on the corner of 2x2 source texels. Five overlapping 4x4
 // boxes around it (the centre one at half the weight) are smoother than one 2x2 box,
 // under which a small bright spot pulses as it moves from texel to texel.
@@ -37,19 +54,19 @@ fn bloom_down(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(params.size);
-    let a = tap(uv, -2.0, -2.0);
-    let b = tap(uv, 0.0, -2.0);
-    let c = tap(uv, 2.0, -2.0);
-    let d = tap(uv, -1.0, -1.0);
-    let e = tap(uv, 1.0, -1.0);
-    let f = tap(uv, -2.0, 0.0);
-    let g = tap(uv, 0.0, 0.0);
-    let h = tap(uv, 2.0, 0.0);
-    let i = tap(uv, -1.0, 1.0);
-    let j = tap(uv, 1.0, 1.0);
-    let k = tap(uv, -2.0, 2.0);
-    let l = tap(uv, 0.0, 2.0);
-    let m = tap(uv, 2.0, 2.0);
+    let a = capped_tap(uv, -2.0, -2.0);
+    let b = capped_tap(uv, 0.0, -2.0);
+    let c = capped_tap(uv, 2.0, -2.0);
+    let d = capped_tap(uv, -1.0, -1.0);
+    let e = capped_tap(uv, 1.0, -1.0);
+    let f = capped_tap(uv, -2.0, 0.0);
+    let g = capped_tap(uv, 0.0, 0.0);
+    let h = capped_tap(uv, 2.0, 0.0);
+    let i = capped_tap(uv, -1.0, 1.0);
+    let j = capped_tap(uv, 1.0, 1.0);
+    let k = capped_tap(uv, -2.0, 2.0);
+    let l = capped_tap(uv, 0.0, 2.0);
+    let m = capped_tap(uv, 2.0, 2.0);
     let centre = (d + e + i + j) * 0.125;
     let corners = (a + c + k + m) * 0.03125 + (b + f + h + l) * 0.0625 + g * 0.125;
     textureStore(output, id.xy, vec4<f32>(centre + corners, 1.0));
@@ -71,8 +88,10 @@ fn bloom_up(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(output, id.xy, vec4<f32>(mix(tent / 16.0, here, params.weight), 1.0));
 }
 
-// `mix(frame, bloom, K)`: the glow takes from where it starts what it adds around it,
-// so the frame's total light stays. The frame's alpha (TAA's frame count) is kept.
+// `frame + K (glow - min(frame, cap))`, below the cap `mix(frame, glow, K)`: the glow
+// takes from where it starts what it adds around it, so the frame's total light stays,
+// and what a pixel holds above the cap stays in place. The frame's alpha (TAA's frame
+// count) is kept.
 @compute @workgroup_size(8, 8)
 fn bloom_mix(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.size) {
@@ -81,5 +100,6 @@ fn bloom_mix(@builtin(global_invocation_id) id: vec3<u32>) {
     let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(params.size);
     let frame = textureLoad(level, id.xy, 0);
     let glow = textureSampleLevel(source, linear_clamp, uv, 0.0).rgb;
-    textureStore(output, id.xy, vec4<f32>(mix(frame.rgb, glow, params.weight), frame.a));
+    let given = min(frame.rgb, vec3<f32>(params.cap));
+    textureStore(output, id.xy, vec4<f32>(frame.rgb + (glow - given) * params.weight, frame.a));
 }
