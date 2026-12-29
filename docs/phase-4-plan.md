@@ -333,24 +333,92 @@ Why: the next gap after 4.0. In the prototype it takes the mean of six from 0.05
 
 Why: edges and sub-pixel detail crawl when the camera moves, and a console-quality frame does not. The still-image gain is small (0.001 to 0.004 against supersampling at 2560x1440), so this PR is measured mainly in motion. TAA is also what later lets GTAO and any stochastic effect use fewer samples per frame.
 
-- [ ] Depends on: 4.1.
-- [ ] Files: new `src/taa.rs` and `src/taa.wgsl`, `src/renderer.rs` (jitter, previous view-projection, two history textures), `src/shader.wgsl` (texture mip bias), `src/main.rs` (`--aa taa|off`), `src/capture.rs` (converged captures, pan sequences), `src/timing.rs` (pass names), `tools/imgcheck/` (a `seq` command for error and flicker over a sequence), `tests/golden/`, `.claude/skills/verify-renderer/` (a `taa` check).
-- [ ] Change:
-  - **Jitter:** each frame's projection is offset by a Halton(2, 3) point over 8 frames, within one pixel. The shadow pass is not jittered.
-  - **Resolve:** a compute pass after the main pass. Each pixel finds where it was last frame from its depth and last frame's unjittered view-projection (the scene is static; moving objects would need a velocity buffer, question 5), reads the history with a 5-tap Catmull-Rom filter, clips it to the YCoCg mean plus or minus one standard deviation of its 3x3 neighbourhood, and blends 10% of the new frame in, weighted by luminance. History off the screen or on the first frame is replaced by the new frame. The exposure meter and the tone mapping pass read the result.
-  - **Mip bias -1** on the material sampler when TAA is on (question 4).
-  - **Captures:** with TAA, `--capture` draws 32 frames at the same pose before it saves, so captures stay sharp and byte-identical. `--bench` times the frames as they come.
-  - **Pan sequences:** a capture option that turns or moves the camera by a fixed step per frame and saves each frame (with and without TAA, and supersampled 2x2 on the CPU), for the motion checks. Its exact flags are up to the PR.
-  - **`--aa off`** gives 4.1's frame byte for byte.
-  - **Window:** history resets on resize; a camera cut (none today) would reset it too.
-- [ ] Result you see: in the window, edges of columns, railings and leaves stop crawling when you fly slowly; still frames look a little sharper on textures; fast turns look as they do today.
-- [ ] Unit: the Halton sequence; reprojection of a fixed world point between two cameras lands within 1e-3 pixels of its projection (CPU copy); the YCoCg round trip and the clip; the history blend converges to the mean of 8 jittered values.
-- [ ] Live, still: `verify.ps1 taa` captures golden, atrium and plants at 2560x1440 with TAA, without, and supersampled 2x2. TAA must be at least 0.002 better than native at each pose (prototype 0.0031, 0.0036, 0.0012; the plants limit is 0.001).
-- [ ] Live, motion: slow and fast yaw pans at golden and plants, plus a sideways move past the arcade columns (disocclusion). Limits: per-frame error not worse than native by more than 0.001; slow-pan flicker below native's and at least 85% of the supersampled sequence's (no smearing); in the sideways move, the error in the uncovered pixels settles within 8 frames (measured, then the limit is set from it). The operator also flies through the scene in the window.
-- [ ] Live, reference: `verify.ps1 reference` against 4.1 (captures converge over 32 frames); no pose worse by more than 0.015 (prototype: 0.002 better).
-- [ ] Live, goldens: recaptured with TAA.
-- [ ] Perf: TAA pass + main pass change at most 0.30 ms on each backend (prototype 0.24 and 0.25).
-- [ ] Review: you fly the window with `--aa taa` and `--aa off`, and look at the still captures beside the supersampled frame.
+- [x] Depends on: 4.1. Branch `engine/p4.2-taa` from `engine/phase4` (`8cc341a`).
+- [x] Files: new `src/taa.rs` and `src/taa.wgsl`, `src/renderer.rs` (jitter, previous view-projection, the pass names: `timing.rs` needed no change, the list is in renderer.rs), `src/shader.wgsl` (texture mip bias), `src/exposure.rs` (meters the resolved image), `src/main.rs` (`--aa taa|off`, `--pan`, `--downsample`, `--pan-ages`, the P key), `src/capture.rs` (converged captures, pan sequences, pixel ages), `tools/imgcheck/` (`seq`), `tests/golden/`, `.claude/skills/verify-renderer/` (a `taa` check; the shadow check passes `--aa off`). Also `CLAUDE.md` and `docs/CHANGELOG.md`.
+- [x] Change: built as described, ported from the prototype without its switches, with these differences:
+  - **Pass order.** shadow, prepass, gtao, main, `taa`, exposure, tonemap. The resolve is an 8x8 compute pass that writes one of two `Rgba16Float` histories; the exposure meter, the tone mapping pass and `--capture-hdr` read the resolved image. With `--aa off` the pass is skipped and the frame is 4.1's.
+  - **History colour follows the exposure.** Auto exposure pre-exposes every frame, so the history is scaled by this frame's exposure over last frame's before it is clipped.
+  - **Disocclusion (new; the prototype only turned the camera).** On the sideways walk past the arcade columns (below), the first port scored 0.0354 against native's 0.0310: surfaces the columns uncovered inherited the column's colour through the clip box, and pixels 8 frames after they came into view still scored 0.0396 against native's 0.0261. Three changes, each measured on the walk:
+    - **Depth rejection.** The pass stores each pixel's distance from the camera plane (`R32Float`, two textures in turn). A pixel drops its history when all 3x3 last-frame pixels around its reprojected position were more than 5% nearer (`UNCOVERED_RATIO`); sky drops it where none of them was sky. 3x3, not the 2x2 a bilinear read touches: with the jitter an edge pixel sees the far side in one frame and the near side in the next, and with 2x2 it dropped its history there, which cut the golden still gain from 0.0031 to 0.0018 (below the limit). Alone: walk 0.0344.
+    - **Frame count.** The history's alpha counts the frames it holds (up to 255), and the new frame's share is at least `1 / (count + 1)`, so a pixel that just lost its history averages the next frames equally instead of starting from one noisy frame at 90%. With the rejection: 0.0340.
+    - **Motion blend.** The new frame's share grows by `MOTION_BLEND` 0.01 per pixel the history moved, up to `MAX_BLEND` 0.3: every resample of a moving history blurs it. Walk with 0, 0.005, 0.01, 0.02 and 0.03 per pixel: 0.0340, 0.0320, 0.0314, 0.0316, 0.0316; the cap at 0.2, 0.3 and 0.5 on a walk three times faster: 0.0320, 0.0305, 0.0316.
+  - **Captures:** with TAA, `--capture` settles the exposure, draws 31 frames at the pose and then the saved one. Two captures are byte-identical (PNG and HDR, golden pose, EV100 9.54). `--bench` times the frames as they come.
+  - **Pan sequences:** `--pan N,yaw,side` with `--capture seq.png` draws `N` frames from the `--camera` pose, turning by `yaw` degrees and moving `side` scene units to the right per frame (after converging at the start pose), and saves `seq_000.png` onward, tone mapped on the CPU from the HDR image; `--downsample D` box-filters each frame (5120x2880 with `--downsample 2` is the supersampled sequence); `--pan-ages` saves each pixel's age as `seq_<iii>.age.png` (from the native depth: 0 where all the last frame's pixels a bilinear read touches were 5% nearer). `imgcheck seq <reference> <test> <first> <last> [--ages <prefix>]` prints the mean error per frame against the reference, the flicker (each frame against the next) of both, and with ages the error in 16 age bins plus the rest.
+  - **`--aa off`:** release captures of 4.1 (`8cc341a`) and of this PR with `--aa off` are identical (`cmp`) on Vulkan and DX12 for Sponza at the golden pose (1280x720), the teapot (800x600), Sponza with `--probes off --exposure-mode manual`, with `--ao off`, and with `--probes-debug`. The mip bias is a uniform (`frame.mip_bias`, 0 with `--aa off`), and `textureSampleBias` with 0 draws the same frame as `textureSample`.
+  - **Window:** the P key turns TAA on and off and prints `Anti-aliasing: taa|off`, the title ends with ` | AA taa|off`, and the history resets on resize, on settling the exposure and when TAA is turned on. Not driven live: this PR's rules were offscreen only, so the operator's fly-through is the check.
+  - **GTAO noise stays fixed per pixel.** Rotating it per frame under TAA (with GTAO's blur) scored within noise, measured on the first port: reference scores 0.0003 or less apart at every pose, slow-pan error 0.0338 against 0.0346 and flicker 0.0362 against 0.0359. Rotating it and dropping the blur (0.09 ms cheaper) improved the reference means (EV15 0.0444 to 0.0436, auto-exposed 0.2162 to 0.2140) but made the slow pan's error 0.0426, worse than native's 0.0379. Kept as 4.1 built it.
+- [x] Result you see: still frames have smooth edges on columns, spears and chains, and the textures are a little sharper than before but softer than the supersampled frame (review crops). In motion the slow pans crawl less (flicker below native's); fast pans look as they do today. Thin objects in front of a moving background (the lamp chain and the plant on the walk) stay readable, a little softer than supersampled; without the rejection they smeared.
+- [x] Unit: met, except the reprojection tolerance. 185 renderer tests (176 before) and 29 `imgcheck` tests pass; `cargo clippy --all-targets` and `cargo fmt --check` are clean.
+  - The Halton points against the known fractions; the jitter matrix moves a projected point by the offset.
+  - Reprojection of random world points and sky directions between two cameras: worst 0.0023 pixels at 2560x1440, **above the planned 1e-3**: f32 rounding of the matrices and the depth, so the test allows 0.01 pixels. Inferred harmless: the GPU's bilinear weights have 8 fraction bits, a step of 0.004 pixels.
+  - The YCoCg round trip and the clip (a colour inside the box stays, one outside moves toward the centre onto the box).
+  - The blend of 8 jittered values of equal luminance converges to their mean.
+  - The shader against a CPU copy of the whole resolve on the GPU: 12 frames of random half-float images, a camera that moves and turns, an exposure change each frame, and a column in front of the wall on every second frame: relative error median 0.0007, p99 0.0032 (worst 0.0086, from the GPU's 8-bit bilinear weights); 1966 of 10560 pixels dropped their history, and the frame counts match.
+  - Pixel ages restart behind a column that moved away and for sky where a wall was; `--aa`, `--pan`, `--downsample` and `--pan-ages` parsing; `imgcheck seq` with and without ages.
+- [x] Live, still: met. `verify.ps1 taa`, mean FLIP against our own 2x2 supersampled frame at 2560x1440:
+
+  | Pose | EV100 | native | TAA | gain (limit) |
+  |---|---|---|---|---|
+  | golden | 9.52 | 0.0378 | 0.0348 | **0.0031** (0.002) |
+  | atrium | 9.56 | 0.0473 | 0.0431 | **0.0041** (0.002) |
+  | plants | 9.21 | 0.0403 | 0.0374 | **0.0030** (0.001) |
+
+  Vulkan run `20261228-112949-taa-vulkan`. DX12 (`20261228-114147-taa-dx12`): native 0.0373, 0.0465, 0.0395 and TAA 0.0352, 0.0438, 0.0377, gains **0.0021, 0.0027 and 0.0019**: passes, with little margin at the golden pose. DX12's native frames score 0.0006 to 0.0008 closer to its own supersampled frame than Vulkan's, and its TAA frames 0.0003 to 0.0007 farther; not investigated (prototype: 0.0031, 0.0036, 0.0012).
+- [x] Live, motion: met for the planned moves; a faster sideways move (extra) misses. 2560x1440, frames 8 to the last scored, each against the supersampled frame of the same camera (error) and the frame before (flicker); fixed EV100 per path:
+
+  | Path | native error | TAA error | native flicker | TAA flicker | supersampled flicker |
+  |---|---|---|---|---|---|
+  | golden, slow pan (0.01 degrees per frame, 24 frames) | 0.0379 | **0.0346** | 0.0414 | **0.0359** | 0.0394 |
+  | golden, fast pan (0.1 degrees) | 0.0378 | 0.0342 | 0.1662 | 0.1634 | 0.1664 |
+  | plants, slow pan | 0.0404 | 0.0367 | 0.0472 | 0.0418 | 0.0451 |
+  | plants, fast pan | 0.0408 | 0.0362 | 0.1957 | 0.1925 | 0.1953 |
+  | sideways walk past the left arcade (`--camera 0.6,-0.45,0.1,0,0`, 0.002 units per frame, 32 frames, EV100 8.82) | 0.0310 | **0.0316** | 0.2247 | 0.2213 | 0.2241 |
+  | sideways run (0.006 units per frame, extra) | 0.0277 | 0.0305 | 0.2681 | 0.2664 | 0.2683 |
+
+  - Error: TAA is better than native on every pan and 0.0005 worse on the walk (limit 0.001). The run misses by 0.0028: at about 5 pixels per frame the history is resampled too often to stay sharp, and the motion blend's cap of 0.3 keeps 70% of it. Not a planned check; a velocity-aware or sharper history filter would be its own change.
+  - Slow-pan flicker: 13% below native at the golden pose and 11% at plants, and 91% and 93% of the supersampled sequence's (limit 85%): edges stop crawling without smearing real motion.
+  - **Disocclusion, measured.** The native run's pixel ages split the walk's error by how long ago each pixel's surface came into view:
+
+    | Frames since uncovered | 0 | 1 | 2 | 4 | 8 | 12 | 15 | 16+ |
+    |---|---|---|---|---|---|---|---|---|
+    | native | 0.0391 | 0.0237 | 0.0228 | 0.0225 | 0.0261 | 0.0224 | 0.0223 | 0.0318 |
+    | TAA | 0.0550 | 0.0325 | 0.0291 | 0.0275 | 0.0292 | 0.0245 | 0.0235 | 0.0318 |
+    | first port, no rejection | 0.0851 | | | | 0.0396 | | | 0.0346 |
+
+    A just-uncovered pixel has one jittered frame and no neighbours' agreement, so it is noisier than native for a frame or two (0.0550 against 0.0391), then settles toward native's. **Limit, set from this data:** pooled over 8 to 15 frames after the surface came into view, TAA may score at most 0.004 above native (measured 0.0256 against 0.0233, a gap of 0.0023; the first port's gap was 0.013). `verify.ps1 taa` checks it (`-MaxSettleGap`).
+  - **Ghosting behind thin objects, inspected** (strips in the review folder): the hanging lamp's chain in front of the plant and the wall keeps its links readable, a little softer than in the supersampled sequence; without the rejection its links doubled and smeared. Plant leaves stay sharp; the uncovered wall beside the right column shows no trail.
+
+  - `verify.ps1 taa` runs the golden slow pan and the walk. DX12: slow pan error 0.0373 to 0.0349, flicker 0.0420 to 0.0360 (supersampled 0.0395, 91%); walk 0.0308 to 0.0316 (**+0.0008**, limit 0.001, little margin); settled 0.0256 against 0.0226 (gap 0.0030, limit 0.004). The fast pans, the plants pans and the run were measured with the scripts in the review folder, on Vulkan.
+- [x] Live, reference: met. `verify.ps1 reference` with the same cached reference, 4.1's scores (`20261228-082547` and `20261228-083253`) passed as `-BaseScores` (no pose fails). Captures converge over 32 frames. Mean FLIP, EV15 and auto-exposed:
+
+  | Pose | Vulkan 4.1 | Vulkan 4.2 | DX12 4.1 | DX12 4.2 |
+  |---|---|---|---|---|
+  | golden | 0.0502; 0.2466 | 0.0479; 0.2454 | 0.0503; 0.2463 | 0.0480; 0.2456 |
+  | default | 0.0121; 0.0130 | 0.0115; 0.0123 | 0.0120; 0.0128 | 0.0113; 0.0121 |
+  | arcade | 0.0038; 0.2797 | 0.0037; 0.2790 | 0.0038; 0.2795 | 0.0037; 0.2790 |
+  | floor | 0.0709; 0.1936 | 0.0703; 0.1918 | 0.0708; 0.1929 | 0.0702; 0.1911 |
+  | atrium | 0.0735; 0.2796 | 0.0701; 0.2789 | 0.0756; 0.2794 | 0.0702; 0.2792 |
+  | plants | 0.0664; 0.2911 | 0.0631; 0.2903 | 0.0674; 0.2904 | 0.0632; 0.2908 |
+  | **mean of six** | **0.0462; 0.2173** | **0.0444; 0.2163** | **0.0466; 0.2169** | **0.0444; 0.2163** |
+
+  - Every pose gets better or stays the same in both exposures, on both backends (prototype: 0.002 better). The mean of six improves by 0.0018 and 0.0010 on Vulkan, 0.0022 and 0.0006 on DX12.
+  - Our own auto exposure (`own`): mean of six 0.2254 to 0.2243 on both backends; plants 0.2788 to 0.2804 on Vulkan (+0.0016) and 0.2793 to 0.2810 on DX12, the only pose that got worse, well inside 0.015. The metered EV100 at the golden pose is 9.56 at 640x360.
+- [x] Live, furnace and shadow: met. `verify.ps1 furnace` with TAA on (as the default) reads 1.0000 for every dielectric and 0.9999 to 1.0000 for the metals on Vulkan and DX12 (worst 0.0001), so it keeps TAA on. `verify.ps1 shadow` (now with `--aa off`: TAA's jitter and mip bias moved its means by up to 0.2%, to 0.3671 and 0.999): 0.3679 and 1.0000 on Vulkan, 0.3678 and 0.9998 on DX12, as before.
+- [x] Live, goldens: met. Both recaptured with the release exe on Vulkan (Sponza EV100 9.54, teapot 14.55). A second capture of each is byte-identical. Against the 4.1 goldens: Sponza mean FLIP 0.0436, teapot 0.0047 (the anti-aliased edges, the sharper textures and 0.01 EV of exposure). DX12 against the new goldens: Sponza 0.0081, teapot 0.0015 (4.1: 0.0152 and 7e-5; the jitter makes edges differ slightly between backends). `--aa off` gives the 4.1 goldens back byte for byte (see Change).
+- [x] Perf: met. Release, golden pose, 2560x1440, `--bench 600` with the heater, 4.1's exe, the first build (nine `textureLoad`s for the 3x3 distance test) and this PR alternated, 5 runs each per backend, medians of the run medians in ms (range in brackets):
+
+  | Backend | Build | frame | main | taa | taa + main change (limit 0.30) |
+  |---|---|---|---|---|---|
+  | Vulkan | 4.1 | 1.3384 (1.3087 to 1.3435) | 0.7332 | | |
+  | Vulkan | first build | 1.6701 (1.6471 to 1.6855) | 0.7834 | 0.2749 (0.2697 to 0.2765) | 0.325 |
+  | Vulkan | this PR | 1.6169 (1.5872 to 1.6333) | 0.7875 | 0.2136 (0.2105 to 0.2149) | **0.268** |
+  | DX12 | 4.1 | 1.3353 (1.3169 to 1.3414) | 0.7506 | | |
+  | DX12 | first build | 1.6640 (1.6425 to 1.6753) | 0.8120 | 0.2662 (0.2621 to 0.2673) | 0.328 |
+  | DX12 | this PR | 1.6159 (1.5969 to 1.6210) | 0.8141 | 0.2130 (0.2109 to 0.2140) | **0.277** |
+
+  - The TAA pass plus the main pass's growth is **0.268 ms on Vulkan and 0.277 ms on DX12** (prototype 0.24 and 0.25); paired run by run 0.265 to 0.278 and 0.275 to 0.277. The main pass grows by 0.054 and 0.064 ms, from the mip bias of -1 (sharper texture mips) and the depth buffer it now stores for TAA (not measured apart). The whole frame is 1.62 ms on both backends, 65% of the phase budget of 2.5 ms.
+  - **The 3x3 distance test reads with four `textureGather`s.** The first build read the nine last-frame distances with nine `textureLoad`s, and a probe build without the test ran the pass in 0.183 ms on Vulkan (one run), so the loads cost about 0.086 ms. Each gather at a corner of the centre pixel reads the 2x2 pixels around that corner (a nearest sampler clamped to the edge, binding 8), so four gathers read the same 3x3 and the maximum is the same; the pass is 0.061 ms (Vulkan) and 0.053 ms (DX12) cheaper. The frames are the same byte for byte: TAA captures of the first build and this PR at the golden, atrium, plants and arcade poses (1280x720) and the teapot, and every frame of five `--pan` sequences at 1280x720 (the walk, a walk five times faster, the slow and a fast golden pan, a plants pan with a sideways move), on Vulkan and DX12. A build without the test changes those pan frames (FLIP 0.004), so the sequences do exercise it. So the still, motion, reference, furnace, shadow and golden results above stand as measured on the first build.
+- [ ] Review: you fly the window with `--aa taa` and `--aa off` (P switches), and look at the still captures beside the supersampled frame. Images: `scratchpad/p42/review/` (`index.txt` lists them).
 
 ## 4.3 `bloom`: an energy-conserving lens glow
 
