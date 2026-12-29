@@ -9,9 +9,9 @@
 //! all the motion), reads that frame's result there with a Catmull-Rom filter, clips
 //! it to the YCoCg mean plus or minus one standard deviation of this frame's 3x3
 //! neighbourhood, and blends `BLEND` of this frame in, weighted by luminance. The
-//! result goes into one of two history textures, which swap every frame; the exposure
-//! meter and the tone mapping pass read it. The textures sample with a mip bias of
-//! `MIP_BIAS`, which the jitter makes safe.
+//! result goes into one of two history textures, which swap every frame; the bloom pass
+//! reads it (with `--bloom 0`, the exposure meter and the tone mapping pass). The
+//! textures sample with a mip bias of `MIP_BIAS`, which the jitter makes safe.
 
 use crate::camera::Camera;
 use crate::math::{Mat4, Vec3};

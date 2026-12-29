@@ -1,3 +1,4 @@
+mod bloom;
 mod brdf;
 mod camera;
 mod capture;
@@ -40,7 +41,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] [--pan N,yaw,side [--downsample D] [--pan-ages]] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug] [--ao on|off] [--aa taa|off]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] [--pan N,yaw,side [--downsample D] [--pan-ages]] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug] [--ao on|off] [--aa taa|off] [--bloom K]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -72,8 +73,8 @@ struct Args {
     sky: SkyArgs,
     /// The probe volume. Works with the window, `--capture` and `--bench`.
     probes: ProbeArgs,
-    /// `--ao on|off` and `--aa taa|off`. Work with the window, `--capture` and
-    /// `--bench`.
+    /// `--ao on|off`, `--aa taa|off` and `--bloom K`. Work with the window, `--capture`
+    /// and `--bench`.
     effects: Effects,
 }
 
@@ -196,7 +197,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     // Whether any probe flag was given, which `--reference` does not take.
     let mut probe_flags = false;
     let mut effects = Effects::default();
-    // Whether `--ao` or `--aa` was given, which `--reference` does not take either.
+    // Whether `--ao`, `--aa` or `--bloom` was given, which `--reference` does not take
+    // either.
     let mut effect_flags = false;
     let mut pan: Option<Pan> = None;
     let mut downsample: Option<u32> = None;
@@ -259,6 +261,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 effects.taa = parse_aa(value()?)?;
                 effect_flags = true;
             }
+            "--bloom" => {
+                effects.bloom = parse_bloom(value()?)?;
+                effect_flags = true;
+            }
             "--pan" => pan = Some(parse_pan(value()?)?),
             "--downsample" => downsample = Some(parse_downsample(value()?)?),
             _ => return Err(format!("unknown argument '{flag}'")),
@@ -275,7 +281,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         );
     }
     if effect_flags && reference.is_some() {
-        return Err("--ao and --aa don't work with --reference".to_string());
+        return Err("--ao, --aa and --bloom don't work with --reference".to_string());
     }
     if let Some(pan) = &mut pan {
         if png.is_none() || hdr.is_some() {
@@ -551,6 +557,16 @@ fn parse_aa(text: &str) -> Result<bool, String> {
     }
 }
 
+/// Reads `--bloom K`: how much of the blurred frame is mixed in, from 0 (off) to 1.
+fn parse_bloom(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(k) if (0.0..=bloom::MAX_INTENSITY).contains(&k) => Ok(k),
+        _ => Err(format!(
+            "bad --bloom '{text}', expected 0 (off) to 1 like 0.04"
+        )),
+    }
+}
+
 /// The longest `--pan`: 10 s at 60 FPS.
 const MAX_PAN_FRAMES: u32 = 600;
 
@@ -778,7 +794,7 @@ struct App {
     /// The baked probes and their flags, uploaded when the window opens.
     probes: AppProbes,
     /// The effects drawn. The O key turns ambient occlusion on and off, the P key
-    /// TAA.
+    /// TAA, and the B key steps through bloom amounts.
     effects: Effects,
 }
 
@@ -896,6 +912,12 @@ impl ApplicationHandler for App {
                         self.effects.taa = !self.effects.taa;
                         let state = if self.effects.taa { "taa" } else { "off" };
                         println!("Anti-aliasing: {state}");
+                        renderer.set_effects(self.effects);
+                    }
+                    // B steps bloom through `bloom::STEPS`, to pick the amount by eye.
+                    if key == KeyCode::KeyB && pressed && !event.repeat {
+                        self.effects.bloom = bloom::next_step(self.effects.bloom);
+                        println!("Bloom: {}", renderer::bloom_name(self.effects.bloom));
                         renderer.set_effects(self.effects);
                     }
                     if self.controls.set_key(key, pressed) && !pressed {
@@ -1536,6 +1558,25 @@ mod tests {
             &["--aa", "on"],
             &["--aa", "--capture", "a.png"],
             &["--reference", "r.png", "--aa", "taa"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn bloom_takes_0_to_1_and_not_for_the_reference() {
+        let bloom = |args: &[&str]| parse_all(args).map(|a| a.effects.bloom);
+        assert_eq!(bloom(&[]), Ok(0.04));
+        assert_eq!(bloom(&["--bloom", "0"]), Ok(0.0));
+        assert_eq!(bloom(&["--capture", "a.png", "--bloom", "0.08"]), Ok(0.08));
+        assert_eq!(bloom(&["--bloom", "1", "--bench", "10"]), Ok(1.0));
+        for args in [
+            &["--bloom"][..],
+            &["--bloom", "-0.1"],
+            &["--bloom", "1.5"],
+            &["--bloom", "NaN"],
+            &["--bloom", "--capture", "a.png"],
+            &["--reference", "r.png", "--bloom", "0"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

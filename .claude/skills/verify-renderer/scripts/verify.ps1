@@ -891,8 +891,9 @@ switch ($Command) {
         # exposure is metered by default, so the captures fix it at EV100 15 (--exposure-mode manual).
         # Since 4.1 ambient occlusion also darkens the sky light in corners, so it is off too.
         # Since 4.2 TAA's jitter and texture mip bias move the means by up to 0.2% (0.3671 and 0.999
-        # with TAA), so it is off too.
-        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual', '--ao', 'off', '--aa', 'off')
+        # with TAA), so it is off too. Since 4.3 bloom moves 0.4% of the sunlit patch's light into
+        # the shade around it (0.3677 and 0.9961 with bloom), so it is off too.
+        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual', '--ao', 'off', '--aa', 'off', '--bloom', '0')
         # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
         $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
         $arcade = $after.arcade_floor / $before.arcade_floor
@@ -1035,8 +1036,9 @@ switch ($Command) {
         if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
         $scene = Join-Path $Repo 'assets/external/sponza/Sponza.gltf'
         $size = '2560x1440'; $bigSize = '5120x2880'
+        # Since 4.3 every image is drawn with --bloom 0, so the check measures TAA alone.
         function Invoke-Renderer([string]$Tag, [string[]]$More) {
-            $exeArgs = @('--scene', "`"$scene`"") + $More
+            $exeArgs = @('--scene', "`"$scene`"", '--bloom', '0') + $More
             $stdout = Join-Path $runDir "$Tag-stdout.txt"
             $p = Start-Process -FilePath $releaseExe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
                 -RedirectStandardOutput $stdout -RedirectStandardError (Join-Path $runDir "$Tag-stderr.txt")

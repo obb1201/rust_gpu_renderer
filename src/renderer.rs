@@ -36,9 +36,12 @@
 //!    of earlier frames, found again from depth and last frame's camera, and writes
 //!    the result into one of two history textures. With `--aa off` it is empty, and
 //!    the next passes read the HDR texture itself.
-//! 4. The exposure pass (`exposure.rs`), a compute pass, meters that image for auto
+//! 4. The bloom pass (`bloom.rs`), a compute pass, mixes a blurred copy of that image
+//!    into it, written into a texture of its own. With `--bloom 0` it is empty, and
+//!    the next passes read the image before it.
+//! 5. The exposure pass (`exposure.rs`), a compute pass, meters that image for auto
 //!    exposure; the CPU reads its histogram back a frame or two later.
-//! 5. The tone mapping pass (`tonemap.wgsl`) reads that image, applies the
+//! 6. The tone mapping pass (`tonemap.wgsl`) reads that image, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
 //!
@@ -57,6 +60,7 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::window::{CursorGrabMode, Window};
 
+use crate::bloom::{self, Bloom};
 use crate::brdf::{self, Sun};
 use crate::camera::Camera;
 use crate::environment::{self, Environment, Sh9, SkyPass};
@@ -96,18 +100,19 @@ pub(crate) const FAR: f32 = 100.0;
 
 // The names of the passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes. With `--ao off` the
-// GTAO pass is empty, and with `--aa off` the TAA pass, so every frame times the
-// same passes.
+// GTAO pass is empty, with `--aa off` the TAA pass and with `--bloom 0` the bloom
+// pass, so every frame times the same passes.
 const PASS_NAMES: &[&str] = &[
-    "shadow", "prepass", "gtao", "main", "taa", "exposure", "tonemap",
+    "shadow", "prepass", "gtao", "main", "taa", "bloom", "exposure", "tonemap",
 ];
 const SHADOW_PASS: usize = 0;
 const PREPASS_PASS: usize = 1;
 const GTAO_PASS: usize = 2;
 const MAIN_PASS: usize = 3;
 const TAA_PASS: usize = 4;
-const EXPOSURE_PASS: usize = 5;
-const TONEMAP_PASS: usize = 6;
+const BLOOM_PASS: usize = 5;
+const EXPOSURE_PASS: usize = 6;
+const TONEMAP_PASS: usize = 7;
 
 /// The frame's effects that can be turned off, each with its flag.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,6 +121,8 @@ pub struct Effects {
     pub ao: bool,
     /// `--aa taa|off`: temporal anti-aliasing (taa.rs).
     pub taa: bool,
+    /// `--bloom K`: how much of the blurred frame is mixed in (bloom.rs); 0 is off.
+    pub bloom: f32,
 }
 
 impl Default for Effects {
@@ -123,6 +130,7 @@ impl Default for Effects {
         Effects {
             ao: true,
             taa: true,
+            bloom: bloom::DEFAULT_INTENSITY,
         }
     }
 }
@@ -375,7 +383,7 @@ pub struct Renderer {
     // image it may read (`Source`), and the settings buffer.
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_layout: wgpu::BindGroupLayout,
-    tonemap_bind_groups: [wgpu::BindGroup; 3],
+    tonemap_bind_groups: [wgpu::BindGroup; 4],
     tone_buffer: wgpu::Buffer,
     // The settings last written to `tone_buffer`, and the exposure mode.
     tone: Tone,
@@ -397,6 +405,8 @@ pub struct Renderer {
     gtao: Gtao,
     // Temporal anti-aliasing after the main pass, and its history.
     taa: Taa,
+    // Bloom after TAA, into its own texture.
+    bloom: Bloom,
     // The effects drawn, set with `set_effects`.
     effects: Effects,
 }
@@ -809,7 +819,8 @@ impl Renderer {
             ],
         });
         let taa = Taa::new(&device, &hdr_view, &depth_view, (width, height));
-        let images = scene_images(&hdr_view, &taa);
+        let bloom = Bloom::new(&device, &frames(&hdr_view, &taa), (width, height));
+        let images = scene_images(&hdr_view, &taa, &bloom);
         let tonemap_bind_groups = images
             .map(|image| create_tonemap_bind_group(&device, &tonemap_layout, image, &tone_buffer));
         let meter = ExposureMeter::new(&device, &images);
@@ -862,15 +873,18 @@ impl Renderer {
             probes_debug: probes.debug,
             gtao,
             taa,
+            bloom,
             effects: Effects::default(),
         })
     }
 
     /// The last frame before tone mapping (`Rgba16Float`, pre-exposed linear light),
     /// which `--capture-hdr` reads back: the main pass's HDR texture, or with TAA the
-    /// history the resolve wrote.
+    /// history the resolve wrote, or with bloom the bloom pass's output.
     pub fn hdr_texture(&self) -> &wgpu::Texture {
-        if self.effects.taa {
+        if self.effects.bloom > 0.0 {
+            self.bloom.output_texture()
+        } else if self.effects.taa {
             self.taa.current_texture()
         } else {
             self.hdr_view.texture()
@@ -884,6 +898,15 @@ impl Renderer {
 
     /// Which of `scene_images` the exposure meter and the tone mapping pass read.
     fn source(&self) -> usize {
+        if self.effects.bloom > 0.0 {
+            3
+        } else {
+            self.frame_source()
+        }
+    }
+
+    /// Which of `frames` the bloom pass reads.
+    fn frame_source(&self) -> usize {
         if self.effects.taa {
             1 + self.taa.current()
         } else {
@@ -1018,7 +1041,12 @@ impl Renderer {
             &self.depth_view,
             (width, height),
         );
-        let images = scene_images(&self.hdr_view, &self.taa);
+        self.bloom.resize(
+            &self.device,
+            &frames(&self.hdr_view, &self.taa),
+            (width, height),
+        );
+        let images = scene_images(&self.hdr_view, &self.taa, &self.bloom);
         self.tonemap_bind_groups = images.map(|image| {
             create_tonemap_bind_group(&self.device, &self.tonemap_layout, image, &self.tone_buffer)
         });
@@ -1237,10 +1265,28 @@ impl Renderer {
                 timestamp_writes: taa_writes,
             });
         }
+
+        // Bloom mixes a blurred copy into the frame. With `--bloom 0` the pass is empty.
+        let bloom_writes = timer.and_then(|t| t.compute_pass_writes(BLOOM_PASS));
+        if self.effects.bloom > 0.0 {
+            self.bloom.encode(
+                &self.queue,
+                &mut encoder,
+                self.frame_source(),
+                self.effects.bloom,
+                bloom_writes,
+            );
+        } else {
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("bloom pass"),
+                timestamp_writes: bloom_writes,
+            });
+        }
         let source = self.source();
 
-        // The exposure pass meters the frame (the TAA result, with TAA). With a manual
-        // EV100 it stays empty, so every frame still times the same passes.
+        // The exposure pass meters the frame (the TAA result with TAA, the bloom output
+        // with bloom). With a manual EV100 it stays empty, so every frame still times
+        // the same passes.
         let exposure_writes = self
             .timer
             .as_ref()
@@ -1592,7 +1638,7 @@ impl WindowRenderer {
                 Ev100::Manual(_) => "manual",
             };
             title.push_str(&format!(
-                " | EV100 {:.1} {mode} | {} | AO {} | AA {}",
+                " | EV100 {:.1} {mode} | {} | AO {} | AA {} | Bloom {}",
                 self.renderer.ev100(),
                 self.renderer.tone().curve.name(),
                 if self.renderer.effects().ao {
@@ -1605,6 +1651,7 @@ impl WindowRenderer {
                 } else {
                     "off"
                 },
+                bloom_name(self.renderer.effects().bloom),
             ));
             self.window.set_title(&title);
             self.frame_count = 0;
@@ -1612,6 +1659,15 @@ impl WindowRenderer {
             self.gpu_ms_sum = 0.0;
             self.gpu_ms_count = 0;
         }
+    }
+}
+
+/// `K` as the title and the B key show it: the number, or "off" for 0.
+pub fn bloom_name(k: f32) -> String {
+    if k > 0.0 {
+        k.to_string()
+    } else {
+        "off".to_string()
     }
 }
 
@@ -1678,11 +1734,22 @@ fn create_hdr_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Text
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// The images the exposure meter and the tone mapping pass may read, by `source`:
-/// the main pass's HDR texture (without TAA), then the two TAA histories.
-fn scene_images<'a>(hdr: &'a wgpu::TextureView, taa: &'a Taa) -> [&'a wgpu::TextureView; 3] {
+/// The images the bloom pass may read, by `frame_source`: the main pass's HDR texture
+/// (without TAA), then the two TAA histories.
+fn frames<'a>(hdr: &'a wgpu::TextureView, taa: &'a Taa) -> [&'a wgpu::TextureView; 3] {
     let [first, second] = taa.history_views();
     [hdr, first, second]
+}
+
+/// The images the exposure meter and the tone mapping pass may read, by `source`:
+/// `frames`, then the bloom pass's output.
+fn scene_images<'a>(
+    hdr: &'a wgpu::TextureView,
+    taa: &'a Taa,
+    bloom: &'a Bloom,
+) -> [&'a wgpu::TextureView; 4] {
+    let [hdr, first, second] = frames(hdr, taa);
+    [hdr, first, second, bloom.output_view()]
 }
 
 /// Fills the tone mapping layout: the HDR texture (binding 0) and the settings

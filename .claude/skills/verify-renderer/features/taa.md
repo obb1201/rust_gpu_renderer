@@ -34,3 +34,4 @@ Preconditions: Sponza and the default sky (`scripts/fetch-assets.ps1`). No windo
 - Pixels a column has just uncovered have no history; they start from the single jittered frame and take the next frames at equal shares (the frame count is in the history's alpha). They are noisier than native for a few frames (age 0 scores 0.055 against native's 0.039 on the walk); the settle check is from 8 frames on.
 - A faster sideways move (0.006 units per frame, `side_run` in the PR's measurements) scores worse than native: resampling the history every frame blurs it. The motion blend (0.01 more per pixel moved, up to 0.3) limits that but does not remove it.
 - `verify.ps1 shadow` runs the exe under test with `--aa off` too: the jitter and the mip bias move its means by up to 0.2%.
+- Since PR 4.3 every image of the check is drawn with `--bloom 0`, which gives 4.2's frames byte for byte, so it measures TAA alone.
