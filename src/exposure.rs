@@ -139,7 +139,8 @@ enum Readback {
 /// never waits for the GPU.
 pub struct ExposureMeter {
     pipeline: wgpu::ComputePipeline,
-    bind_group: wgpu::BindGroup,
+    /// One per image it may meter (`new`'s `sources`).
+    bind_groups: Vec<wgpu::BindGroup>,
     params: wgpu::Buffer,
     histogram: wgpu::Buffer,
     readback_buffer: wgpu::Buffer,
@@ -150,8 +151,9 @@ pub struct ExposureMeter {
 }
 
 impl ExposureMeter {
-    /// Builds the meter for the HDR texture `hdr` (`Rgba16Float`, `TEXTURE_BINDING`).
-    pub fn new(device: &wgpu::Device, hdr: &wgpu::TextureView) -> ExposureMeter {
+    /// Builds the meter for the HDR textures `sources` (`Rgba16Float`,
+    /// `TEXTURE_BINDING`); each frame meters one of them.
+    pub fn new(device: &wgpu::Device, sources: &[&wgpu::TextureView]) -> ExposureMeter {
         let module = device.create_shader_module(wgpu::include_wgsl!("exposure.wgsl"));
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("exposure meter"),
@@ -182,10 +184,13 @@ impl ExposureMeter {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = Self::bind_group(device, &pipeline, hdr, &params, &histogram);
+        let bind_groups = sources
+            .iter()
+            .map(|hdr| Self::bind_group(device, &pipeline, hdr, &params, &histogram))
+            .collect();
         ExposureMeter {
             pipeline,
-            bind_group,
+            bind_groups,
             params,
             histogram,
             readback_buffer,
@@ -221,14 +226,16 @@ impl ExposureMeter {
         })
     }
 
-    /// Points the meter at a new HDR texture (after a resize).
-    pub fn set_hdr(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView) {
-        self.bind_group =
-            Self::bind_group(device, &self.pipeline, hdr, &self.params, &self.histogram);
+    /// Points the meter at new HDR textures (after a resize).
+    pub fn set_sources(&mut self, device: &wgpu::Device, sources: &[&wgpu::TextureView]) {
+        self.bind_groups = sources
+            .iter()
+            .map(|hdr| Self::bind_group(device, &self.pipeline, hdr, &self.params, &self.histogram))
+            .collect();
     }
 
-    /// Records the metering of a frame of `width` x `height` pixels pre-exposed with
-    /// `ev100` into `pass`, and, when the readback buffer is free, the copy of the
+    /// Records the metering of `sources[source]`, a frame of `width` x `height` pixels
+    /// pre-exposed with `ev100`, into `pass`, and, when the readback buffer is free, the copy of the
     /// histogram into it. The params are written with `queue.write_buffer`, which
     /// lands before the frame's commands run.
     pub fn encode(
@@ -237,6 +244,7 @@ impl ExposureMeter {
         encoder: &mut wgpu::CommandEncoder,
         (width, height): (u32, u32),
         ev100: f32,
+        source: usize,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites>,
     ) {
         queue.write_buffer(
@@ -251,7 +259,7 @@ impl ExposureMeter {
                 timestamp_writes,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_bind_group(0, &self.bind_groups[source], &[]);
             let groups = |size: u32| size.div_ceil(STRIDE).div_ceil(WORKGROUP_SIZE);
             pass.dispatch_workgroups(groups(width), groups(height), 1);
         }
@@ -438,9 +446,9 @@ mod tests {
             texture.size(),
         );
         let view = texture.create_view(&Default::default());
-        let mut meter = ExposureMeter::new(&device, &view);
+        let mut meter = ExposureMeter::new(&device, &[&view]);
         let mut encoder = device.create_command_encoder(&Default::default());
-        meter.encode(&queue, &mut encoder, (width, height), ev100, None);
+        meter.encode(&queue, &mut encoder, (width, height), ev100, 0, None);
         queue.submit([encoder.finish()]);
         meter.after_submit();
         device.poll(wgpu::PollType::wait_indefinitely()).ok()?;

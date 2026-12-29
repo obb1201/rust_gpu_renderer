@@ -46,10 +46,14 @@
   # at EV100 15 and auto-exposed). -Render renders and caches the reference first (about 30 minutes).
   pwsh -File verify.ps1 reference -Render
   pwsh -File verify.ps1 reference -Backend dx12 -BaseScores target/verify/<run>/scores.json
+
+  # No window: the TAA checks. Still and in motion, TAA and native (--aa off) are scored against
+  # our own frame supersampled 2x2, at 2560x1440 (release build, several minutes).
+  pwsh -File verify.ps1 taa -Backend vulkan
 #>
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace', 'shadow', 'reference')]
+    [ValidateSet('build', 'launch', 'doctor', 'title', 'screenshot', 'resize', 'minimize', 'restore', 'close', 'cleanup', 'capture', 'compare', 'bench', 'key', 'drag', 'imports', 'furnace', 'shadow', 'reference', 'taa')]
     [string]$Command,
     [string]$Run,
     [ValidateSet('default', 'vulkan', 'dx12', 'gl')]
@@ -105,7 +109,17 @@ param(
     [switch]$Render,
     [int]$Spp = 1024,
     [string]$BaseScores,
-    [double]$MaxWorse = 0.015
+    [double]$MaxWorse = 0.015,
+    # taa: still, TAA must beat native's mean FLIP against the 2x2 supersampled frame by
+    # -MinStillGain (plants: -MinPlantsGain); in motion, its error may be at most -MaxMotionWorse
+    # above native's; on the slow pan its flicker must stay at least -MinFlickerShare of the
+    # supersampled sequence's; on the walk, pixels uncovered 8 to 15 frames ago may score at most
+    # -MaxSettleGap above native's.
+    [double]$MinStillGain = 0.002,
+    [double]$MinPlantsGain = 0.001,
+    [double]$MaxMotionWorse = 0.001,
+    [double]$MinFlickerShare = 0.85,
+    [double]$MaxSettleGap = 0.004
 )
 
 $ErrorActionPreference = 'Stop'
@@ -876,7 +890,9 @@ switch ($Command) {
         # its 2.6 light), so the shadow map is measured with --probes off, the 2.7 frame. Since 3.3 the
         # exposure is metered by default, so the captures fix it at EV100 15 (--exposure-mode manual).
         # Since 4.1 ambient occlusion also darkens the sky light in corners, so it is off too.
-        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual', '--ao', 'off')
+        # Since 4.2 TAA's jitter and texture mip bias move the means by up to 0.2% (0.3671 and 0.999
+        # with TAA), so it is off too.
+        $after = Measure-Shadow $Exe 'after' @('--probes', 'off', '--exposure-mode', 'manual', '--ao', 'off', '--aa', 'off')
         # The 2.6 parent (7b48b15), release, Vulkan. DX12 measured the same to 3 digits.
         $before = if ($BaseExe) { Measure-Shadow ([IO.Path]::GetFullPath($BaseExe, $PWD.Path)) 'before' } else { @{ arcade_floor = 0.12796; floor_patch = 0.12161 } }
         $arcade = $after.arcade_floor / $before.arcade_floor
@@ -1000,6 +1016,134 @@ switch ($Command) {
         if ($worse.Count -gt 0) { exit 1 }
     }
 
+    'taa' {
+        # The TAA checks (docs/phase-4-plan.md, 4.2). The path-traced reference can't judge
+        # anti-aliasing, so TAA is scored against our own frame supersampled 2x2 (drawn at twice
+        # the size with --aa off, averaged in HDR, then tone mapped), at 2560x1440. Still: golden,
+        # atrium and plants, native (--aa off) and TAA (32 frames at the pose). Motion: --pan
+        # sequences, each frame scored against the supersampled frame of the same camera (error)
+        # and against the frame before it (flicker). Every image of a pose uses the EV100 our auto
+        # exposure meters there with --aa off, and goes through imgcheck's CPU AgX. Release build:
+        # the 5120x2880 sequences are slow in debug.
+        Push-Location $Repo
+        try { cargo build --release 2>&1 | Out-Host; if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" } } finally { Pop-Location }
+        $releaseExe = Join-Path $Repo 'target/release/rust_gpu_renderer.exe'
+        $imgcheck = Join-Path $Repo 'target/release/imgcheck.exe'
+        $id = "$(Get-Date -Format 'yyyyMMdd-HHmmss')-taa-$Backend-$(Get-Random -Maximum 9999)"
+        $runDir = Join-Path $Repo "target/verify/$id"
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        if ($Backend -eq 'default') { Remove-Item Env:WGPU_BACKEND -ErrorAction SilentlyContinue } else { $env:WGPU_BACKEND = $Backend }
+        $scene = Join-Path $Repo 'assets/external/sponza/Sponza.gltf'
+        $size = '2560x1440'; $bigSize = '5120x2880'
+        function Invoke-Renderer([string]$Tag, [string[]]$More) {
+            $exeArgs = @('--scene', "`"$scene`"") + $More
+            $stdout = Join-Path $runDir "$Tag-stdout.txt"
+            $p = Start-Process -FilePath $releaseExe -ArgumentList $exeArgs -WorkingDirectory $Repo -Wait -PassThru -NoNewWindow `
+                -RedirectStandardOutput $stdout -RedirectStandardError (Join-Path $runDir "$Tag-stderr.txt")
+            if ($p.ExitCode -ne 0) { throw "$Tag failed ($($p.ExitCode))" }
+            Get-Content $stdout -Raw
+        }
+        function Invoke-ImgCheck([string[]]$Items) {
+            $line = & $imgcheck @Items
+            if ($LASTEXITCODE -ne 0) { throw "imgcheck $($Items[0]) failed ($LASTEXITCODE)" }
+            $line
+        }
+        # The EV100 our auto exposure meters at a pose, as text for --ev100.
+        function Get-Ev100([string]$Tag, [string]$PoseCamera) {
+            $text = Invoke-Renderer "$Tag-meter" @('--capture', "`"$(Join-Path $runDir "$Tag-meter.png")`"", '--size', $size, '--camera', $PoseCamera, '--aa', 'off')
+            if ($text -notmatch 'Auto exposure: EV100 (-?[0-9.]+)') { throw "$Tag printed no 'Auto exposure' line" }
+            $Matches[1]
+        }
+        $fails = @()
+        $result = [ordered]@{ still = [ordered]@{}; motion = [ordered]@{} }
+
+        # Still: TAA must beat native by $MinStillGain (plants $MinPlantsGain: its leaves already
+        # come out close to the supersampled frame).
+        $stills = [ordered]@{ golden = '1,-0.35,0,-90,5'; atrium = '0.7,-0.55,0.1,280,38'; plants = '0.6,-0.5,0.05,240,20' }
+        foreach ($pose in $stills.Keys) {
+            $ev = Get-Ev100 $pose $stills[$pose]
+            $common = @('--camera', $stills[$pose], '--ev100', $ev)
+            $big = Join-Path $runDir "$pose.ss.big.hdr"
+            Invoke-Renderer "$pose.ss" (@('--capture-hdr', "`"$big`"", '--size', $bigSize, '--aa', 'off') + $common) | Out-Null
+            $ssHdr = Join-Path $runDir "$pose.ss.hdr"
+            Invoke-ImgCheck @('down', $big, $ssHdr, '2') | Out-Null
+            Remove-Item $big
+            $scores = [ordered]@{ ev100 = [double]::Parse($ev, [cultureinfo]::InvariantCulture) }
+            foreach ($m in @(@('ss', $null), @('native', 'off'), @('taa', 'taa'))) {
+                $hdr = Join-Path $runDir "$pose.$($m[0]).hdr"
+                if ($m[1]) { Invoke-Renderer "$pose.$($m[0])" (@('--capture-hdr', "`"$hdr`"", '--size', $size, '--aa', $m[1]) + $common) | Out-Null }
+                Invoke-ImgCheck @('tonemap', $hdr, (Join-Path $runDir "$pose.$($m[0]).png")) | Out-Null
+                Remove-Item $hdr
+            }
+            foreach ($m in 'native', 'taa') {
+                $line = Invoke-ImgCheck @('flip', (Join-Path $runDir "$pose.ss.png"), (Join-Path $runDir "$pose.$m.png"), '--heatmap', (Join-Path $runDir "$pose.$m.flip.png"))
+                $scores[$m] = [math]::Round(($line | ConvertFrom-Json).mean, 5)
+            }
+            $scores.gain = [math]::Round($scores.native - $scores.taa, 5)
+            $limit = if ($pose -eq 'plants') { $MinPlantsGain } else { $MinStillGain }
+            if ($scores.gain -lt $limit) { $fails += "still $pose gains $($scores.gain), below $limit" }
+            $result.still[$pose] = $scores
+            Write-Step $runDir "taa still ${pose}: $($scores | ConvertTo-Json -Compress)"
+        }
+
+        # Motion: a slow pan at the golden pose (0.01 degrees, about 0.35 pixels, per frame) and a
+        # sideways walk past the left arcade's columns, the curtain, the hanging lamp's chains and a
+        # plant. Frames from 8 on are scored (TAA has warmed up). The native run also saves each
+        # pixel's age, the frames since its surface came into view (--pan-ages), so the walk's
+        # uncovered pixels can be scored on their own.
+        $pans = [ordered]@{
+            slow = @{ Camera = '1,-0.35,0,-90,5'; Pan = '24,0.01,0'; Last = 23 }
+            walk = @{ Camera = '0.6,-0.45,0.1,0,0'; Pan = '32,0,0.002'; Last = 31 }
+        }
+        foreach ($name in $pans.Keys) {
+            $pan = $pans[$name]
+            $ev = Get-Ev100 $name $pan.Camera
+            $dir = Join-Path $runDir $name
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $common = @('--camera', $pan.Camera, '--ev100', $ev, '--pan', $pan.Pan)
+            Invoke-Renderer "$name.ss" (@('--capture', "`"$(Join-Path $dir 'ss.png')`"", '--size', $bigSize, '--downsample', '2', '--aa', 'off') + $common) | Out-Null
+            Invoke-Renderer "$name.native" (@('--capture', "`"$(Join-Path $dir 'native.png')`"", '--size', $size, '--aa', 'off', '--pan-ages') + $common) | Out-Null
+            Invoke-Renderer "$name.taa" (@('--capture', "`"$(Join-Path $dir 'taa.png')`"", '--size', $size) + $common) | Out-Null
+            $seq = @{}
+            foreach ($m in 'native', 'taa') {
+                $seq[$m] = Invoke-ImgCheck @('seq', (Join-Path $dir 'ss'), (Join-Path $dir $m), '8', "$($pan.Last)", '--ages', (Join-Path $dir 'native')) | ConvertFrom-Json
+            }
+            $scores = [ordered]@{
+                ev100 = [double]::Parse($ev, [cultureinfo]::InvariantCulture)
+                nativeError = $seq.native.error; taaError = $seq.taa.error
+                nativeFlicker = $seq.native.flicker; taaFlicker = $seq.taa.flicker; ssFlicker = $seq.taa.referenceFlicker
+            }
+            if ($seq.taa.error -gt $seq.native.error + $MaxMotionWorse) { $fails += "$name error $($seq.taa.error) worse than native $($seq.native.error) by more than $MaxMotionWorse" }
+            if ($name -eq 'slow') {
+                # Edges crawl less (flicker below native's), but TAA does not smear what really
+                # moves (at least $MinFlickerShare of the supersampled sequence's flicker).
+                if ($seq.taa.flicker -ge $seq.native.flicker) { $fails += "slow flicker $($seq.taa.flicker) not below native $($seq.native.flicker)" }
+                if ($seq.taa.flicker -lt $MinFlickerShare * $seq.taa.referenceFlicker) { $fails += "slow flicker $($seq.taa.flicker) below $MinFlickerShare of the supersampled $($seq.taa.referenceFlicker)" }
+            } else {
+                # Uncovered pixels settle: 8 to 15 frames after their surface came into view
+                # (the native run's ages), TAA's error there is at most $MaxSettleGap above
+                # native's on the same pixels.
+                $pooled = {
+                    param($bins)
+                    $sum = 0.0; $count = 0.0
+                    foreach ($b in $bins[8..15]) { $sum += $b[0] * $b[1]; $count += $b[1] }
+                    $sum / $count
+                }
+                $scores.nativeSettled = [math]::Round((& $pooled $seq.native.errorByAge), 5)
+                $scores.taaSettled = [math]::Round((& $pooled $seq.taa.errorByAge), 5)
+                $scores.nativeUncovered = $seq.native.errorByAge[0][0]; $scores.taaUncovered = $seq.taa.errorByAge[0][0]
+                if ($scores.taaSettled -gt $scores.nativeSettled + $MaxSettleGap) { $fails += "walk: pixels uncovered 8 to 15 frames ago score $($scores.taaSettled), more than $MaxSettleGap above native's $($scores.nativeSettled)" }
+            }
+            $result.motion[$name] = $scores
+            Write-Step $runDir "taa motion ${name}: $($scores | ConvertTo-Json -Compress)"
+        }
+        $result.pass = $fails.Count -eq 0
+        $result | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $runDir 'scores.json')
+        foreach ($f in $fails) { Write-Step $runDir "FAILED $f" }
+        $result | ConvertTo-Json -Depth 5 -Compress
+        Write-Output $runDir
+        if ($fails.Count -gt 0) { exit 1 }
+    }
     'imports' {
         # The exe must run on a clean Windows PC (CLAUDE.md, "Nothing to install"), so it may
         # import only DLLs that ship with Windows or with the GPU driver. Read-only: no run folder.

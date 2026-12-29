@@ -13,6 +13,7 @@ mod probes;
 mod renderer;
 mod scene;
 mod shadow;
+mod taa;
 mod timing;
 mod tonemap;
 mod trace;
@@ -24,6 +25,7 @@ use std::time::Instant;
 
 use brdf::Sun;
 use camera::{Camera, MoveInput};
+use capture::Pan;
 use environment::{EnvSource, Environment};
 use math::Vec3;
 use probes::{ProbeMode, ProbeSetup, ProbeVolume};
@@ -38,7 +40,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug] [--ao on|off]";
+const USAGE: &str = "usage: rust_gpu_renderer [--capture <out.png> [--capture-hdr <out.hdr>] [--size WxH] [--pan N,yaw,side [--downsample D] [--pan-ages]] | --bench <frames> [--size WxH] [--no-heater] | --reference <out.png> [--spp N] [--size WxH]] [--scene <file.gltf|file.obj>] [--grid N] [--camera x,y,z,yaw,pitch] [--tonemap none|reinhard|aces|agx] [--exposure-mode auto|manual] [--ev100 EV] [--exposure EV] [--sun azimuth,elevation,lux] [--env <file.hdr>|uniform:<nits>] [--env-rotate degrees] [--sun-lux lux] [--probes off|plain|ddgi] [--probe-spacing S] [--probes-debug] [--ao on|off] [--aa taa|off]";
 
 // The longest frame time the camera moves by, in seconds. While the user drags the
 // window or the PC stalls, one frame can take a second or more. Without this limit,
@@ -70,7 +72,7 @@ struct Args {
     sky: SkyArgs,
     /// The probe volume. Works with the window, `--capture` and `--bench`.
     probes: ProbeArgs,
-    /// `--ao on|off` and the effects to come. Work with the window, `--capture` and
+    /// `--ao on|off` and `--aa taa|off`. Work with the window, `--capture` and
     /// `--bench`.
     effects: Effects,
 }
@@ -150,6 +152,8 @@ enum Mode {
         hdr: Option<PathBuf>,
         width: u32,
         height: u32,
+        /// `--pan`: a sequence of frames, each saved beside `png`, instead of one.
+        pan: Option<Pan>,
     },
     /// Render one frame with the CPU path tracer (`--reference`), without a GPU.
     Reference {
@@ -192,8 +196,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     // Whether any probe flag was given, which `--reference` does not take.
     let mut probe_flags = false;
     let mut effects = Effects::default();
-    // Whether `--ao` was given, which `--reference` does not take either.
-    let mut ao_flag = false;
+    // Whether `--ao` or `--aa` was given, which `--reference` does not take either.
+    let mut effect_flags = false;
+    let mut pan: Option<Pan> = None;
+    let mut downsample: Option<u32> = None;
+    let mut pan_ages = false;
 
     // `iter()` walks the list one item at a time. A flag's value is the next item,
     // so we call `next()` again to take it.
@@ -212,6 +219,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         if flag == "--no-heater" {
             no_heater = true;
+            continue;
+        }
+        if flag == "--pan-ages" {
+            pan_ages = true;
             continue;
         }
         match flag.as_str() {
@@ -242,8 +253,14 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--ao" => {
                 effects.ao = parse_on_off(value()?, "--ao")?;
-                ao_flag = true;
+                effect_flags = true;
             }
+            "--aa" => {
+                effects.taa = parse_aa(value()?)?;
+                effect_flags = true;
+            }
+            "--pan" => pan = Some(parse_pan(value()?)?),
+            "--downsample" => downsample = Some(parse_downsample(value()?)?),
             _ => return Err(format!("unknown argument '{flag}'")),
         }
     }
@@ -257,8 +274,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--probes, --probe-spacing and --probes-debug don't work with --reference".to_string(),
         );
     }
-    if ao_flag && reference.is_some() {
-        return Err("--ao doesn't work with --reference".to_string());
+    if effect_flags && reference.is_some() {
+        return Err("--ao and --aa don't work with --reference".to_string());
+    }
+    if let Some(pan) = &mut pan {
+        if png.is_none() || hdr.is_some() {
+            return Err("--pan needs --capture and can't be used with --capture-hdr".to_string());
+        }
+        pan.downsample = downsample.unwrap_or(1);
+        pan.ages = pan_ages;
+        if width % pan.downsample != 0 || height % pan.downsample != 0 {
+            return Err(format!(
+                "--size {width}x{height} doesn't divide by --downsample {}",
+                pan.downsample
+            ));
+        }
+    } else if downsample.is_some() || pan_ages {
+        return Err("--downsample and --pan-ages only work with --pan".to_string());
     }
     // `--ev100` alone means a manual exposure: scripts that set an EV100 (the furnace
     // test, for example) keep getting exactly that.
@@ -294,6 +326,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             hdr,
             width,
             height,
+            pan,
         }
     } else if let Some(frames) = frames {
         Mode::Bench {
@@ -509,6 +542,55 @@ fn parse_on_off(text: &str, flag: &str) -> Result<bool, String> {
     }
 }
 
+/// Reads `--aa`: "taa" (temporal anti-aliasing) or "off".
+fn parse_aa(text: &str) -> Result<bool, String> {
+    match text {
+        "taa" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("bad --aa value '{text}', expected taa or off")),
+    }
+}
+
+/// The longest `--pan`: 10 s at 60 FPS.
+const MAX_PAN_FRAMES: u32 = 600;
+
+/// Reads `--pan N,yaw,side`: N frames (1 to 600), the turn per frame in degrees and
+/// the move per frame along the camera's right, in scene units.
+fn parse_pan(text: &str) -> Result<Pan, String> {
+    let bad = || format!("bad --pan '{text}', expected N,yaw,side like 24,0.01,0");
+    let [frames, yaw, side] = text.split(',').collect::<Vec<_>>()[..] else {
+        return Err(bad());
+    };
+    let frames = frames
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=MAX_PAN_FRAMES).contains(n))
+        .ok_or_else(bad)?;
+    let number = |s: &str| {
+        s.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(bad)
+    };
+    Ok(Pan {
+        frames,
+        yaw_degrees: number(yaw)?,
+        side: number(side)?,
+        downsample: 1,
+        ages: false,
+    })
+}
+
+/// Reads `--downsample D`: 1 to 8.
+fn parse_downsample(text: &str) -> Result<u32, String> {
+    text.parse::<u32>()
+        .ok()
+        .filter(|d| (1..=8).contains(d))
+        .ok_or(format!(
+            "bad --downsample '{text}', expected a whole number from 1 to 8"
+        ))
+}
+
 /// Reads `--probes`: "off", "plain" or "ddgi".
 fn parse_probes(text: &str) -> Result<ProbeMode, String> {
     ProbeMode::parse(text).ok_or(format!(
@@ -695,7 +777,8 @@ struct App {
     env: Environment,
     /// The baked probes and their flags, uploaded when the window opens.
     probes: AppProbes,
-    /// The effects drawn. The O key turns ambient occlusion on and off.
+    /// The effects drawn. The O key turns ambient occlusion on and off, the P key
+    /// TAA.
     effects: Effects,
 }
 
@@ -806,6 +889,13 @@ impl ApplicationHandler for App {
                         self.effects.ao = !self.effects.ao;
                         let state = if self.effects.ao { "on" } else { "off" };
                         println!("Ambient occlusion: {state}");
+                        renderer.set_effects(self.effects);
+                    }
+                    // P turns TAA on and off; turning it on starts a new history.
+                    if key == KeyCode::KeyP && pressed && !event.repeat {
+                        self.effects.taa = !self.effects.taa;
+                        let state = if self.effects.taa { "taa" } else { "off" };
+                        println!("Anti-aliasing: {state}");
                         renderer.set_effects(self.effects);
                     }
                     if self.controls.set_key(key, pressed) && !pressed {
@@ -928,18 +1018,25 @@ fn run_capture(
     scene: &Scene,
     env: &Environment,
     probes: ProbeSetup,
-    outputs: (Option<&Path>, Option<&Path>),
+    (png, hdr, pan): (Option<&Path>, Option<&Path>, Option<&Pan>),
     size: (u32, u32),
     camera: &Camera,
     look: (Tone, Effects),
 ) {
-    if let Err(e) = capture::capture(scene, env, probes, outputs, size, camera, look) {
+    let result = match (png, pan) {
+        (Some(prefix), Some(pan)) => {
+            capture::pan(scene, env, probes, prefix, pan, size, camera, look)
+        }
+        _ => capture::capture(scene, env, probes, (png, hdr), size, camera, look),
+    };
+    if let Err(e) = result {
         eprintln!("capture failed: {e}");
         std::process::exit(1);
     }
-    let (png, hdr) = outputs;
-    for path in [png, hdr].into_iter().flatten() {
-        println!("Saved {} ({}x{})", path.display(), size.0, size.1);
+    if pan.is_none() {
+        for path in [png, hdr].into_iter().flatten() {
+            println!("Saved {} ({}x{})", path.display(), size.0, size.1);
+        }
     }
 }
 
@@ -1041,11 +1138,12 @@ fn main() {
             hdr,
             width,
             height,
+            pan,
         } => run_capture(
             &scene,
             &env,
             setup,
-            (png.as_deref(), hdr.as_deref()),
+            (png.as_deref(), hdr.as_deref(), pan.as_ref()),
             (width, height),
             &camera,
             (tone, effects),
@@ -1158,6 +1256,7 @@ mod tests {
                     hdr: None,
                     width: 800,
                     height: 600,
+                    pan: None,
                 },
                 grid: Some(1),
                 camera: Camera::default_view(),
@@ -1208,6 +1307,7 @@ mod tests {
                 hdr: None,
                 width: 800,
                 height: 600,
+                pan: None,
             })
         );
     }
@@ -1221,6 +1321,7 @@ mod tests {
                 hdr: None,
                 width: 320,
                 height: 200,
+                pan: None,
             })
         );
     }
@@ -1306,6 +1407,7 @@ mod tests {
                 hdr: Some(PathBuf::from("a.HDR")),
                 width: 640,
                 height: 360,
+                pan: None,
             })
         );
         assert_eq!(
@@ -1315,6 +1417,7 @@ mod tests {
                 hdr: Some(PathBuf::from("a.hdr")),
                 width: 800,
                 height: 600,
+                pan: None,
             })
         );
     }
@@ -1416,6 +1519,93 @@ mod tests {
             &["--ao", "yes"],
             &["--ao", "--capture", "a.png"],
             &["--reference", "r.png", "--ao", "off"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn aa_is_taa_unless_turned_off_and_not_for_the_reference() {
+        let aa = |args: &[&str]| parse_all(args).map(|a| a.effects.taa);
+        assert_eq!(aa(&[]), Ok(true));
+        assert_eq!(aa(&["--aa", "taa"]), Ok(true));
+        assert_eq!(aa(&["--capture", "a.png", "--aa", "off"]), Ok(false));
+        assert_eq!(aa(&["--aa", "off", "--bench", "10"]), Ok(false));
+        for args in [
+            &["--aa"][..],
+            &["--aa", "on"],
+            &["--aa", "--capture", "a.png"],
+            &["--reference", "r.png", "--aa", "taa"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn pan_reads_its_path_and_needs_a_png_capture() {
+        let pan = |args: &[&str]| match parse(args) {
+            Ok(Mode::Capture { pan, .. }) => Ok(pan),
+            other => Err(format!("{other:?}")),
+        };
+        assert_eq!(pan(&["--capture", "a.png"]), Ok(None));
+        assert_eq!(
+            pan(&["--capture", "a.png", "--pan", "24,0.01,-0.5"]),
+            Ok(Some(Pan {
+                frames: 24,
+                yaw_degrees: 0.01,
+                side: -0.5,
+                downsample: 1,
+                ages: false,
+            }))
+        );
+        assert_eq!(
+            pan(&[
+                "--capture",
+                "a.png",
+                "--size",
+                "1280x720",
+                "--pan",
+                "8,0,0.002",
+                "--downsample",
+                "2",
+                "--pan-ages",
+            ]),
+            Ok(Some(Pan {
+                frames: 8,
+                yaw_degrees: 0.0,
+                side: 0.002,
+                downsample: 2,
+                ages: true,
+            }))
+        );
+        for args in [
+            &["--pan", "24,0,0"][..],
+            &["--bench", "10", "--pan", "24,0,0"],
+            &[
+                "--capture",
+                "a.png",
+                "--capture-hdr",
+                "a.hdr",
+                "--pan",
+                "24,0,0",
+            ],
+            &["--capture", "a.png", "--pan", "0,0,0"],
+            &["--capture", "a.png", "--pan", "601,0,0"],
+            &["--capture", "a.png", "--pan", "24,0"],
+            &["--capture", "a.png", "--pan", "24,nan,0"],
+            &["--capture", "a.png", "--downsample", "2"],
+            &["--capture", "a.png", "--pan-ages"],
+            &["--capture", "a.png", "--pan", "24,0,0", "--downsample", "9"],
+            &[
+                "--capture",
+                "a.png",
+                "--size",
+                "801x600",
+                "--pan",
+                "24,0,0",
+                "--downsample",
+                "2",
+            ],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }

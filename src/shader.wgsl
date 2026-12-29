@@ -51,6 +51,8 @@ struct Frame {
     sky_sh: array<vec4<f32>, 9>,
     // World space to the shadow map's clip space (shadow.rs).
     sun_view_proj: mat4x4<f32>,
+    // Added to the material textures' mip level: -1 with TAA (taa.rs), else 0.
+    mip_bias: f32,
 };
 
 // One material's constants. Must match `MaterialParams` in renderer.rs: 48 bytes.
@@ -256,7 +258,7 @@ fn shading_normal(in: VertexOutput) -> vec3<f32> {
     // The texture maps -1..1 to 0..1. Sponza's normal maps have texels with Z at or
     // below 0, which the glTF spec forbids, so keep Z above 0 before normalising.
     // Sampled before any branch: `textureSample` must run in uniform control flow.
-    var m = textureSample(normal_texture, material_sampler, in.uv).xyz * 2.0 - 1.0;
+    var m = textureSampleBias(normal_texture, material_sampler, in.uv, frame.mip_bias).xyz * 2.0 - 1.0;
     m = normalize(vec3<f32>(m.xy * material.normal_scale, max(m.z, 0.01)));
 
     let n = normalize(in.normal);
@@ -458,7 +460,7 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     if !front_facing {
         n = -n;
     }
-    let mr = textureSample(metallic_roughness_texture, material_sampler, in.uv);
+    let mr = textureSampleBias(metallic_roughness_texture, material_sampler, in.uv, frame.mip_bias);
     let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
     let roughness = clamp(material.roughness * mr.g, 0.0, 1.0);
     let alpha = max(roughness * roughness, MIN_ALPHA);
@@ -541,12 +543,12 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
     }
     let sky_diffuse = (1.0 - metallic) * (1.0 - spec_dielectric) * base * diffuse_light;
     let sky_specular_light = spec * energy * prefiltered * reflection_scale;
-    let occlusion_texel = textureSample(occlusion_texture, material_sampler, in.uv).r;
+    let occlusion_texel = textureSampleBias(occlusion_texture, material_sampler, in.uv, frame.mip_bias).r;
     let occlusion = 1.0 + material.occlusion_strength * (occlusion_texel - 1.0);
     let ambient = (sky_diffuse + sky_specular_light) * occlusion;
 
     // Emission is in nits, so it needs the exposure the lights got on the CPU.
-    let emissive_texel = textureSample(emissive_texture, material_sampler, in.uv).rgb;
+    let emissive_texel = textureSampleBias(emissive_texture, material_sampler, in.uv, frame.mip_bias).rgb;
     let emissive = material.emissive * emissive_texel * frame.exposure;
 
     return vec4<f32>(sun + ambient + emissive, 1.0);
@@ -555,7 +557,7 @@ fn shade(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f32> {
 // The surface colour and alpha before lighting: the texture times the material
 // colour. The texture is sRGB, so the GPU hands us linear values.
 fn base_color(in: VertexOutput) -> vec4<f32> {
-    return textureSample(base_color_texture, material_sampler, in.uv) * material.base_color;
+    return textureSampleBias(base_color_texture, material_sampler, in.uv, frame.mip_bias) * material.base_color;
 }
 
 // For solid materials. It has no `discard`, so the GPU can test depth before running
@@ -587,7 +589,7 @@ fn probes_debug(in: VertexOutput, base: vec3<f32>, front_facing: bool) -> vec4<f
     if !front_facing {
         n = -n;
     }
-    let mr = textureSample(metallic_roughness_texture, material_sampler, in.uv);
+    let mr = textureSampleBias(metallic_roughness_texture, material_sampler, in.uv, frame.mip_bias);
     let metallic = clamp(material.metallic * mr.b, 0.0, 1.0);
     let roughness = clamp(material.roughness * mr.g, 0.0, 1.0);
     let v = normalize(frame.camera_position - in.world_position);

@@ -31,9 +31,14 @@
 //!    value above 1 off, so the next pass could no longer tell 1 from 5. It shades
 //!    the solid items only where they are the nearest surface, then draws masked
 //!    items, and last the sky (`environment.rs`) wherever no surface was drawn.
-//! 3. The exposure pass (`exposure.rs`), a compute pass, meters the HDR texture for
-//!    auto exposure; the CPU reads its histogram back a frame or two later.
-//! 4. The tone mapping pass (`tonemap.wgsl`) reads the HDR texture, applies the
+//!    With TAA the projection is moved by a different sub-pixel offset each frame.
+//! 3. The TAA pass (`taa.rs`), a compute pass, blends the HDR texture into the history
+//!    of earlier frames, found again from depth and last frame's camera, and writes
+//!    the result into one of two history textures. With `--aa off` it is empty, and
+//!    the next passes read the HDR texture itself.
+//! 4. The exposure pass (`exposure.rs`), a compute pass, meters that image for auto
+//!    exposure; the CPU reads its histogram back a frame or two later.
+//! 5. The tone mapping pass (`tonemap.wgsl`) reads that image, applies the
 //!    exposure and a tone curve that squeezes any brightness into 0 to 1, and writes
 //!    the result into the output texture (the window's surface or the capture image).
 //!
@@ -63,6 +68,7 @@ use crate::parallel;
 use crate::probes::{ProbeSetup, ProbeTextures};
 use crate::scene::{AlphaMode, Encoding, Image, ImageId, Material, Scene};
 use crate::shadow::{self, ShadowMap};
+use crate::taa::{self, Taa};
 use crate::timing::{GpuFrameTimes, GpuTimer};
 use crate::tonemap::{Ev100, Tone};
 use crate::vertex::Vertex;
@@ -90,25 +96,34 @@ pub(crate) const FAR: f32 = 100.0;
 
 // The names of the passes we time, in the order a frame runs them.
 // A pass's index in this list is what `pass_writes` takes. With `--ao off` the
-// GTAO pass is empty, so every frame times the same passes.
-const PASS_NAMES: &[&str] = &["shadow", "prepass", "gtao", "main", "exposure", "tonemap"];
+// GTAO pass is empty, and with `--aa off` the TAA pass, so every frame times the
+// same passes.
+const PASS_NAMES: &[&str] = &[
+    "shadow", "prepass", "gtao", "main", "taa", "exposure", "tonemap",
+];
 const SHADOW_PASS: usize = 0;
 const PREPASS_PASS: usize = 1;
 const GTAO_PASS: usize = 2;
 const MAIN_PASS: usize = 3;
-const EXPOSURE_PASS: usize = 4;
-const TONEMAP_PASS: usize = 5;
+const TAA_PASS: usize = 4;
+const EXPOSURE_PASS: usize = 5;
+const TONEMAP_PASS: usize = 6;
 
 /// The frame's effects that can be turned off, each with its flag.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effects {
     /// `--ao on|off`: ambient occlusion from the depth buffer (gtao.rs).
     pub ao: bool,
+    /// `--aa taa|off`: temporal anti-aliasing (taa.rs).
+    pub taa: bool,
 }
 
 impl Default for Effects {
     fn default() -> Effects {
-        Effects { ao: true }
+        Effects {
+            ao: true,
+            taa: true,
+        }
     }
 }
 
@@ -152,7 +167,7 @@ const _: () = assert!(size_of::<DrawData>() == 128);
 
 /// The camera and lights of one frame, as the shader reads them from a uniform
 /// buffer. Must match `Frame` in shader.wgsl: three 16-byte slots, each a vec3 and
-/// one f32, then 9 vec4 and a mat4. Light values are pre-exposed: multiplied by
+/// one f32, then 9 vec4, a mat4 and one more slot. Light values are pre-exposed: multiplied by
 /// `brdf::exposure`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -172,9 +187,13 @@ struct FrameParams {
     sky_sh: [[f32; 4]; 9],
     /// World space to the shadow map's clip space (`shadow::fit_sun`).
     sun_view_proj: Mat4,
+    /// Added to the material textures' mip level: `taa::MIP_BIAS` with TAA, else 0.
+    mip_bias: f32,
+    /// Unused: fills the last 16-byte slot.
+    pad: [f32; 3],
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 256);
+const _: () = assert!(size_of::<FrameParams>() == 272);
 
 /// One material's constants, as the shader reads them from a uniform buffer. Must
 /// match `Material` in shader.wgsl: 48 bytes.
@@ -351,12 +370,12 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     // The HDR texture the main pass draws into and the tone mapping pass reads.
     hdr_view: wgpu::TextureView,
-    // The tone mapping pass: its pipeline, the layout of its bind group (kept to make
-    // a new bind group when the HDR texture is made again on resize), the bind group
-    // itself (the HDR texture and the settings buffer), and the settings buffer.
+    // The tone mapping pass: its pipeline, the layout of its bind groups (kept to make
+    // new ones when the textures are made again on resize), one bind group for each
+    // image it may read (`Source`), and the settings buffer.
     tonemap_pipeline: wgpu::RenderPipeline,
     tonemap_layout: wgpu::BindGroupLayout,
-    tonemap_bind_group: wgpu::BindGroup,
+    tonemap_bind_groups: [wgpu::BindGroup; 3],
     tone_buffer: wgpu::Buffer,
     // The settings last written to `tone_buffer`, and the exposure mode.
     tone: Tone,
@@ -376,6 +395,8 @@ pub struct Renderer {
     probes_debug: bool,
     // Ambient occlusion from the depth buffer, read by the main pass.
     gtao: Gtao,
+    // Temporal anti-aliasing after the main pass, and its history.
+    taa: Taa,
     // The effects drawn, set with `set_effects`.
     effects: Effects,
 }
@@ -787,9 +808,11 @@ impl Renderer {
                 },
             ],
         });
-        let tonemap_bind_group =
-            create_tonemap_bind_group(&device, &tonemap_layout, &hdr_view, &tone_buffer);
-        let meter = ExposureMeter::new(&device, &hdr_view);
+        let taa = Taa::new(&device, &hdr_view, &depth_view, (width, height));
+        let images = scene_images(&hdr_view, &taa);
+        let tonemap_bind_groups = images
+            .map(|image| create_tonemap_bind_group(&device, &tonemap_layout, image, &tone_buffer));
+        let meter = ExposureMeter::new(&device, &images);
         let start = Instant::now();
         let tonemap_pipeline = create_tonemap_pipeline(&device, format, &tonemap_layout);
         println!(
@@ -827,7 +850,7 @@ impl Renderer {
             hdr_view,
             tonemap_pipeline,
             tonemap_layout,
-            tonemap_bind_group,
+            tonemap_bind_groups,
             tone_buffer,
             tone,
             ev100: tone.ev100.fixed_or_default(),
@@ -838,14 +861,34 @@ impl Renderer {
             timer,
             probes_debug: probes.debug,
             gtao,
+            taa,
             effects: Effects::default(),
         })
     }
 
-    /// The HDR texture the main pass draws into (`Rgba16Float`, pre-exposed linear
-    /// light): the frame before tone mapping, which `--capture-hdr` reads back.
+    /// The last frame before tone mapping (`Rgba16Float`, pre-exposed linear light),
+    /// which `--capture-hdr` reads back: the main pass's HDR texture, or with TAA the
+    /// history the resolve wrote.
     pub fn hdr_texture(&self) -> &wgpu::Texture {
-        self.hdr_view.texture()
+        if self.effects.taa {
+            self.taa.current_texture()
+        } else {
+            self.hdr_view.texture()
+        }
+    }
+
+    /// The depth buffer of the last frame (`Depth32Float`), for `--pan-ages`.
+    pub fn depth_texture(&self) -> &wgpu::Texture {
+        self.depth_view.texture()
+    }
+
+    /// Which of `scene_images` the exposure meter and the tone mapping pass read.
+    fn source(&self) -> usize {
+        if self.effects.taa {
+            1 + self.taa.current()
+        } else {
+            0
+        }
     }
 
     /// The current tone mapping settings.
@@ -877,8 +920,11 @@ impl Renderer {
         self.ev100
     }
 
-    /// The effects drawn from the next `draw` on.
+    /// The effects drawn from the next `draw` on. Turning TAA on starts a new history.
     pub fn set_effects(&mut self, effects: Effects) {
+        if effects.taa != self.effects.taa {
+            self.taa.reset();
+        }
         self.effects = effects;
     }
 
@@ -925,6 +971,8 @@ impl Renderer {
             }
             steps.push(format!("{:.2}", self.ev100));
         }
+        // The history holds frames at the old exposures: start again, as on a cut.
+        self.taa.reset();
         println!(
             "Auto exposure: EV100 {:.2}, settled over {} frames ({}) in {:.0} ms",
             self.ev100,
@@ -957,20 +1005,24 @@ impl Renderer {
         }
         self.width = width;
         self.height = height;
-        // The depth buffer and the HDR texture must be the same size as the image, so
-        // make new ones. The tone mapping bind group points at the old HDR texture,
-        // so it needs a new one too.
+        // The depth buffer, the HDR texture and the TAA history must be the same size
+        // as the image, so make new ones; the history starts again. The tone mapping
+        // bind groups and the meter point at the old textures, so they need new ones too.
         self.depth_view = create_depth_view(&self.device, width, height);
         self.hdr_view = create_hdr_view(&self.device, width, height);
         self.gtao
             .resize(&self.device, &self.queue, &self.depth_view, (width, height));
-        self.tonemap_bind_group = create_tonemap_bind_group(
+        self.taa.resize(
             &self.device,
-            &self.tonemap_layout,
             &self.hdr_view,
-            &self.tone_buffer,
+            &self.depth_view,
+            (width, height),
         );
-        self.meter.set_hdr(&self.device, &self.hdr_view);
+        let images = scene_images(&self.hdr_view, &self.taa);
+        self.tonemap_bind_groups = images.map(|image| {
+            create_tonemap_bind_group(&self.device, &self.tonemap_layout, image, &self.tone_buffer)
+        });
+        self.meter.set_sources(&self.device, &images);
     }
 
     /// Draws one frame into `view`, seen from `camera`, `dt` seconds after the last
@@ -993,7 +1045,12 @@ impl Renderer {
         // Work out this frame's matrices for every instance and copy them all into the
         // draw buffer with one write. `write_buffer` is queued, so it happens before
         // the draws we submit below.
-        let draws = self.draw_data(camera);
+        // With TAA every frame is drawn a fraction of a pixel to the side.
+        let jitter = self
+            .effects
+            .taa
+            .then(|| taa::jitter_matrix(self.taa.jitter(), (self.width, self.height)));
+        let draws = self.draw_data(camera, jitter);
         self.queue
             .write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&draws));
         self.queue.write_buffer(
@@ -1054,6 +1111,7 @@ impl Renderer {
         // of them. Its pipeline has no material group. It is a pass of its own, so the
         // GTAO pass can read the depth before the main pass shades.
         let ao = self.effects.ao;
+        let taa_on = self.effects.taa;
         let timer = self.timer.as_ref();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1130,8 +1188,9 @@ impl Renderer {
                     depth_ops: Some(wgpu::Operations {
                         // Keep what the prepass drew.
                         load: wgpu::LoadOp::Load,
-                        // We don't need the depth values after this frame.
-                        store: wgpu::StoreOp::Discard,
+                        // The TAA pass reprojects from it, masked items included, and
+                        // `--pan-ages` reads it back.
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -1160,8 +1219,28 @@ impl Renderer {
             }
         }
 
-        // The exposure pass meters the HDR texture. With a manual EV100 it stays
-        // empty, so every frame still times the same passes.
+        // TAA blends this frame into the history. With `--aa off` the pass is empty.
+        let taa_writes = timer.and_then(|t| t.compute_pass_writes(TAA_PASS));
+        if taa_on {
+            let view = taa::View {
+                camera: *camera,
+                fov_y: FOV_Y_DEGREES.to_radians(),
+                near_far: (NEAR, FAR),
+                size: (self.width, self.height),
+            };
+            let exposure = brdf::exposure(self.ev100);
+            self.taa
+                .encode(&self.queue, &mut encoder, &view, exposure, taa_writes);
+        } else {
+            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("taa pass"),
+                timestamp_writes: taa_writes,
+            });
+        }
+        let source = self.source();
+
+        // The exposure pass meters the frame (the TAA result, with TAA). With a manual
+        // EV100 it stays empty, so every frame still times the same passes.
         let exposure_writes = self
             .timer
             .as_ref()
@@ -1172,6 +1251,7 @@ impl Renderer {
                 &mut encoder,
                 (self.width, self.height),
                 self.ev100,
+                source,
                 exposure_writes,
             );
         } else {
@@ -1208,7 +1288,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.tonemap_pipeline);
-            pass.set_bind_group(0, &self.tonemap_bind_group, &[]);
+            pass.set_bind_group(0, &self.tonemap_bind_groups[source], &[]);
             // 3 vertices, 1 instance, and no vertex buffer: the shader makes the
             // corners from `vertex_index`.
             pass.draw(0..3, 0..1);
@@ -1263,12 +1343,15 @@ impl Renderer {
     }
 
     /// Builds each instance's data, seen from `camera`: its model matrix and
-    /// projection * view * model.
-    fn draw_data(&self, camera: &Camera) -> Vec<DrawData> {
+    /// projection * view * model, with the projection moved by `jitter` (TAA).
+    fn draw_data(&self, camera: &Camera, jitter: Option<Mat4>) -> Vec<DrawData> {
         let view = camera.view();
 
         let aspect = self.width as f32 / self.height as f32;
-        let proj = Mat4::perspective(FOV_Y_DEGREES.to_radians(), aspect, NEAR, FAR);
+        let mut proj = Mat4::perspective(FOV_Y_DEGREES.to_radians(), aspect, NEAR, FAR);
+        if let Some(jitter) = jitter {
+            proj = jitter * proj;
+        }
 
         // The same for every instance, so work it out once. `proj * view * model`
         // is read as `(proj * view) * model`, so this gives exactly the same numbers.
@@ -1305,6 +1388,8 @@ impl Renderer {
                 .sky_sh
                 .map(|[r, g, b]| [r * exposure, g * exposure, b * exposure, 0.0]),
             sun_view_proj: self.sun_fit.view_proj,
+            mip_bias: if self.effects.taa { taa::MIP_BIAS } else { 0.0 },
+            pad: [0.0; 3],
         }
     }
 }
@@ -1507,14 +1592,19 @@ impl WindowRenderer {
                 Ev100::Manual(_) => "manual",
             };
             title.push_str(&format!(
-                " | EV100 {:.1} {mode} | {} | AO {}",
+                " | EV100 {:.1} {mode} | {} | AO {} | AA {}",
                 self.renderer.ev100(),
                 self.renderer.tone().curve.name(),
                 if self.renderer.effects().ao {
                     "on"
                 } else {
                     "off"
-                }
+                },
+                if self.renderer.effects().taa {
+                    "taa"
+                } else {
+                    "off"
+                },
             ));
             self.window.set_title(&title);
             self.frame_count = 0;
@@ -1543,7 +1633,8 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 ///
 /// The depth buffer stores how far away the nearest thing drawn so far is, for each pixel.
 /// A new pixel is only drawn if it is closer, so the front of the model hides the back.
-/// TEXTURE_BINDING: the GTAO pass reads it after the depth prepass.
+/// TEXTURE_BINDING: the GTAO pass reads it after the depth prepass, and the TAA pass
+/// after the main pass. COPY_SRC: `--pan-ages` reads it back.
 fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth texture"),
@@ -1556,7 +1647,9 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
@@ -1583,6 +1676,13 @@ fn create_hdr_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Text
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The images the exposure meter and the tone mapping pass may read, by `source`:
+/// the main pass's HDR texture (without TAA), then the two TAA histories.
+fn scene_images<'a>(hdr: &'a wgpu::TextureView, taa: &'a Taa) -> [&'a wgpu::TextureView; 3] {
+    let [first, second] = taa.history_views();
+    [hdr, first, second]
 }
 
 /// Fills the tone mapping layout: the HDR texture (binding 0) and the settings

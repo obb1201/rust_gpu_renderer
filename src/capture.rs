@@ -14,10 +14,12 @@ use std::time::Instant;
 use crate::brdf;
 use crate::camera::Camera;
 use crate::environment::Environment;
-use crate::math::Vec3;
+use crate::math::{Mat4, Vec3};
+use crate::parallel;
 use crate::probes::ProbeSetup;
 use crate::renderer::{self, Effects, Renderer};
 use crate::scene::Scene;
+use crate::taa;
 use crate::timing::{self, GpuFrameTimes};
 use crate::tonemap::{self, Tone};
 use crate::trace;
@@ -106,7 +108,8 @@ fn open_offscreen(
 /// `probes`. Saves it to
 /// `png` as a PNG, and the frame before tone mapping to `hdr` (see `write_hdr`), for
 /// each one that is given. With auto exposure, `Renderer::settle_exposure` meters a
-/// few frames first, so two captures with the same flags are byte-identical.
+/// few frames first, and with TAA `taa::CONVERGE_FRAMES` frames are drawn at the
+/// pose and the last is kept, so two captures with the same flags are byte-identical.
 pub fn capture(
     scene: &Scene,
     env: &Environment,
@@ -123,6 +126,7 @@ pub fn capture(
         ..
     } = open_offscreen(scene, width, height, look, env, probes)?;
     renderer.settle_exposure(camera)?;
+    converge(&mut renderer, &view, camera);
     renderer.draw(&view, camera, 0.0);
 
     if let Some(path) = png {
@@ -138,20 +142,232 @@ pub fn capture(
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
     if let Some(path) = hdr {
-        // Rgba16Float: 4 half floats per pixel.
-        let bytes = read_texture(&renderer, renderer.hdr_texture(), 8)?;
-        let pixels: Vec<[f32; 4]> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&h| f16_to_f32(u16::from_le_bytes(h)))
-            .collect::<Vec<f32>>()
-            .as_chunks::<4>()
-            .0
-            .to_vec();
-        write_hdr(path, width, height, &pixels)?;
+        write_hdr(path, width, height, &read_hdr(&renderer)?)?;
     }
     Ok(())
+}
+
+/// With TAA, draws `taa::CONVERGE_FRAMES - 1` frames from `camera`, so the next one
+/// is the last of `CONVERGE_FRAMES` at that pose: a sharp, still frame. Without TAA
+/// every frame is the same, so it draws none.
+fn converge(renderer: &mut Renderer, view: &wgpu::TextureView, camera: &Camera) {
+    if renderer.effects().taa {
+        for _ in 1..taa::CONVERGE_FRAMES {
+            renderer.draw(view, camera, 0.0);
+        }
+    }
+}
+
+/// `--pan N,yaw,side`, `--downsample D` and `--pan-ages`: a camera path for the
+/// motion checks of TAA.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pan {
+    /// How many frames are drawn and saved.
+    pub frames: u32,
+    /// How far the camera turns each frame, in degrees (yaw).
+    pub yaw_degrees: f32,
+    /// How far the camera moves each frame along its right, in scene units.
+    pub side: f32,
+    /// Each D x D block of the frame becomes one pixel of the saved image.
+    pub downsample: u32,
+    /// Also save each pixel's age: frames since its surface came into view.
+    pub ages: bool,
+}
+
+/// Pixel ages saturate here: the surface was in view before the pan started.
+const OLDEST: u8 = u8::MAX;
+
+/// Draws `pan.frames` frames of `scene`, seen from `camera` turned by `yaw_degrees`
+/// and moved by `side` per frame, and saves frame `i` as `<prefix>_<iii>.png`. Each
+/// frame is the HDR image before tone mapping (with TAA, the resolved one), averaged
+/// over `downsample` x `downsample` blocks and tone mapped on the CPU with `look`'s
+/// tone, as `reference` does, so a frame drawn at twice the size and averaged (2x2
+/// supersampling) goes through the same steps as one drawn at the saved size. Use a
+/// manual EV100: auto exposure would adapt along the path. With TAA the camera first
+/// stays at the start pose for `taa::CONVERGE_FRAMES` frames, as a still capture does.
+///
+/// With `pan.ages`, also saves `<prefix>_<iii>.age.png`: for each pixel, how many
+/// frames its surface has been in view (0 on the frame it came out from behind
+/// something nearer, `OLDEST` for surfaces in view since the first frame), from the
+/// depth buffer and the CPU copy of the TAA reprojection. With TAA on the depth is
+/// jittered; use `--aa off` for exact ages.
+#[allow(clippy::too_many_arguments)]
+pub fn pan(
+    scene: &Scene,
+    env: &Environment,
+    probes: ProbeSetup,
+    prefix: &Path,
+    pan: &Pan,
+    (width, height): (u32, u32),
+    camera: &Camera,
+    look: (Tone, Effects),
+) -> Result<(), String> {
+    let Offscreen {
+        mut renderer, view, ..
+    } = open_offscreen(scene, width, height, look, env, probes)?;
+    renderer.settle_exposure(camera)?;
+    converge(&mut renderer, &view, camera);
+    let stem = prefix
+        .file_stem()
+        .ok_or("--capture needs a file name")?
+        .to_string_lossy()
+        .into_owned();
+    let path = |i: u32, suffix: &str| prefix.with_file_name(format!("{stem}_{i:03}{suffix}.png"));
+    let (out_width, out_height) = (width / pan.downsample, height / pan.downsample);
+    // The last frame's depth, unjittered view-projection and pixel ages.
+    let mut last: Option<(Vec<f32>, Mat4, Vec<u8>)> = None;
+    for i in 0..pan.frames {
+        let step = i as f32;
+        let pose = Camera::new(
+            camera.position + camera.right() * (pan.side * step),
+            camera.yaw + (pan.yaw_degrees * step).to_radians(),
+            camera.pitch,
+        );
+        renderer.draw(&view, &pose, 0.0);
+
+        let hdr = read_hdr(&renderer)?;
+        let tone = look.0;
+        let rows: Vec<Vec<u8>> = parallel::map(&(0..out_height).collect::<Vec<u32>>(), |&y| {
+            let mut row = Vec::with_capacity(out_width as usize * 3);
+            for x in 0..out_width {
+                let mut sum = [0.0f32; 3];
+                for sy in 0..pan.downsample {
+                    for sx in 0..pan.downsample {
+                        let p = hdr[((y * pan.downsample + sy) * width + x * pan.downsample + sx)
+                            as usize];
+                        for (s, v) in sum.iter_mut().zip(p) {
+                            *s += v;
+                        }
+                    }
+                }
+                let n = (pan.downsample * pan.downsample) as f32;
+                let mapped = tone.map(sum.map(|s| s / n));
+                row.extend(mapped.map(tonemap::srgb_encode));
+            }
+            row
+        });
+        save_png(
+            &path(i, ""),
+            &rows.concat(),
+            (out_width, out_height),
+            image::ExtendedColorType::Rgb8,
+        )?;
+
+        if pan.ages {
+            let bytes = read_texture(&renderer, renderer.depth_texture(), 4)?;
+            let depth: Vec<f32> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
+            let frame = taa::View {
+                camera: pose,
+                fov_y: renderer::FOV_Y_DEGREES.to_radians(),
+                near_far: (renderer::NEAR, renderer::FAR),
+                size: (width, height),
+            };
+            let ages = match &last {
+                None => vec![OLDEST; depth.len()],
+                Some((last_depth, last_view_proj, last_ages)) => {
+                    pixel_ages(&frame, &depth, last_depth, last_view_proj, last_ages)
+                }
+            };
+            save_png(
+                &path(i, ".age"),
+                &ages,
+                (width, height),
+                image::ExtendedColorType::L8,
+            )?;
+            last = Some((depth, frame.view_proj(), ages));
+        }
+    }
+    println!(
+        "Saved {} to {} ({out_width}x{out_height})",
+        path(0, "").display(),
+        path(pan.frames - 1, "").display()
+    );
+    Ok(())
+}
+
+/// Each pixel's age in the frame `frame` with depth buffer `depth`: 0 where its
+/// surface was hidden in the last frame (depth `last_depth`, drawn with
+/// `last_view_proj`), behind something nearer at all four pixels around its
+/// reprojected position, or off screen; otherwise the age of the last frame's pixel
+/// nearest to that position, plus 1.
+fn pixel_ages(
+    frame: &taa::View,
+    depth: &[f32],
+    last_depth: &[f32],
+    last_view_proj: &Mat4,
+    last_ages: &[u8],
+) -> Vec<u8> {
+    let (width, height) = frame.size;
+    let near_far = frame.near_far;
+    let mut ages = Vec::with_capacity(depth.len());
+    for y in 0..height {
+        for x in 0..width {
+            let d = depth[(y * width + x) as usize];
+            let pixel = [x as f32 + 0.5, y as f32 + 0.5];
+            let ([px, py], w) = taa::reproject(frame, last_view_proj, pixel, d);
+            if w <= 0.0 || px < 0.0 || py < 0.0 || px > width as f32 || py > height as f32 {
+                ages.push(0);
+                continue;
+            }
+            // The last-frame pixels a bilinear read at the position touches (one to four),
+            // and the nearest one.
+            let (fx, fy) = (px - 0.5, py - 0.5);
+            let clamp_x = |v: f32| (v.max(0.0) as u32).min(width - 1);
+            let clamp_y = |v: f32| (v.max(0.0) as u32).min(height - 1);
+            let footprint = [
+                (clamp_x(fx.floor()), clamp_y(fy.floor())),
+                (clamp_x(fx.ceil()), clamp_y(fy.floor())),
+                (clamp_x(fx.floor()), clamp_y(fy.ceil())),
+                (clamp_x(fx.ceil()), clamp_y(fy.ceil())),
+            ];
+            let last_at = |(lx, ly): (u32, u32)| last_depth[(ly * width + lx) as usize];
+            let hidden = if d >= 1.0 {
+                // Sky now: hidden if no pixel around showed sky.
+                footprint.iter().all(|&p| last_at(p) < 1.0)
+            } else {
+                let limit = w * (1.0 - taa::UNCOVERED_RATIO);
+                footprint
+                    .iter()
+                    .all(|&p| last_at(p) < 1.0 && taa::view_distance(last_at(p), near_far) < limit)
+            };
+            let nearest = (clamp_x(fx.round()), clamp_y(fy.round()));
+            let age = if hidden {
+                0
+            } else {
+                last_ages[(nearest.1 * width + nearest.0) as usize].saturating_add(1)
+            };
+            ages.push(age);
+        }
+    }
+    ages
+}
+
+/// Saves `pixels` as a PNG of `size` pixels in `color` layout.
+fn save_png(
+    path: &Path,
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    color: image::ExtendedColorType,
+) -> Result<(), String> {
+    image::save_buffer_with_format(path, pixels, width, height, color, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// The renderer's last frame before tone mapping (`Renderer::hdr_texture`, half
+/// floats) as RGBA f32 per pixel.
+fn read_hdr(renderer: &Renderer) -> Result<Vec<[f32; 4]>, String> {
+    let bytes = read_texture(renderer, renderer.hdr_texture(), 8)?;
+    Ok(bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|p| [0, 1, 2, 3].map(|k| f16_to_f32(u16::from_le_bytes([p[2 * k], p[2 * k + 1]]))))
+        .collect())
 }
 
 /// Copies `texture` (one mip, the renderer's size) into memory the CPU can read and
@@ -489,5 +705,53 @@ mod tests {
         assert_eq!(&bytes[0..8], &[2, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(&bytes[8..12], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[32..36], &(-1.0f32).to_le_bytes());
+    }
+    #[test]
+    fn pixel_ages_restart_where_a_surface_was_hidden() {
+        use crate::renderer::{FAR, NEAR};
+        let (width, height) = (32, 16);
+        let frame = taa::View {
+            camera: Camera::new(Vec3::new(0.0, 0.0, 0.0), 0.0, 0.0),
+            fov_y: 45f32.to_radians(),
+            near_far: (NEAR, FAR),
+            size: (width, height),
+        };
+        // The depth buffer value of a surface `distance` in front of the camera.
+        let depth_at = |distance: f32| (FAR - NEAR * FAR / distance) / (FAR - NEAR);
+        assert!((taa::view_distance(depth_at(5.0), (NEAR, FAR)) - 5.0).abs() < 1e-3);
+        // Last frame: a wall 5 units away, a column 1 unit away over x 10 to 13, and
+        // sky over x 20 to 23. This frame, the same camera sees the wall everywhere.
+        let last_depth: Vec<f32> = (0..width * height)
+            .map(|i| match i % width {
+                10..=13 => depth_at(1.0),
+                20..=23 => 1.0,
+                _ => depth_at(5.0),
+            })
+            .collect();
+        let depth = vec![depth_at(5.0); (width * height) as usize];
+        let last_ages = vec![7u8; (width * height) as usize];
+        let ages = pixel_ages(&frame, &depth, &last_depth, &frame.view_proj(), &last_ages);
+        for (i, &age) in ages.iter().enumerate() {
+            // Behind the column the wall was hidden; where the sky was, it was not (the
+            // sky is behind it).
+            let expected = if (10..=13).contains(&(i as u32 % width)) {
+                0
+            } else {
+                8
+            };
+            assert_eq!(age, expected, "pixel {i}");
+        }
+        // Sky now where the wall was: hidden, so age 0; the oldest age stays.
+        let sky = vec![1.0; (width * height) as usize];
+        let oldest = vec![OLDEST; (width * height) as usize];
+        let ages = pixel_ages(&frame, &sky, &last_depth, &frame.view_proj(), &oldest);
+        for (i, &age) in ages.iter().enumerate() {
+            let expected = if (20..=23).contains(&(i as u32 % width)) {
+                OLDEST
+            } else {
+                0
+            };
+            assert_eq!(age, expected, "pixel {i}");
+        }
     }
 }

@@ -38,3 +38,4 @@ This folder is the maintained source for verifying what a user of `rust_gpu_rend
 - [Sun shadow](./shadow.md): the sunlit floor patch keeps its light and the floor under the arcades loses most of it (`shadow`); plants cast cut-out shadows.
 - [Bench and GPU timing](./bench.md): `--bench` times frames offscreen with GPU timestamps and prints median, p95 and max; the window title shows the GPU frame time. A GPU heater keeps the clock up between frames.
 - [Reference score](./reference.md): `--reference` renders a frame with the CPU path tracer, and `reference` scores six Sponza poses against it with FLIP, at EV100 15 and auto-exposed.
+- [Temporal anti-aliasing](./taa.md): `taa` scores TAA and `--aa off` against our own 2x2 supersampled frame, still at three poses and in motion (a slow pan and a sideways walk past columns), for error, flicker and how fast uncovered pixels settle.

@@ -25,6 +25,13 @@
 //! `imgcheck autoev <in.hdr>` prints the luminance's log average and the exposure
 //! compensation that moves it to mid grey.
 //!
+//! `imgcheck seq <reference> <test> <first> <last> [--ages <prefix>]` scores two
+//! sequences of frames, `<prefix>_<iii>.png` for frames `first` to `last` (as the
+//! renderer's `--pan` saves them): each test frame against the reference frame of the
+//! same number (error), and each frame of both against the next (flicker). With
+//! `--ages`, the error is also split by pixel age (`<prefix>_<iii>.age.png`: frames
+//! since the pixel's surface came into view).
+//!
 //! Only this binary uses `nv-flip`, which compiles FLIP's C++ code, so the renderer
 //! exe links none of it.
 
@@ -42,7 +49,7 @@ mod brdf {
     pub const DEFAULT_EV100: f32 = 15.0;
 }
 
-const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png|hdr> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>] | imgcheck tonemap <in.hdr> <out.png> [--exposure EV] | imgcheck down <in.hdr> <out.hdr> N | imgcheck autoev <in.hdr> | imgcheck add <out.hdr> <a.hdr> <b.hdr>...";
+const USAGE: &str = "usage: imgcheck flip <a.png> <b.png> [--heatmap <out.png>] | imgcheck furnace <png> [--marked <out.png>] | imgcheck regions <png|hdr> <name>=<x>,<y>,<w>,<h>... [--marked <out.png>] | imgcheck tonemap <in.hdr> <out.png> [--exposure EV] | imgcheck down <in.hdr> <out.hdr> N | imgcheck autoev <in.hdr> | imgcheck add <out.hdr> <a.hdr> <b.hdr>... | imgcheck seq <reference> <test> <first> <last> [--ages <prefix>]";
 
 #[derive(Debug, PartialEq)]
 enum Command {
@@ -64,6 +71,18 @@ enum Command {
         output: PathBuf,
         inputs: Vec<PathBuf>,
     },
+    Seq(SeqArgs),
+}
+
+/// Two frame sequences, `<prefix>_<iii>.png`, and the frames to score.
+#[derive(Debug, PartialEq)]
+struct SeqArgs {
+    reference: String,
+    test: String,
+    first: u32,
+    last: u32,
+    /// The prefix of the age images, `<prefix>_<iii>.age.png`.
+    ages: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -153,6 +172,7 @@ fn main() -> ExitCode {
             let (log_average, ev) = autoev(&hdr);
             format!("{{\"logAverage\": {log_average:.6e}, \"ev\": {ev:.4}}}")
         }),
+        Command::Seq(args) => run_seq(args),
         Command::Add { output, inputs } => inputs
             .iter()
             .map(|path| read_hdr(path))
@@ -219,7 +239,29 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     .collect(),
             });
         }
-        ("tonemap" | "down" | "autoev" | "add", _) => {
+        ("seq", [reference, test, first, last, tail @ ..]) => {
+            let frame = |text: &str| {
+                text.parse::<u32>()
+                    .map_err(|_| format!("bad frame number '{text}'"))
+            };
+            let (first, last) = (frame(first)?, frame(last)?);
+            if last <= first {
+                return Err("the last frame must come after the first".to_string());
+            }
+            let ages = match tail {
+                [] => None,
+                ["--ages", prefix] => Some(prefix.to_string()),
+                _ => return Err("expected [--ages <prefix>] after the frames".to_string()),
+            };
+            return Ok(Command::Seq(SeqArgs {
+                reference: reference.to_string(),
+                test: test.to_string(),
+                first,
+                last,
+                ages,
+            }));
+        }
+        ("tonemap" | "down" | "autoev" | "add" | "seq", _) => {
             return Err(format!("wrong arguments for '{command}'"));
         }
         _ => {}
@@ -751,6 +793,98 @@ fn autoev(hdr: &Hdr) -> (f64, f64) {
     (log_average, (AUTOEV_KEY / log_average).log2())
 }
 
+// --- Frame sequences (TAA in motion).
+
+/// Ages from 0 to this minus 1 are scored one by one; older pixels together.
+const AGE_BINS: usize = 16;
+
+fn frame_path(prefix: &str, frame: u32, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{prefix}_{frame:03}{suffix}.png"))
+}
+
+/// The per-pixel FLIP of `test` against `reference`.
+fn frame_errors(reference: &Path, test: &Path) -> Result<Vec<f32>, String> {
+    Ok(flip_error(&load_rgb(reference)?, &load_rgb(test)?)?.to_vec())
+}
+
+fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let n = values.len() as f64;
+    values.sum::<f64>() / n
+}
+
+fn mean_flip_of(reference: &Path, test: &Path) -> Result<f64, String> {
+    Ok(mean(
+        frame_errors(reference, test)?.iter().map(|&e| f64::from(e)),
+    ))
+}
+
+/// Adds each pixel's error to the bin of its age: `(sum, count)` per age, the last bin
+/// for every age from `AGE_BINS` on.
+fn add_by_age(bins: &mut [(f64, u64)], ages: &[u8], errors: &[f32]) {
+    for (&age, &error) in ages.iter().zip(errors) {
+        let bin = &mut bins[usize::from(age).min(AGE_BINS)];
+        bin.0 += f64::from(error);
+        bin.1 += 1;
+    }
+}
+
+fn run_seq(args: &SeqArgs) -> Result<String, String> {
+    let mut errors = Vec::new();
+    let mut flickers = Vec::new();
+    let mut reference_flickers = Vec::new();
+    let mut by_age = vec![(0.0f64, 0u64); AGE_BINS + 1];
+    for i in args.first..=args.last {
+        let (reference, test) = (
+            frame_path(&args.reference, i, ""),
+            frame_path(&args.test, i, ""),
+        );
+        let pixels = frame_errors(&reference, &test)?;
+        errors.push(mean(pixels.iter().map(|&e| f64::from(e))));
+        if i < args.last {
+            flickers.push(mean_flip_of(&test, &frame_path(&args.test, i + 1, ""))?);
+            reference_flickers.push(mean_flip_of(
+                &reference,
+                &frame_path(&args.reference, i + 1, ""),
+            )?);
+        }
+        if let Some(prefix) = &args.ages {
+            let path = frame_path(prefix, i, ".age");
+            let ages = image::open(&path)
+                .map_err(|e| format!("can't read {}: {e}", path.display()))?
+                .to_luma8();
+            if ages.as_raw().len() != pixels.len() {
+                return Err(format!("{} has another size", path.display()));
+            }
+            add_by_age(&mut by_age, ages.as_raw(), &pixels);
+        }
+    }
+    let list = |v: &[f64]| {
+        v.iter()
+            .map(|x| format!("{x:.6}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut line = format!(
+        "{{\"error\": {:.6}, \"flicker\": {:.6}, \"referenceFlicker\": {:.6}, \"errors\": [{}], \"flickers\": [{}]",
+        mean(errors.iter().copied()),
+        mean(flickers.iter().copied()),
+        mean(reference_flickers.iter().copied()),
+        list(&errors),
+        list(&flickers)
+    );
+    if args.ages.is_some() {
+        let bins: Vec<String> = by_age
+            .iter()
+            .map(|&(sum, count)| {
+                let error = if count > 0 { sum / count as f64 } else { 0.0 };
+                format!("[{error:.6}, {count}]")
+            })
+            .collect();
+        line += &format!(", \"errorByAge\": [{}]", bins.join(", "));
+    }
+    Ok(line + "}")
+}
+
 /// A path for a JSON string: backslashes doubled.
 fn json_path(path: &Path) -> String {
     path.display().to_string().replace('\\', "\\\\")
@@ -1081,5 +1215,87 @@ mod tests {
         assert!(args(&["down", "a.hdr", "b.hdr"]).is_err());
         assert!(args(&["autoev"]).is_err());
         assert!(args(&["autoev", "a.hdr", "b.hdr"]).is_err());
+    }
+    #[test]
+    fn parses_seq_with_and_without_ages() {
+        let args =
+            |items: &[&str]| parse_args(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            args(&["seq", "ss/f", "taa/f", "8", "23", "--ages", "native/f"]),
+            Ok(Command::Seq(SeqArgs {
+                reference: "ss/f".into(),
+                test: "taa/f".into(),
+                first: 8,
+                last: 23,
+                ages: Some("native/f".into()),
+            }))
+        );
+        assert!(matches!(
+            args(&["seq", "a", "b", "0", "1"]),
+            Ok(Command::Seq(SeqArgs { ages: None, .. }))
+        ));
+        for bad in [
+            &["seq", "a", "b", "3"][..],
+            &["seq", "a", "b", "3", "3"],
+            &["seq", "a", "b", "x", "4"],
+            &["seq", "a", "b", "0", "4", "--ages"],
+            &["seq", "a", "b", "0", "4", "--marked", "m"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn seq_scores_each_frame_and_sorts_errors_by_age() {
+        // Three frames: the test is the reference except one changed pixel each frame,
+        // aged by frame number.
+        let dir = std::env::temp_dir().join(format!("imgcheck_seq_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = |name: &str| dir.join(name).display().to_string();
+        for i in 0..3u32 {
+            let reference = gradient();
+            let mut test = reference.clone();
+            test.put_pixel(i, 0, image::Rgb([255, 0, 255]));
+            reference.save(frame_path(&prefix("ref"), i, "")).unwrap();
+            test.save(frame_path(&prefix("test"), i, "")).unwrap();
+            let ages = image::GrayImage::from_fn(64, 64, |x, _| {
+                image::Luma([if x < 3 { i as u8 } else { 255 }])
+            });
+            ages.save(frame_path(&prefix("age"), i, ".age")).unwrap();
+        }
+        let seq = SeqArgs {
+            reference: prefix("ref"),
+            test: prefix("test"),
+            first: 0,
+            last: 2,
+            ages: Some(prefix("age")),
+        };
+        let line = run_seq(&seq).unwrap();
+        let missing = run_seq(&SeqArgs { last: 3, ..seq });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missing.is_err());
+        let field = |name: &str| {
+            let start = line.find(&format!("\"{name}\": ")).unwrap() + name.len() + 4;
+            line[start..]
+                .split([',', '}'])
+                .next()
+                .unwrap()
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+        };
+        // One pixel of 4096 differs, so each frame's error is small but not zero.
+        assert!(field("error") > 0.0 && field("error") < 0.01, "{line}");
+        // The reference does not change from frame to frame.
+        assert_eq!(field("referenceFlicker"), 0.0, "{line}");
+        assert!(field("flicker") > 0.0, "{line}");
+        // Frame i gives its first three columns age i (192 pixels), the rest the last
+        // bin.
+        let bins = &line[line.find("errorByAge").unwrap()..];
+        assert_eq!(bins.matches(", 192]").count(), 3, "{line}");
+        assert!(
+            bins.ends_with(&format!(", {}]]}}", 3 * (64 * 64 - 192))),
+            "{line}"
+        );
     }
 }
