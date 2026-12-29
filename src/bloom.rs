@@ -78,6 +78,8 @@ fn up_weight(level: usize, levels: usize) -> f32 {
 
 #[derive(Clone, Copy)]
 enum Entry {
+    /// The first level, from the frame, each texel capped.
+    First,
     Down,
     Up,
     Mix,
@@ -102,7 +104,7 @@ struct Targets {
 
 /// The bloom pass and its textures.
 pub struct Bloom {
-    pipelines: [wgpu::ComputePipeline; 3],
+    pipelines: [wgpu::ComputePipeline; 4],
     sampler: wgpu::Sampler,
     /// The last step's params, which hold `K` and are written every frame.
     mix_params: wgpu::Buffer,
@@ -120,11 +122,17 @@ impl Bloom {
                 layout: None,
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: Default::default(),
+                // `bloom_first` sets all of its workgroup memory before it reads it, so
+                // zeroing it first is wasted work (on DX12 naga zeroes it from one thread).
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
                 cache: None,
             })
         };
         let pipelines = [
+            pipeline("bloom_first"),
             pipeline("bloom_down"),
             pipeline("bloom_up"),
             pipeline("bloom_mix"),
@@ -210,7 +218,7 @@ impl Bloom {
 
 fn targets(
     device: &wgpu::Device,
-    pipelines: &[wgpu::ComputePipeline; 3],
+    pipelines: &[wgpu::ComputePipeline; 4],
     sampler: &wgpu::Sampler,
     mix_params: &wgpu::Buffer,
     sources: &[&wgpu::TextureView],
@@ -259,6 +267,10 @@ fn targets(
                 resource: View(views[0]),
             },
             wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
                 binding: 2,
                 resource: View(views[1]),
             },
@@ -267,13 +279,6 @@ fn targets(
                 resource: params.as_entire_binding(),
             },
         ];
-        // `bloom_down` reads its texels with `textureLoad`, so its layout has no sampler.
-        if !matches!(entry, Entry::Down) {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            });
-        }
         if let Some(level) = views.get(2) {
             entries.push(wgpu::BindGroupEntry {
                 binding: 4,
@@ -298,10 +303,10 @@ fn targets(
     let first = params(size, sizes[0], 0.0);
     let first_out = mip(&down, 0);
     steps.push(Step {
-        entry: Entry::Down,
+        entry: Entry::First,
         groups: sources
             .iter()
-            .map(|frame| group(Entry::Down, &first, &[frame, &first_out]))
+            .map(|frame| group(Entry::First, &first, &[frame, &first_out]))
             .collect(),
         size: sizes[0],
     });
@@ -773,12 +778,14 @@ mod tests {
     fn the_shader_matches_its_cpu_copy() {
         // An odd size, so the levels do not line up with the frame (97 x 61 down to 1 x 1
         // gives 49 x 31, 24 x 15, 12 x 7, 6 x 3, 3 x 1, 1 x 1). Half-float input, as the GPU
-        // reads it; K = 0.5 shows the frame and the glow equally. A fifth of the values are
-        // above `CAP`, so the cap is checked too.
+        // reads it; K = 0.5 shows the frame and the glow equally. In the left half a fifth
+        // of the values are above `CAP`, so the cap is checked; the right half has none,
+        // so `bloom_first`'s workgroups there take the hardware's blend.
         let mut rng = Rng::new(7);
         let mut frame = random_frame((97, 61), &mut rng);
-        for p in &mut frame.pixels {
-            *p = p.map(|c| f16_to_f32(f32_to_f16(c)));
+        for (i, p) in frame.pixels.iter_mut().enumerate() {
+            let limit = if i % 97 < 48 { f32::MAX } else { CAP };
+            *p = p.map(|c| f16_to_f32(f32_to_f16(c.min(limit))));
         }
         let k = 0.5;
         let Some(gpu) = gpu_bloom(&frame, 7.0, k) else {
@@ -804,7 +811,7 @@ mod tests {
         let n = errors.len();
         let (median, p99, worst) = (errors[n / 2], errors[n * 99 / 100], errors[n - 1]);
         // Each level is stored as half floats, which the CPU copy keeps in f32: measured
-        // median 0.0009, p99 0.0013, worst 0.0015 on Vulkan and DX12.
+        // median 0.0010, p99 0.0014, worst 0.0016 on Vulkan and DX12.
         assert!(
             median < 3e-3 && p99 < 5e-3,
             "median {median}, p99 {p99}, worst {worst}"
