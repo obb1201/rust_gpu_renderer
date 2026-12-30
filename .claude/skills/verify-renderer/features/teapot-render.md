@@ -29,4 +29,4 @@ Preconditions:
 - With `--env uniform:2000` the background is 2000 nits, about 0.05 after the default exposure (EV100 15). AgX lifts it a little, and the surface is sRGB, so on screen it reads as about `(71, 71, 71)` (`(64, 64, 64)` after pressing T to `none`). A background near `(16, 16, 16)` means the surface format is not sRGB anymore.
 - Without `--env uniform:...` the sky photo fills the background, the top-left corner is no longer the background colour of the whole window, and `coveredFraction` is about 0.87.
 - A still picture also comes from a hung app or a stale screen. Run `doctor` and check that the title still shows FPS, which updates once a second.
-- Faces that look inside out (you see the inside of the pot) usually mean the triangle winding or the cull mode changed. Compare with `docs/teapot.png`.
+- Faces that look inside out (you see the inside of the pot) usually mean the triangle winding or the cull mode changed. Compare with `tests/golden/teapot.png`.
