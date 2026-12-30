@@ -4,7 +4,7 @@ A real-time renderer in Rust and wgpu. The goal is to draw a real game scene wit
 
 ## Demo
 
-![Sponza seen through the front arch](docs/sponza.png)
+![Sponza seen through the front arch, 2560x1440](docs/images/sponza-demo.jpg)
 
 Khronos Sponza (262,267 triangles, 25 materials) under an HDR sky photo, drawn with every effect on:
 - physically based materials
